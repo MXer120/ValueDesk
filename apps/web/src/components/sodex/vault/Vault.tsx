@@ -30,7 +30,7 @@ import { openConnectDialog } from '../../account/connect';
 import { usePolled } from '../../explore/cohorts/parts';
 import { Button, EmptyState, Icon, IconButton, ProgressBar, Segmented, Skeleton, StatusPill, TextInput } from '../../bots/kit/kit';
 import { BoxArt, boxArtSrc } from '../BoxArt';
-import { fmtAgo, fmtTokens, fmtUsdTight, useNow } from '../parts';
+import { fmtAgo, fmtTokens, fmtUsdTight, rewardCoin, useNow } from '../parts';
 import { Holo } from './Holo';
 import { BoxPicker } from './BoxPicker';
 import { ShareButton } from '../../share/host';
@@ -481,7 +481,7 @@ function Result({ o }: { o: OpenedBox }) {
   return (
     <li className={`bv-result${o.pfpTokenId ? ' is-pfp' : ''}`}>
       <BoxArt level={o.level ?? 'Common'} size={40} />
-      <span><b className="bv-num">{usd(o.rewardUsd)}</b><small>{o.reward?.amount && sym ? `${fmtTokens(o.reward.amount)} ${sym}` : DASH} · #{o.tokenId}</small></span>
+      <span><b className="bv-num">{usd(o.rewardUsd)}</b><small>{o.reward?.amount && sym ? `${fmtTokens(o.reward.amount)} ${rewardCoin(sym)}` : DASH} · #{o.tokenId}</small></span>
       {o.pfpTokenId && <StatusPill tone="brand" size="sm">Cybereator #{o.pfpTokenId}</StatusPill>}
     </li>
   );
@@ -683,7 +683,7 @@ function HistoryList({ rows, filter, capped }: { rows: RecordRow[]; filter: HFil
           <span role="cell" className="bv-htable__type"><BoxArt level={r.level ?? 'Common'} size={26} /><b>{`${KIND_LABEL[r.kind]}${r.kind === 'transfer' && r.direction ? (r.direction === 'out' ? ' out' : ' in') : ''}`}</b></span>
           <span role="cell" className="bv-htable__two"><b>{r.level ?? DASH}</b><small>{box(r)}</small></span>
           <span role="cell">{detail(r)}</span>
-          <span role="cell" className="bv-htable__two is-num">{r.usd != null ? <><b className="bv-num">{usd(r.usd)}</b><small className="bv-num">{r.reward?.amount && r.reward.asset?.symbol ? `${fmtTokens(r.reward.amount)} ${r.reward.asset.symbol}` : ''}</small></> : <b>{DASH}</b>}</span>
+          <span role="cell" className="bv-htable__two is-num">{r.usd != null ? <><b className="bv-num">{usd(r.usd)}</b><small className="bv-num">{r.reward?.amount && r.reward.asset?.symbol ? `${fmtTokens(r.reward.amount)} ${rewardCoin(r.reward.asset.symbol)}` : ''}</small></> : <b>{DASH}</b>}</span>
           <span role="cell" className="bv-htable__when is-num">{r.at ? fmtAgo(r.at, now) : DASH}</span>
         </div>
       ))}

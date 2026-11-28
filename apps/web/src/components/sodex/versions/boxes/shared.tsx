@@ -18,7 +18,7 @@ import { localize } from '../../../../numStyle';
 import { CoinIcon } from '../../../CoinIcon';
 import { BoxArt } from '../../BoxArt';
 import { BENEFICIARY, DRAW_STEPS } from '../../BlindBoxPage';
-import { LockedSection, fmtAgo, fmtTokens, fmtUsdTight } from '../../parts';
+import { LockedSection, fmtAgo, fmtTokens, fmtUsdTight, rewardCoin } from '../../parts';
 import { SAMPLE_ADDRESS, sampleBoxes } from './sample';
 
 export { LEVELS, LEVEL_LABEL, BENEFICIARY, DRAW_STEPS };
@@ -173,7 +173,7 @@ export function OpenRow({ item, now }: { item: FeedItem; now: number }) {
         <span className="sxb-open__w"><b>{item.wallet}</b>{item.pfp && <StatusPill size="sm" tone="brand" title="This open also dropped a PFP">PFP</StatusPill>}</span>
         <small>{levelName(item.level)} · #{item.tokenId}</small>
       </span>
-      <span className="sxb-open__p"><b>{item.rewardUsd ? usd(item.rewardUsd) : DASH}</b><small>{amount && symbol ? `${fmtTokens(amount)} ${symbol}` : DASH}</small></span>
+      <span className="sxb-open__p"><b>{item.rewardUsd ? usd(item.rewardUsd) : DASH}</b><small>{amount && symbol ? `${fmtTokens(amount)} ${rewardCoin(symbol)}` : DASH}</small></span>
       <span className="sxb-open__ago">{Number.isFinite(item.tsMs) ? fmtAgo(item.tsMs, now) : DASH}</span>
     </li>
   );
@@ -323,16 +323,16 @@ export function DrawRail() {
 /** An invite milestone, as Original words it. */
 export const milestoneText = (m: LotteryRules['milestones'][number]) => `${BENEFICIARY[m.beneficiary] ?? m.beneficiary} 1 ${levelName(m.level)}`;
 
-/** "Rewards pay out in vANT · vsoUSDC", with the price /meta quotes for each. */
+/** "Rewards pay out in ANT · soUSDC": the coins only, no price (owner 2026-11-28: "Just the coin"). */
 export function RewardTokens({ meta }: { meta: LotteryMeta }) {
   const tokens = (meta.rewardTokens ?? []).filter((t) => t.asset?.symbol);
   if (!tokens.length) return null;
   return (
     <span className="sxb-tokens">
       {tokens.map((t) => (
-        <span key={t.asset!.symbol} title={t.priceUsd ? `${t.asset!.symbol} at ${usd(t.priceUsd)}, SoDEX's price` : undefined}>
+        <span key={t.asset!.symbol}>
           <CoinIcon coin={t.asset!.symbol} size={16} />
-          {t.asset!.symbol}{t.priceUsd && Number(t.priceUsd) !== 1 ? <small>{usd(t.priceUsd)}</small> : null}
+          {rewardCoin(t.asset!.symbol)}
         </span>
       ))}
     </span>

@@ -4,12 +4,14 @@
  * range=All: an ETF's from its own launch), SoDEX's figures, how it trades right now, the wallet's position, the ways
  * in and out on ValueDesk, and the indexes that hold it.
  */
-import { useMemo } from 'react';
-import { Button, EmptyState, Panel, Shell, ShellHeader, Skeleton, StatusPill } from '../bots/kit/kit';
+import { useMemo, useState } from 'react';
+import { Button, EmptyState, Icon, Panel, Shell, ShellHeader, Skeleton, StatusPill } from '../bots/kit/kit';
+import { copyText } from '../accountTables/IdCell';
+import { toChecksumAddress } from '../../trading/addresses';
 import { openPath } from '../../nav';
 import { indexesWith } from '../../trading/vdIndexes';
 import { useNow } from '../sodex/parts';
-import { pctText, useFundViews, val } from '../sodex/wealth/data';
+import { pctText, useFundViews, val, type FundView } from '../sodex/wealth/data';
 import { ChannelPill, FundChannel, FundFacts, FundMark, FundPerformance, FundPosition, Signed } from '../sodex/wealth/parts';
 import { FundActs } from './FundDesk';
 import { FundAbout } from './FundAbout';
@@ -62,7 +64,8 @@ export function FundPage({ id, w, onOpenMarket }: { id: string; w: WealthState; 
             </span>
           </div>
           <h1>{v.name}</h1>
-          <p>{`${v.ticker} · ${v.shelf}`}</p>
+          <p>{`${shareName(v)} · ${v.shelf}`}</p>
+          <FundContracts v={v} />
         </div>
         <dl className="wp-hero__figs">
           {price !== null && <div><dt>Price</dt><dd>{`$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: price < 10 ? 4 : 2 })}`}</dd>{d24 !== null && <small><Signed v={d24}>{`${pctText(d24)} 24h`}</Signed></small>}</div>}
@@ -117,6 +120,59 @@ export function FundPage({ id, w, onOpenMarket }: { id: string; w: WealthState; 
           </Shell>
         </aside>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Morpho's USDC vault on Base, behind USDC Earn: the address SoDEX links on sodex.com/wealth/usdc-earn ("Base:
+ * 0xb88A...61c9", basescan.org; read 2026-11-28), the vault ValueDesk's server reads too (routes/wealthInfo.ts EARN_VAULT).
+ */
+const EARN_VAULT_BASE = '0xb88A0269C0b7E665F15DE46F634e02cE81E361c9';
+const VALUECHAIN_SCAN = 'https://main-scan.valuechain.xyz/address/';
+const BASE_SCAN = 'https://basescan.org/address/';
+
+interface Contract { label: string; address: string; href: string; where: string }
+
+/** The share as SoDEX's page names it: USDC Earn's is soUSDC (owner 2026-11-28: "remove the v"), the rest as spelled (vVGT). */
+const shareName = (v: FundView): string => (v.fund.fundType === 'bridged_vault' ? v.ticker.replace(/^v(?=[A-Za-z])/, '') : v.ticker);
+
+/**
+ * The contracts under a fund's name, the way SoDEX's own fund page shows them (owner 2026-11-28: "add link & address
+ * of the actual underlying contract - verify with what sodex links itself"). Checked against sodex.com the same day:
+ * vVGT 0xd4847c5d...9fbd and ANTB 0x1b0c2d25...3139 link main-scan.valuechain.xyz/address/<share token>; USDC Earn links
+ * its soUSDC token there (0xdB408227...EefC) and Morpho's vault on basescan.org. The address here is the share token
+ * SoDEX's fund list sends, never typed in, except Morpho's vault, which the list does not carry.
+ */
+function FundContracts({ v }: { v: FundView }) {
+  const [copied, setCopied] = useState<string | null>(null);
+  const rows: Contract[] = [];
+  const share = v.fund.share;
+  if (share?.address) {
+    const address = toChecksumAddress(share.address);
+    rows.push({ label: shareName(v), address, href: VALUECHAIN_SCAN + address, where: 'ValueChain' });
+  }
+  if (v.fund.fundType === 'bridged_vault') rows.push({ label: 'Base', address: EARN_VAULT_BASE, href: BASE_SCAN + EARN_VAULT_BASE, where: 'Base, Morpho’s vault' });
+  if (!rows.length) return null;
+  const copy = (a: string) => {
+    const done = () => { setCopied(a); window.setTimeout(() => setCopied((c) => (c === a ? null : c)), 1500); };
+    if (!navigator.clipboard?.writeText) { copyText(a, 'Address copied'); return; }
+    navigator.clipboard.writeText(a).then(done, () => copyText(a, 'Address copied'));
+  };
+  return (
+    <div className="wp-contracts">
+      {rows.map((r) => (
+        <span key={r.href} className="wp-contract">
+          <a href={r.href} target="_blank" rel="noopener noreferrer" title={`${r.address} on ${r.where}`}>
+            <span>{`${r.label}:`}</span>
+            <span className="wp-contract__a" data-no-i18n="">{`${r.address.slice(0, 6)}…${r.address.slice(-4)}`}</span>
+            <Icon name="up" size={12} />
+          </a>
+          <button type="button" className="wp-contract__copy" aria-label={`Copy the ${r.label} address`} title={copied === r.address ? 'Copied' : 'Copy the address'} onClick={() => copy(r.address)}>
+            <Icon name={copied === r.address ? 'check' : 'copy'} size={12} />
+          </button>
+        </span>
+      ))}
     </div>
   );
 }

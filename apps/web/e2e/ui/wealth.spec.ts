@@ -12,6 +12,7 @@ import type { BrowserContext, Page } from 'playwright-core';
 import { connectWallet, typeInto, uiSuite, until } from './harness';
 import { enableTrading } from './trade';
 import type { FakeWrite } from './sodexFake';
+import { SITE_TERMS_VERSION } from '../../src/legal/acceptance';
 
 const h = uiSuite(import.meta.filename);
 
@@ -132,6 +133,21 @@ h.test('USDC Earn: Subscribe goes no further than the wallet prompt for its tran
   const txt = await sheet.innerText();
   assert.ok(/USDC/.test(txt), 'the sheet names USDC');
   assert.equal(wallet.log.slice(before).filter((r) => r.method === 'eth_sendTransaction' && r.outcome !== 'refused').length, 0, 'no transaction sent');
+
+  // The terms line by the button, SoDEX's own links (sodex.com/wealth/usdc-earn) and ValueDesk's, until the wallet presses it once.
+  const line = sheet.locator('.wc-line');
+  await line.waitFor({ timeout: 10_000 });
+  assert.match((await line.innerText()).replace(/\s+/g, ' '), /^By clicking Subscribe and use as margin, you agree to the ValueDesk Terms of Use and confirm that you have read and understood the SoDEX Terms of Use, Morpho’s Disclaimer and the risks involved\.$/);
+  const hrefs = await line.locator('a').evaluateAll((as) => as.map((a) => (a as HTMLAnchorElement).getAttribute('href')));
+  assert.deepEqual(hrefs, ['/terms', 'https://sodex.com/documentation/resources/terms-of-use', 'https://morpho.org/disclaimers/', '/risk']);
+  // Once pressed (kept with the terms version), the line is gone for this wallet.
+  await p.evaluate(([addr, v]) => localStorage.setItem('vs.wealth.consent', JSON.stringify({ [addr.toLowerCase()]: { v: `1|${v}`, at: Date.now(), morpho: Date.now() } })), [wallet.address, SITE_TERMS_VERSION] as const);
+  await p.reload();
+  await clearOverlays(p);
+  await p.getByRole('button', { name: /^Subscribe/ }).first().click({ timeout: 20_000 });
+  const again = p.getByRole('dialog').last();
+  await again.getByRole('button', { name: /^Subscribe/ }).waitFor({ timeout: 10_000 });
+  assert.equal(await again.locator('.wc-line').count(), 0, 'the terms line shows once per wallet');
 });
 
 // --- real money (--live): the funded test wallet ---------------------------------------------------------------------

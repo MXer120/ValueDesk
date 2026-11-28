@@ -1,0 +1,3 @@
+/* The terms line by a Wealth button (WealthConsent.tsx): its links read as links, SoDEX-style dotted. */
+.wc-line a { color: var(--text); text-decoration: underline dotted; text-underline-offset: 2px; }
+.wc-line a:hover { color: var(--accent); }

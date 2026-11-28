@@ -24,7 +24,8 @@ import { formatUnits, parseUnits } from '../../trading/onboard';
 import { balancesOf, type FundsStep } from '../../trading/funds';
 import { placeOrder } from '../../trading/actions';
 import { fillQuote, fundAction, fundLabel, requestQuote, requestVault, QUOTE_REASON, type FundAction, type WealthFund } from '../../trading/wealth';
-import { earnCoins, requestEarn } from '../../trading/wealthEarn';
+import { EARN_FUND, earnCoins, requestEarn } from '../../trading/wealthEarn';
+import { ConsentLine, useWealthConsent } from './WealthConsent';
 import {
   MARKET_LABEL, PLAN_LABEL, PLAN_TYPES, WEEKDAYS, addFunds, createPlan, dayProblem, firstRunDate, readPrefund, readTargets,
   scheduleWords, type PlanType, type PrefundFacts, type RecurringTarget,
@@ -122,8 +123,10 @@ export function BuyOnce({ ix, w, address, provider, onDone, onClose }: {
     : bal && needWallet > bal.wallet + 1e-9 ? 'Not enough USDC in your wallet on ValueChain for the vault and USDC Earn legs.'
     : null;
 
+  const consent = useWealthConsent(address, legs.some((l) => l.route === 'earn'));
   const run = async () => {
     if (!provider) return;
+    consent.accept();
     setBusy(true);
     setError(null);
     const record: IndexBuyRecord = { id: ix.id, at: Date.now(), usd: usdIn, legs: [] };
@@ -204,9 +207,12 @@ export function BuyOnce({ ix, w, address, provider, onDone, onClose }: {
       ) : !provider ? (
         <p className="fx-note">Reconnect your wallet: some legs are wallet transactions on ValueChain.</p>
       ) : (
-        <button type="button" className="fx-cta" disabled={busy || !usdIn || !!problem || !bal} onClick={() => void run()}>
-          {busy ? <Spinner label="Sending" /> : `Buy ${legs.length} funds`}
-        </button>
+        <>
+          {consent.needed && <ConsentLine action={`Buy ${legs.length} funds`} morpho={legs.some((l) => l.route === 'earn')} />}
+          <button type="button" className="fx-cta" disabled={busy || !usdIn || !!problem || !bal} onClick={() => void run()}>
+            {busy ? <Spinner label="Sending" /> : `Buy ${legs.length} funds`}
+          </button>
+        </>
       )}
       {problem && !busy && <p className="fx-note fx-note--err">{problem}</p>}
       {error && <p className="fx-note fx-note--err" role="alert">{error}</p>}
@@ -239,6 +245,7 @@ export function BuyRecurring({ ix, w, address, provider, onDone, onClose }: {
   const blocked = targets ? notRecurring(ix, targets) : [];
   const perRun = usdUnits(amount);
   const legs = targets ? recurringLegs(ix, perRun, targets) : [];
+  const consent = useWealthConsent(address, legs.some((l) => l.fundId === EARN_FUND));
   const min = targets ? recurringMinimum(ix, targets) : 0n;
   const available = pf?.available ?? null;
   const short = available !== null && perRun > available ? perRun - available : 0n;
@@ -261,6 +268,7 @@ export function BuyRecurring({ ix, w, address, provider, onDone, onClose }: {
 
   const run = async () => {
     if (!provider || !targets) return;
+    consent.accept();
     setBusy(true);
     setError(null);
     const record = { id: ix.id, at: Date.now(), perRun: Number(formatUnits(perRun, USDC_DP)), type, day, legs: [] as Array<{ fundId: string; usd: number; ok: boolean }> };
@@ -369,6 +377,7 @@ export function BuyRecurring({ ix, w, address, provider, onDone, onClose }: {
       {error && <p className="it-err" role="alert">{error}</p>}
       {pf && addUnits > pf.walletUsdc && <button type="button" className="oe-chip it-rec__move" onClick={() => requestTransfer({ to: 'evm', coin: 'USDC' })}>Move USDC to your wallet</button>}
       {finished && !error ? <p className="it-ok">{`${legs.length} recurring plans created, one per fund. Pause, change or end each below.`}</p> : null}
+      {provider && consent.needed && !(finished && !error) && <ConsentLine className="it-note" action={addUnits > 0n ? `Top up and start ${legs.length} plans` : `Start ${legs.length} plans`} morpho={legs.some((l) => l.fundId === EARN_FUND)} />}
       <div className="oe-side">
         {!provider ? <button type="button" className="oe-side__btn is-buy" disabled>Reconnect your wallet</button> : (
           <button type="button" className="oe-side__btn is-buy" disabled={busy || !perRun || !!problem || !covered} onClick={() => void run()}>

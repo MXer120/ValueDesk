@@ -16,6 +16,7 @@ import { requestTransfer } from '../account/actions';
 import { decimalInput } from '../numberInput';
 import { Spinner, useStepLabel } from '../funds/ui';
 import { ViewSeg } from './RangePicker';
+import { ConsentLine, useWealthConsent } from './WealthConsent';
 import { formatUnits, parseUnits } from '../../trading/onboard';
 import { transferFunds, type FundsStep } from '../../trading/funds';
 import {
@@ -46,7 +47,7 @@ export function EarnSheet({ target, onClose, address, provider, onDone, apy }: {
   /** SoDEX's 7-day APY for USDC Earn, as its board sends it ("4.31115819"). */
   apy: string | undefined;
 }) {
-  const title = target?.side === 'sell' ? 'Redeem USDC Earn' : 'Invest in USDC Earn';
+  const title = target?.side === 'sell' ? 'Redeem USDC Earn' : 'Subscribe to USDC Earn';
   return (
     <Modal open={!!target} title={title} onClose={onClose} size="sm" className="fx fx-money earn-sheet">
       {!address
@@ -69,6 +70,7 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
   const [stage, setStage] = useState<Stage | null>(null);
   const [order, setOrder] = useState<CallFor | null>(null);
   const label = useStepLabel();
+  const consent = useWealthConsent(address, true);
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
 
@@ -81,7 +83,7 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
   const usdcDp = facts?.usdc.valuechain.decimals ?? 6;
   const shareDp = facts?.share.valuechain.decimals ?? 18;
   const dp = side === 'buy' ? usdcDp : shareDp;
-  const unit = side === 'buy' ? 'USDC' : 'vsoUSDC';
+  const unit = side === 'buy' ? 'USDC' : 'soUSDC';
   const held = facts ? (side === 'buy' ? facts.usdcBalance : facts.shareBalance) : null;
   let units = 0n;
   try { units = amount ? parseUnits(amount, dp) : 0n; } catch { units = 0n; }
@@ -103,6 +105,7 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
 
   const send = async () => {
     if (!provider || !facts) return;
+    if (side === 'buy') consent.accept();
     setBusy(true);
     setError(null);
     try {
@@ -135,7 +138,7 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
       <div className="fx-stack">
         <div className={`fx-dprog${stage === 'failed' ? ' is-failed' : ''}`} role="status" aria-live="polite">
           <div className="fx-dprog__what">
-            {side === 'buy' ? `${amount} USDC` : `${amount} vsoUSDC`}
+            {side === 'buy' ? `${amount} USDC` : `${amount} soUSDC`}
             <small> {side === 'buy' ? 'into USDC Earn' : 'out of USDC Earn'}</small>
           </div>
           {stage === 'failed'
@@ -151,12 +154,12 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
         {stage === 'bridge' && !busy && <p className="fx-note">Still settling. It shows as in progress in your Wealth history and arrives in your wallet on ValueChain.</p>}
         {stage === 'bridge' && busy && <p className="fx-note">SoDEX settles this through Base. It usually takes about a minute.</p>}
         {stage === 'futures' && busy && step && <p className="fx-note">{label(step)}</p>}
-        {got && stage !== 'failed' && <div className="fx-kv"><div><span>Received</span><b>{fmtShort(got)} {side === 'buy' ? 'vsoUSDC' : 'USDC'}</b></div></div>}
+        {got && stage !== 'failed' && <div className="fx-kv"><div><span>Received</span><b>{fmtShort(got)} {side === 'buy' ? 'soUSDC' : 'USDC'}</b></div></div>}
         {error && (
           <>
             <p className="fx-note fx-note--err" role="alert">{error}</p>
             {side === 'buy' && then === 'perps' && stage === 'futures' && (
-              <button type="button" className="fx-cta fx-cta--ghost" onClick={() => requestTransfer({ from: 'evm', to: 'perps', coin: 'soUSDC' })}>Move vsoUSDC to Futures</button>
+              <button type="button" className="fx-cta fx-cta--ghost" onClick={() => requestTransfer({ from: 'evm', to: 'perps', coin: 'soUSDC' })}>Move soUSDC to Futures</button>
             )}
           </>
         )}
@@ -193,19 +196,19 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
         <div><span>7-day APY, SoDEX</span><b>{apyNum === null ? '—' : `${apyNum.toFixed(2)}%`}</b></div>
         {side === 'buy' && then === 'perps' && <div><span>Counts as Futures margin</span><b>{ratio === null ? '—' : `${Math.round(ratio * 100)}% of its value`}</b></div>}
         {facts && <div><span>Minimum</span><b>{fmtShort(formatUnits(side === 'buy' ? facts.minIn : facts.minRedeem, dp))} {unit}</b></div>}
-        {out > 0n && <div><span>You receive, at today’s NAV</span><b>≈ {fmtShort(formatUnits(out, side === 'buy' ? shareDp : usdcDp))} {side === 'buy' ? 'vsoUSDC' : 'USDC'}</b></div>}
-        {out > 0n && <div><span>At least</span><b>{fmtShort(formatUnits(minOutOf(out), side === 'buy' ? shareDp : usdcDp))} {side === 'buy' ? 'vsoUSDC' : 'USDC'}</b></div>}
+        {out > 0n && <div><span>You receive, at today’s NAV</span><b>≈ {fmtShort(formatUnits(out, side === 'buy' ? shareDp : usdcDp))} {side === 'buy' ? 'soUSDC' : 'USDC'}</b></div>}
+        {out > 0n && <div><span>At least</span><b>{fmtShort(formatUnits(minOutOf(out), side === 'buy' ? shareDp : usdcDp))} {side === 'buy' ? 'soUSDC' : 'USDC'}</b></div>}
         <div><span>Arrives</span><b>Usually in about a minute</b></div>
       </div>
 
       {side === 'buy' && then === 'perps' && (
         <p className="fx-note">
-          Losses, fees and funding are settled in USDC. With no USDC in Futures they become a negative USDC balance, charged no interest, that your margin covers. SoDEX never sells the vsoUSDC for it; it is liquidated only if your total margin falls below zero.
+          Losses, fees and funding are settled in USDC. With no USDC in Futures they become a negative USDC balance, charged no interest, that your margin covers. SoDEX never sells the soUSDC for it; it is liquidated only if your total margin falls below zero.
         </p>
       )}
       {side === 'sell' && away && (
         <p className="fx-note fx-note--warn">
-          {away.perps > 0 && <>{`${fmt(away.perps, 4)} vsoUSDC is in Futures.`} </>}{away.spot > 0 && <>{`${fmt(away.spot, 4)} vsoUSDC is in Spot.`} </>}
+          {away.perps > 0 && <>{`${fmt(away.perps, 4)} soUSDC is in Futures.`} </>}{away.spot > 0 && <>{`${fmt(away.spot, 4)} soUSDC is in Spot.`} </>}
           Only shares in your wallet can be redeemed. <button type="button" className="fx-link" onClick={() => requestTransfer({ from: away.perps > 0 ? 'perps' : 'spot', to: 'evm', coin: 'soUSDC' })}>Move them to your wallet</button>.
         </p>
       )}
@@ -213,9 +216,12 @@ function Body({ target, address, provider, onDone, onClose, apy }: {
       {!provider ? (
         <p className="fx-note">Reconnect your wallet: this is a wallet transaction on ValueChain.</p>
       ) : (
-        <button type="button" className="fx-cta" disabled={busy || !units || !!problem || !facts} onClick={() => void send()}>
-          {busy ? (step ? label(step) : <Spinner label="Sending" />) : side === 'buy' ? (then === 'perps' ? 'Invest and use as margin' : 'Invest') : 'Redeem'}
-        </button>
+        <>
+          {side === 'buy' && consent.needed && <ConsentLine action={then === 'perps' ? 'Subscribe and use as margin' : 'Subscribe'} morpho />}
+          <button type="button" className="fx-cta" disabled={busy || !units || !!problem || !facts} onClick={() => void send()}>
+            {busy ? (step ? label(step) : <Spinner label="Sending" />) : side === 'buy' ? (then === 'perps' ? 'Subscribe and use as margin' : 'Subscribe') : 'Redeem'}
+          </button>
+        </>
       )}
       {problem && <p className="fx-note fx-note--err">{problem}</p>}
       {error && <p className="fx-note fx-note--err" role="alert">{error}</p>}

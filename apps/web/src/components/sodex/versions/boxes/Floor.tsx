@@ -11,7 +11,7 @@ import { SODEX_SITE } from '../../../../sodexProgrammes';
 import { EmptyState, Segmented, SegmentedBar, Skeleton, StatusPill } from '../../../bots/kit/kit';
 import { BoxArt } from '../../BoxArt';
 import { PFP_DROP } from '../../BlindBoxPage';
-import { fmtAgo, fmtTokens, useNow } from '../../parts';
+import { fmtAgo, fmtTokens, rewardCoin, useNow } from '../../parts';
 import {
   BoxesCard, DrawRail, LEVELS, MergePlan, OpenFilterSeg, ProgressLocked, RangeChart, ReadError, RewardTokens, atLeast, count, feedStats, levelName, milestoneText, spanText, usd,
   useBoxData, type BoxData, type OpenFilter,
@@ -114,7 +114,7 @@ function Lead({ item, now, pick }: { item: FeedItem; now: number; pick: Pick }) 
       <div className="sxb-lead__t">
         <span className="sxb-lead__k">{pick === 'best' ? 'Biggest of the latest opens' : 'Latest open'} · {Number.isFinite(item.tsMs) ? fmtAgo(item.tsMs, now) : DASH}</span>
         <b className="sxb-lead__v sx-num">{item.rewardUsd ? usd(item.rewardUsd) : DASH}</b>
-        <span className="sxb-lead__tok">{amount && symbol ? `${fmtTokens(amount)} ${symbol}` : DASH}</span>
+        <span className="sxb-lead__tok">{amount && symbol ? `${fmtTokens(amount)} ${rewardCoin(symbol)}` : DASH}</span>
         <span className="sxb-lead__who"><span className={`sxb-tier is-${item.level}`}><i aria-hidden="true" />{levelName(item.level)}</span><span>#{item.tokenId}</span><span>{item.wallet}</span>{item.pfp && <StatusPill size="sm" tone="brand">PFP</StatusPill>}</span>
       </div>
     </div>
@@ -152,7 +152,7 @@ function Cards({ d, now }: { d: BoxData; now: number }) {
                   <div className="sxb-ocard__top"><span className={`sxb-tier is-${o.level}`}><i aria-hidden="true" />{levelName(o.level)}</span>{o.pfp && <StatusPill size="sm" tone="brand">PFP</StatusPill>}</div>
                   <div className="sxb-ocard__art"><BoxArt level={o.level} size={88} /></div>
                   <b className="sx-num">{o.rewardUsd ? usd(o.rewardUsd) : DASH}</b>
-                  <small>{o.reward?.amount && o.reward.asset?.symbol ? `${fmtTokens(o.reward.amount)} ${o.reward.asset.symbol}` : DASH}</small>
+                  <small>{o.reward?.amount && o.reward.asset?.symbol ? `${fmtTokens(o.reward.amount)} ${rewardCoin(o.reward.asset.symbol)}` : DASH}</small>
                   <div className="sxb-ocard__foot"><span>{o.wallet}</span><span>{Number.isFinite(o.tsMs) ? fmtAgo(o.tsMs, now) : DASH}</span></div>
                 </li>
               ))}

@@ -15,7 +15,7 @@ import { DASH, fmt, fmtUsd } from '../../format';
 import { getPointsToken } from '../../points';
 import { SODEX_SITE } from '../../sodexProgrammes';
 import { BoxArt } from './BoxArt';
-import { Pill, ReadFailed, SkelRows, fmtDate, fmtTokens } from './parts';
+import { Pill, ReadFailed, SkelRows, fmtDate, fmtTokens, rewardCoin } from './parts';
 
 /** How many ids a tier prints before it folds. */
 const IDS_SHOWN = 24;
@@ -143,7 +143,7 @@ export function ProgressView({ progress, history, draw }: PanelData) {
               {h.pfpTokenId != null && <Pill tone="info">PFP #{String(h.pfpTokenId)}</Pill>}
               <div className="sdx-feed__prize">
                 <b>{h.rewardUsd ? fmtUsd(h.rewardUsd, 2) : DASH}</b>
-                <small>{h.reward?.amount && h.reward.asset?.symbol ? `${fmtTokens(h.reward.amount)} ${h.reward.asset.symbol}` : DASH}</small>
+                <small>{h.reward?.amount && h.reward.asset?.symbol ? `${fmtTokens(h.reward.amount)} ${rewardCoin(h.reward.asset.symbol)}` : DASH}</small>
               </div>
             </li>
           ))}

@@ -143,6 +143,12 @@ export function fmtUsdTight(v: string | number): string {
 }
 
 /** A reward's token amount: enough places that a small one (0.0014 vQQQ) is not printed as nothing. */
+/**
+ * A reward coin by the name people know it: vANT is ANT, vsoUSDC is soUSDC (owner 2026-11-28: "remove the v").
+ * Only a lower-case `v` is the share prefix (VANA stays VANA). The icon still takes SoDEX's symbol.
+ */
+export const rewardCoin = (symbol: string): string => symbol.replace(/^v(?=[A-Za-z])/, '');
+
 export function fmtTokens(raw: string): string {
   const n = Number(raw);
   return fmt(raw, Number.isFinite(n) && Math.abs(n) < 1 ? 6 : 2);

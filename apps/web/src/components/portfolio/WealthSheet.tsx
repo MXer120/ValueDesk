@@ -13,6 +13,7 @@ import { NoWallet } from '../EmptyState';
 import { requestTransfer } from '../account/actions';
 import { decimalInput } from '../numberInput';
 import { Spinner, useStepLabel } from '../funds/ui';
+import { ConsentLine, useWealthConsent } from './WealthConsent';
 import { formatUnits, parseUnits } from '../../trading/onboard';
 import type { FundsStep } from '../../trading/funds';
 import {
@@ -62,6 +63,7 @@ function SheetBody({ target, address, provider, onDone, onClose }: {
   target: WealthSheetTarget; address: string; provider: Eip1193Provider | null; onDone: () => void; onClose: () => void;
 }) {
   const { fund, action, side } = target;
+  const consent = useWealthConsent(address, false);
   const [facts, setFacts] = useState<VaultFacts | null>(null);
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
@@ -111,6 +113,7 @@ function SheetBody({ target, address, provider, onDone, onClose }: {
   };
   const send = async () => {
     if (!provider) return;
+    if (side === 'buy') consent.accept();
     setBusy(true);
     setError(null);
     try {
@@ -190,13 +193,14 @@ function SheetBody({ target, address, provider, onDone, onClose }: {
           </p>
         </div>
       )}
+      {provider && side === 'buy' && consent.needed && <ConsentLine action="Subscribe" morpho={false} />}
       {!provider ? (
         <p className="fx-note">Reconnect your wallet: this is a wallet transaction on ValueChain.</p>
       ) : action.kind === 'rfq' && !quote ? (
         <button type="button" className="fx-cta" disabled={busy || !units || !!problem} onClick={() => void ask()}>{busy ? <Spinner label="Asking" /> : 'Get a quote'}</button>
       ) : (
         <button type="button" className="fx-cta" disabled={busy || !units || !!problem} onClick={() => void send()}>
-          {busy ? (step ? label(step) : <Spinner label="Sending" />) : side === 'buy' ? 'Invest' : hedge ? 'Redeem and hedge' : 'Redeem'}
+          {busy ? (step ? label(step) : <Spinner label="Sending" />) : side === 'buy' ? 'Subscribe' : hedge ? 'Redeem and hedge' : 'Redeem'}
         </button>
       )}
       {problem && <p className="fx-note fx-note--err">{problem}</p>}
@@ -218,6 +222,7 @@ function SsiBody({ target, address, provider, onDone, onClose }: {
   target: WealthSheetTarget; address: string; provider: Eip1193Provider | null; onDone: () => void; onClose: () => void;
 }) {
   const { fund, action, side } = target;
+  const consent = useWealthConsent(address, false);
   const [asset, setAsset] = useState<string | null>(null);
   const [facts, setFacts] = useState<SsiFacts | null>(null);
   const [amount, setAmount] = useState('');
@@ -252,6 +257,7 @@ function SsiBody({ target, address, provider, onDone, onClose }: {
   };
   const fill = async () => {
     if (!provider || !quote || !asset) return;
+    if (side === 'buy') consent.accept();
     setBusy(true); setError(null);
     if (action.kind !== 'rfq') return;
     try { setHash(await fillSsiQuote({ provider, owner: address, token, asset, rfq: action.rfq, q: quote, onStep: setStep })); onDone(); }
@@ -285,6 +291,7 @@ function SsiBody({ target, address, provider, onDone, onClose }: {
         {quote && <div><span>At least</span><b>{`${formatUnits(quote.minReceive, outDp)} ${side === 'buy' ? fund.share.coin : 'USDC'}`}</b></div>}
         {quote && <div><span>Quote valid for</span><b>{left > 0 ? `${left} s` : 'Expired'}</b></div>}
       </div>
+      {provider && side === 'buy' && consent.needed && <ConsentLine action="Buy" morpho={false} />}
       {!provider ? <p className="fx-note">Reconnect your wallet: this is a wallet transaction on ValueChain.</p>
         : !quote || left <= 0 ? (
           <button type="button" className="fx-cta" disabled={busy || !units || !!problem || !asset} onClick={() => void ask()}>{busy ? <Spinner label="Asking" /> : quote ? 'Get a new quote' : 'Get a quote'}</button>

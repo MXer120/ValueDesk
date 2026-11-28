@@ -41,6 +41,7 @@ import { useNow } from '../sodex/parts';
 import { STATUS_WORD, nameOf, useRecurring, type RecurringSheetTarget } from './RecurringBuys';
 import { scheduleWords } from '../../trading/recurring';
 import { BuyRecurring, useFundActions } from './IndexBuy';
+import { ConsentLine, useWealthConsent } from './WealthConsent';
 import { fundIconOf, fundNameOf, useMinimums } from './indexParts';
 import { openWealth } from './WealthHero';
 import type { WealthState } from './useWealth';
@@ -288,6 +289,7 @@ function BuyTab({ ix, w, address, provider, onDone, onHeat }: { ix: VdIndex; w: 
   const needSpot = legs.filter((l) => l.from === 'spot').reduce((t, l) => t + l.usd, 0);
   const needWallet = legs.filter((l) => l.from === 'wallet').reduce((t, l) => t + l.usd, 0);
   const closed = legs.filter((l) => l.route === 'closed');
+  const consent = useWealthConsent(address, legs.some((l) => l.route === 'earn'));
   // The most this wallet can put in: each source's balance over the share of the index it pays for.
   const spotShare = legs.filter((l) => l.from === 'spot').reduce((t, l) => t + l.weight, 0);
   const walletShare = legs.filter((l) => l.from === 'wallet').reduce((t, l) => t + l.weight, 0);
@@ -315,6 +317,7 @@ function BuyTab({ ix, w, address, provider, onDone, onHeat }: { ix: VdIndex; w: 
 
   const run = async () => {
     if (!provider) return;
+    consent.accept();
     setBusy(true);
     setError(null);
     const record: IndexBuyRecord = { id: ix.id, at: Date.now(), usd, legs: [] };
@@ -421,6 +424,7 @@ function BuyTab({ ix, w, address, provider, onDone, onHeat }: { ix: VdIndex; w: 
       {problem && !busy && <p className="it-err" role="alert">{problem}</p>}
       {error && <p className="it-err" role="alert">{error}</p>}
       {finished && !error ? <p className="it-ok">Every leg was sent. Order-book legs fill at once; subscriptions arrive when SoDEX settles them.</p> : null}
+      {provider && consent.needed && !finished && <ConsentLine className="it-note" action={`Buy ${ix.legs.length} funds`} morpho={legs.some((l) => l.route === 'earn')} />}
       <div className="oe-side">
         {provider && !busy && key !== 'enabled' && (legs.some((l) => l.route === 'spot') || moveFromSpot > 0) ? <EnableButton state={key} side="buy" /> : <button type="button" className="oe-side__btn is-buy" disabled={!provider || busy || !usd || loading || !!problem || !bal} onClick={() => void run()}>
           {busy ? <Spinner label="Sending" /> : !provider ? 'Reconnect your wallet' : `Buy ${ix.legs.length} funds`}

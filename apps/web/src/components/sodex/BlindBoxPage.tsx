@@ -21,7 +21,7 @@ import { BoxArt } from './BoxArt';
 import { BoxStage } from './versions/boxes/Stage';
 import { BoxHistory, MergeMath, PfpLinks, ProgressCard, Vault } from './vault/Vault';
 import { DrawTab } from './vault/Draw';
-import { Pill, ProgrammeHero, ProgrammePage, ReadFailed, SegSwitch, SkelRows, SkelTiles, fmtAgo, fmtTokens, fmtUsdTight, useNow } from './parts';
+import { Pill, ProgrammeHero, ProgrammePage, ReadFailed, SegSwitch, SkelRows, SkelTiles, fmtAgo, fmtTokens, fmtUsdTight, rewardCoin, useNow } from './parts';
 
 const FEED_SIZE = LOTTERY_FEED_SIZE;
 
@@ -128,7 +128,7 @@ function Tiers({ rules, meta }: { rules: LotteryRules; meta: LotteryMeta }) {
       {tokens.length > 0 && (
         <p className="sdx-rewards">
           Rewards pay out in
-          {tokens.map((t) => <span key={t} className="sdx-rewards__t"><CoinIcon coin={t} size={16} />{t}</span>)}
+          {tokens.map((t) => <span key={t} className="sdx-rewards__t"><CoinIcon coin={t} size={16} />{rewardCoin(t)}</span>)}
         </p>
       )}
     </>
@@ -292,7 +292,7 @@ function FeedRow({ item, now }: { item: FeedItem; now: number }) {
       {item.pfp && <Pill tone="info">PFP</Pill>}
       <div className="sdx-feed__prize">
         <b>{item.rewardUsd ? fmtUsdTight(item.rewardUsd) : DASH}</b>
-        <small>{amount && symbol ? `${fmtTokens(amount)} ${symbol}` : DASH}</small>
+        <small>{amount && symbol ? `${fmtTokens(amount)} ${rewardCoin(symbol)}` : DASH}</small>
       </div>
       <span className="sdx-feed__ago">{Number.isFinite(item.tsMs) ? fmtAgo(item.tsMs, now) : DASH}</span>
     </li>
