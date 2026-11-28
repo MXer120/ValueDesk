@@ -21,7 +21,8 @@ import type { Scenario } from '../scenario.ts';
 
 const SOURCE = 'apps/executor/tools/live-test/scenarios/bots.ts';
 const MIN = 60_000;
-const BOT_FEE = 1;
+/** What the executor under test charges: policy.ts BOT_FEE, or LIVE_BOT_FEE while a new fee has not shipped there yet. */
+const BOT_FEE = Number(process.env.LIVE_BOT_FEE ?? 1);
 const RUN_MS = Math.max(2, Number(process.env.LIVE_BOT_MINUTES ?? 10) || 10) * MIN;
 const NUMBERS = join(dirname(fileURLToPath(import.meta.url)), '..', '.state', 'bot-numbers.jsonl');
 /** Tuning for an iteration, without a code change: JSON merged over the scenario's own settings (and recorded with its numbers). */

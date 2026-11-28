@@ -175,6 +175,8 @@ A volume maker (`kind: 'mm'`) with `ref: 'binance'`. The page shows it as its ow
 - **No fresh reference** (older than 2 s): it pulls everything and holds. Self-hosted executors have no reference,
   so it holds there too.
 
+Live runs of its front-of-queue configs, with commands and how to judge them: [BOTS-LIVE-RUNS.md](BOTS-LIVE-RUNS.md).
+
 ### The shared feed (`apps/executor/src/feed`)
 
 The executor box (server 2) runs one process that holds the Binance sockets: **valuescan-feed**

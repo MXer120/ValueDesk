@@ -106,6 +106,10 @@ writeFileSync(join(DIR, 'index.html'), `<!doctype html>
   };
   let state = { area: 'marketing', kind: '', theme: '', device: '', cell: '340', q: '' };
   try { state = { ...state, ...JSON.parse(localStorage.getItem('desk.view') || '{}'), q: '' }; } catch {}
+  // filters remembered from an older index (a folder since renamed, a value no file has now) would show 0 everywhere: drop them
+  for (const f of Object.keys(FILTERS)) if (!FILTERS[f].some(([v]) => v === state[f])) state[f] = f === 'cell' ? '340' : f === 'area' ? 'marketing' : '';
+  const DEFAULT = { area: 'marketing', kind: '', theme: '', device: '', cell: state.cell, q: '' };
+  if (!ITEMS.some((it) => Object.keys(FILTERS).every((f) => f === 'cell' || !state[f] || it[f] === state[f]))) state = DEFAULT;
   const main = document.getElementById('main');
   const matches = (it, skip) => Object.keys(FILTERS).every((f) => f === 'cell' || f === skip || !state[f] || it[f] === state[f])
     && (!state.q || (it.name + ' ' + it.group).toLowerCase().includes(state.q.toLowerCase()));

@@ -327,7 +327,13 @@ export class ExecutorClient implements ExecutorApi {
   }
 
   async algos(): Promise<AlgoView[]> {
-    return (await this.call<{ algos: AlgoView[] }>('GET', '/algos', undefined, true)).algos;
+    // A 200 that is not the executor's JSON (the web edge in between) reads as {}: read again, a long run must not die of one.
+    for (let attempt = 0; ; attempt++) {
+      const { algos } = await this.call<{ algos?: AlgoView[] }>('GET', '/algos', undefined, true);
+      if (Array.isArray(algos)) return algos;
+      if (attempt >= 5) throw new Error('the executor answered /algos without a list, six times');
+      await new Promise((r) => setTimeout(r, 2_000));
+    }
   }
 
   async algo(id: string): Promise<AlgoView> {

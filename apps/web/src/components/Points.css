@@ -220,6 +220,21 @@
 }
 .pts-check input { margin: 0; accent-color: var(--accent); }
 
+/* ---------------------------------------------------------------------------
+   THE ESTIMATOR. A plain grid of money inputs feeding the fitted model; bare
+   inputs, so the global input styling carries them.
+   ------------------------------------------------------------------------ */
+.pts-est {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: var(--sp-2);
+  padding-bottom: var(--sp-2);
+}
+.pts-est__field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pts-est__label { color: var(--dim); font-size: var(--fs-micro); letter-spacing: var(--ls-micro); }
+.pts-est__organic { align-self: end; padding-bottom: 8px; }
+.pts-est__prefill { margin: 0 0 var(--sp-2); }
+
 /* A fixed strip, not a floating tooltip: a tooltip over the plot covers the
    very weeks either side of the one being read. */
 .pts-readout {

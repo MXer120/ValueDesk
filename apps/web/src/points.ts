@@ -377,12 +377,108 @@ export interface YourShare {
 }
 
 export function shareFrom(d: Difficulty, yourVolume: number, yourPnl: number): YourShare {
-  const estimatedPoints = yourVolume * d.pointsPerDollar;
+  /* The fitted curve (below), not the linear share: 10x the volume earns ~5x the
+     points, and the linear share overstates a big wallet by a factor of ~3. */
+  const estimatedPoints = ownFromScore(yourVolume);
   return {
     sharePct: (yourVolume / d.venueVolume) * 100,
     estimatedPoints,
     belowMinimum: estimatedPoints < RULES.minimumUnit,
     pnlPerPoint: estimatedPoints > 0 ? yourPnl / estimatedPoints : null,
+  };
+}
+
+/* ---------------------------------------------------------------------------
+ * THE FITTED MODEL behind every point estimate on this page.
+ *
+ * MEASURED, NOT PUBLISHED. SoDEX publishes no formula ("dynamic points-weighing
+ * model"). This one was reverse-engineered on 2026-11-20 from 50 settled
+ * wallet-weeks (29 wallets, Layer 1 weeks 1-10, $500-$7.5M of weekly volume):
+ *
+ *   own points = C_week x score^0.70
+ *   score      = futures + 3 x spot + 10 x avg open interest
+ *              + 13.5 x Wealth balance + 3.4 x SLP Vault balance
+ *   final      = (own + referral) x (1 + squad %)        <- this step is exact
+ *
+ * Against the settled weeks it was fitted on: median error 4%, rms log-error
+ * ~13%, nearly all rows within +/-25%.
+ *
+ * WHAT THE ESTIMATE CANNOT SEE. C_week is set by everyone else's activity that
+ * week - the pool is a fixed ~900k points - and over the season it swung from
+ * 31 to 55 points per $10k of futures. That x0.84-x1.49 band is the `rateLow`
+ * to `rateHigh` range and dominates the error for any FUTURE week. Weights for
+ * Wealth and Vault were measured at $100-600 balances and the OI weight on
+ * positions under ~$10k; and one $21.3M week was paid like ~$2.1M, so SoDEX
+ * discounts some very large volume and the curve overstates at the very top.
+ * ------------------------------------------------------------------------ */
+export const SOPOINTS_MODEL = {
+  exponent: 0.70,
+  weights: { spot: 3, oi: 10, wealth: 13.5, vault: 3.4 },
+  /** Points per $10k of pure-futures score: median of the last four settled weeks. */
+  ratePer10k: 37.5,
+  /** The season's quietest and busiest weekly rates - the band a future week lands in. */
+  rateLow: 31,
+  rateHigh: 55,
+  /**
+   * The organic-trading bonus: wallets active in August 2026 get a flat own-points
+   * base every week of the season (measured 26.6; closed to new entrants).
+   */
+  organicPerWeek: 26.6,
+} as const;
+
+/** A week's activity, in USD. Everything optional; missing means zero. */
+export interface ScoreParts {
+  futures?: number;
+  spot?: number;
+  /** Average open position held over the week. */
+  oi?: number;
+  wealth?: number;
+  vault?: number;
+}
+
+/** The weighted score SoDEX's curve is applied to. */
+export const scoreOfParts = (p: ScoreParts): number => {
+  const w = SOPOINTS_MODEL.weights;
+  return (p.futures ?? 0) + w.spot * (p.spot ?? 0) + w.oi * (p.oi ?? 0)
+    + w.wealth * (p.wealth ?? 0) + w.vault * (p.vault ?? 0);
+};
+
+/** The weekly coefficient, expressed through the readable "points per $10k of futures" rate. */
+const cFor = (ratePer10k: number): number => ratePer10k / 10_000 ** SOPOINTS_MODEL.exponent;
+
+/** Own points for a score, at a given weekly rate. */
+export const ownFromScore = (score: number, ratePer10k: number = SOPOINTS_MODEL.ratePer10k): number =>
+  (score > 0 ? cFor(ratePer10k) * score ** SOPOINTS_MODEL.exponent : 0);
+
+export interface PointsEstimate {
+  score: number;
+  /** Own points: central estimate, and the quiet-week to busy-week band. */
+  own: number;
+  ownLow: number;
+  ownHigh: number;
+  /** After referral points and the squad multiplier - the exact step of the formula. */
+  final: number;
+  finalLow: number;
+  finalHigh: number;
+}
+
+export function estimatePoints(
+  parts: ScoreParts,
+  opts: { referral?: number; squadPct?: number; organic?: boolean } = {},
+): PointsEstimate {
+  const score = scoreOfParts(parts);
+  const organic = opts.organic ? SOPOINTS_MODEL.organicPerWeek : 0;
+  const own = ownFromScore(score) + organic;
+  const ownLow = ownFromScore(score, SOPOINTS_MODEL.rateLow) + organic;
+  const ownHigh = ownFromScore(score, SOPOINTS_MODEL.rateHigh) + organic;
+  const ref = opts.referral ?? 0;
+  const mult = 1 + (opts.squadPct ?? 0) / 100;
+  return {
+    score,
+    own, ownLow, ownHigh,
+    final: (own + ref) * mult,
+    finalLow: (ownLow + ref) * mult,
+    finalHigh: (ownHigh + ref) * mult,
   };
 }
 

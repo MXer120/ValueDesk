@@ -19,6 +19,7 @@ import {
   fetchRankedCount, fetchReferral, fetchStanding, fetchVenueVolume, fetchVolumeWeights, fetchWeek,
   clearPointsToken, getPointsToken, setPointsToken, shareFrom, tierFor, weekVolumeOf,
   difficultyByWeek, fetchVenueDaily, seasonStats, venueByWeek, MIN_COVERAGE,
+  estimatePoints, ownFromScore, SOPOINTS_MODEL,
   type BoostConfig, type DailyPoint, type Difficulty, type DifficultyWeek, type PointsSummary, type PointsWeek,
   type Referral,
   type ReferralMode, type SeasonStats, type Standing, type VenueWeek, type VolumeWeights, type WeekInfo,
@@ -34,7 +35,8 @@ import type { PanelDefinition } from '../dashboard/types';
 import './Points.css';
 import { notifyError } from '../toast';
 import { NoWallet } from './EmptyState';
-import { fmtFixed, fmtPlain } from '../numStyle';
+import { fmtFixed, fmtPlain, toInputText } from '../numStyle';
+import { decimalInput } from './numberInput';
 import { pollEvery } from '../exchange/visibility';
 /* The window the pool competes over. Weekly pool, so 7D is the honest default. */
 const POOL_DAYS = 7;
@@ -274,6 +276,14 @@ export const POINTS_PANELS: Array<PanelDefinition<PointsContext>> = [
     minW: 8,
     minH: 8,
     render: (c) => <EconomicsPanel c={c} />,
+  },
+  {
+    id: 'estimate',
+    title: 'Estimate your points',
+    pad: false,
+    minW: 10,
+    minH: 8,
+    render: (c) => <EstimatorPanel c={c} />,
   },
   {
     id: 'difficulty',
@@ -518,6 +528,146 @@ function EconomicsPanel({ c }: { c: PointsContext }) {
           }
         />
       </Group>    </Card>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * THE ESTIMATOR - the fitted formula as a calculator.
+ * ------------------------------------------------------------------------ */
+
+/**
+ * "What would that earn?" - manual inputs, no sign-in, so it answers before
+ * anyone trades.
+ *
+ * Every output is the fitted model (SOPOINTS_MODEL in points.ts), not a venue
+ * figure, so the rows carry the derived tag and the accuracy note stays on the
+ * card. Inputs are stored machine-format and rendered through toInputText -
+ * the same convention as the order form.
+ */
+function EstimatorPanel({ c }: { c: PointsContext }) {
+  const mask = useMask('funds');
+  /* Pre-filled with a worked example so the outputs are live before anyone
+     types; every field overwrites and persists on this device. */
+  const [futures, setFutures] = useStored<string>('ot.pts.est.futures', '100000');
+  const [spot, setSpot] = useStored<string>('ot.pts.est.spot', '5000');
+  const [oi, setOi] = useStored<string>('ot.pts.est.oi', '10000');
+  const [wealth, setWealth] = useStored<string>('ot.pts.est.wealth', '500');
+  const [vault, setVault] = useStored<string>('ot.pts.est.vault', '500');
+  const [referral, setReferral] = useStored<string>('ot.pts.est.referral', '20');
+  const [squad, setSquad] = useStored<string>('ot.pts.est.squad', '45');
+  const [organic, setOrganic] = useStored<boolean>('ot.pts.est.organic', false);
+
+  const n = (s: string): number => {
+    const v = Number(s);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  };
+  const maxSquad = c.boost?.maxTotalBonusPct ?? null;
+  const squadPct = maxSquad !== null ? Math.min(n(squad), maxSquad) : n(squad);
+  const est = estimatePoints(
+    { futures: n(futures), spot: n(spot), oi: n(oi), wealth: n(wealth), vault: n(vault) },
+    { referral: n(referral), squadPct, organic },
+  );
+  const anyInput = est.score > 0 || n(referral) > 0 || organic;
+  const pts = (v: number): string => fmt(v, v < 100 ? 1 : 0);
+  const ranged = (mid: number, lo: number, hi: number): string => `≈ ${pts(mid)}  (${pts(lo)}–${pts(hi)})`;
+  const w = SOPOINTS_MODEL.weights;
+
+  return (
+    <Card title="Estimate your points" action={<span className="pf-unit">fitted model</span>}>
+      <div className="pts-est">
+        <EstField label="Futures volume / week" value={futures} onChange={setFutures} hint="USD of perpetuals traded in one week." />
+        <EstField label="Spot volume / week" value={spot} onChange={setSpot} hint={`Counts about ${w.spot}× futures per dollar.`} />
+        <EstField label="Position held, average" value={oi} onChange={setOi} hint={`Average open interest over the week. Counts ~${w.oi}× its size as volume — a $10k position held all week earns like $100k traded.`} />
+        <EstField label="Wealth balance" value={wealth} onChange={setWealth} hint="Weight measured at $100–600 balances." />
+        <EstField label="SLP Vault balance" value={vault} onChange={setVault} hint="Weight measured at a ~$500 holding." />
+        <EstField label="Referral points / week" value={referral} onChange={setReferral} hint="Points your invitees earn you, before the squad multiplier." />
+        <EstField
+          label={maxSquad !== null ? `Squad boost % (max ${maxSquad})` : 'Squad boost %'}
+          value={squad}
+          onChange={setSquad}
+          hint="Both squads added: the one you joined plus the one you built."
+        />
+        <label className="pts-check pts-est__organic" title="Wallets active in August 2026 get a flat weekly base all season. Closed to new entrants.">
+          <span>Traded in Aug 2026</span>
+          <input type="checkbox" checked={organic} onChange={(e) => setOrganic(e.target.checked)} />
+        </label>
+      </div>
+
+      {c.standing && (
+        <p className="pts-est__prefill">
+          <button
+            type="button"
+            className="pf-btn"
+            onClick={() => setFutures(String(Math.round(c.standing!.volumeUsd)))}
+          >
+            Use my 7D volume ({fmtCompactUsd(c.standing.volumeUsd)})
+          </button>
+        </p>
+      )}
+
+      <Group title="One week at this pace">
+        <Row
+          label="Weighted score"
+          value={est.score > 0 ? mask(fmt(est.score, 0)) : DASH}
+          cls={est.score > 0 ? undefined : 'pf-dim'}
+          tag={est.score > 0 ? 'derived' : undefined}
+          hint={`futures + ${w.spot}×spot + ${w.oi}×position + ${w.wealth}×Wealth + ${w.vault}×Vault — the number the curve is applied to.`}
+        />
+        <Row
+          label="Own points"
+          value={anyInput ? mask(ranged(est.own, est.ownLow, est.ownHigh)) : DASH}
+          cls={anyInput ? undefined : 'pf-dim'}
+          tag={anyInput ? 'derived' : undefined}
+          hint="Central estimate, with the quiet-week to busy-week range in brackets. The weekly pool is fixed, so the same activity pays less when the venue is busy."
+        />
+        <Row
+          label="After squad + referrals"
+          value={anyInput ? mask(ranged(est.final, est.finalLow, est.finalHigh)) : DASH}
+          cls={anyInput ? undefined : 'pf-dim'}
+          tag={anyInput ? 'derived' : undefined}
+          hint="(own + referral) × (1 + squad %) — this step of the formula is exact."
+        />
+      </Group>
+
+      <Group title="What $10k earns in one week">
+        <Fact label="Traded as futures" value={`≈ ${pts(ownFromScore(10_000))}`} hint="10× the volume earns about 5× the points — bigger wallets earn less per dollar." />
+        <Fact label="Traded as spot" value={`≈ ${pts(ownFromScore(w.spot * 10_000))}`} />
+        <Fact label="Held as a position" value={`≈ ${pts(ownFromScore(w.oi * 10_000))}`} hint="No trading cost — weight pinned only up to ~$10k positions so far." />
+        <Fact label="In Wealth" value={`≈ ${pts(ownFromScore(w.wealth * 10_000))}`} hint="Measured at $100–600 balances." />
+        <Fact label="In the SLP Vault" value={`≈ ${pts(ownFromScore(w.vault * 10_000))}`} hint="Measured at a ~$500 holding." />
+        <Fact label="Aug-2026 active" value={`≈ ${pts(SOPOINTS_MODEL.organicPerWeek)} flat`} hint="The organic-trading bonus. Closed to new entrants." />
+      </Group>
+
+      <p className="pf-note">
+        Pre-filled with an example week — overwrite with your own numbers, they stay on this device.
+        Fitted from 50 settled wallet-weeks — SoDEX publishes no formula. Median error ~4%, nearly all weeks
+        within ±25%; a whole week swings ×{fmt(SOPOINTS_MODEL.rateLow / SOPOINTS_MODEL.ratePer10k, 2)}–
+        ×{fmt(SOPOINTS_MODEL.rateHigh / SOPOINTS_MODEL.ratePer10k, 2)} with the fixed pool (the bracket range).
+        Wealth and Vault weights were measured at $100–600 balances, and SoDEX discounts some very large
+        volume, so the top end can overstate.
+      </p>
+    </Card>
+  );
+}
+
+/** One money input of the estimator, label over the field. */
+function EstField({ label, value, onChange, hint }: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  hint?: string;
+}) {
+  return (
+    <label className="pts-est__field" title={hint}>
+      <span className="pts-est__label">{label}</span>
+      <input
+        value={toInputText(value)}
+        onChange={(e) => onChange(decimalInput(e.target.value, { prev: value }))}
+        inputMode="decimal"
+        placeholder="0"
+        aria-label={label}
+      />
+    </label>
   );
 }
 
@@ -940,7 +1090,7 @@ function StandingPanel({ c }: { c: PointsContext }) {
               value={s ? maskFunds(fmt(s.estimatedPoints, 2)) : DASH}
               cls={s ? undefined : 'pf-dim'}
               tag={s ? 'derived' : undefined}
-              tagHint={s ? `${fmtFixed(s.sharePct, 6)}% of the pool, by volume share alone.` : undefined}
+              tagHint={s ? `${fmtFixed(s.sharePct, 6)}% of the pool by volume; points from the fitted curve (10× volume ≈ 5× points), median error ~4% on settled weeks.` : undefined}
             />
             <Row
               label="PnL per point"

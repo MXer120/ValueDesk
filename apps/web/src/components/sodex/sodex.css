@@ -48,10 +48,26 @@
 .sdx-pill.is-info { background: color-mix(in srgb, #5b8def 16%, transparent); color: var(--text); }
 
 /* Columns. */
-.sdx-duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); align-items: stretch; }
-.sdx-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); align-items: stretch; }
+.sdx-duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); align-items: stretch; }.sdx-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); align-items: stretch; }
 .sdx-trio--mine { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .sdx-span { grid-column: 1 / -1; min-width: 0; }
+
+/* The pre-sign-in demo: the real panels on fabricated data, blurred and
+   inert, with the veil saying it is demo data. Capped so the teaser stays
+   one viewport, not a page of unusable content. */
+.sdx-locked { position: relative; max-height: 620px; overflow: hidden; border-radius: var(--radius-tile); }
+.sdx-locked__blur { filter: blur(3px); pointer-events: none; user-select: none; }
+.sdx-locked__veil { position: absolute; inset: 0; display: grid; place-items: center; padding: var(--sp-3); }
+.sdx-locked__box {
+  display: flex; flex-direction: column; align-items: center; gap: var(--sp-2);
+  max-width: 340px; padding: var(--sp-4); border-radius: var(--radius-tile);
+  background: var(--bg-panel); box-shadow: var(--depth-2); text-align: center;
+}
+.sdx-locked__box p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+/* Localhost-only demo switch: uncap the section and show the panels unblurred. */
+.sdx-locked--open { max-height: none; overflow: visible; }
+.sdx-locked__devbar { margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.sdx-locked__devbar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 
 /* The switch inside a card head. */
 .sdx-seg.lbp { display: inline-flex; min-width: 0; max-width: 100%; }

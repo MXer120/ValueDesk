@@ -94,6 +94,11 @@
 .tfl-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 /* One wallet slides in over the list, which waits under it where it was. */
 .tfl-layer { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: var(--bg-panel); animation: tfl-layer-in 220ms var(--ease-out, ease) backwards; }
+/* In the glass look a panel clears --bg-panel to transparent (appearance.css), so the
+   sheet takes the panel glass's own tint colour, solid - the same look as the flow
+   panel it slides over, no blur. z-index above the list's sticky header (.tfl-th is 2),
+   which would otherwise stay on top of the sheet. */
+html[data-glass] .tfl-layer { background: color-mix(in srgb, var(--stg-tint) var(--pn-a), var(--bg)); z-index: 3; }
 .tfl-layer.is-closing { animation: tfl-layer-out 200ms var(--ease-out, ease) both; pointer-events: none; }
 @keyframes tfl-layer-in { from { transform: translateX(100%); } }
 @keyframes tfl-layer-out { to { transform: translateX(100%); } }
@@ -193,6 +198,9 @@
 button.tfl-tr { cursor: pointer; transition: background var(--dur-fast) var(--ease-out); }
 button.tfl-tr:hover, button.tfl-tr:focus-visible { background: var(--bg-hover); outline: none; }
 .tfl-th { position: sticky; top: 0; z-index: 2; min-height: 26px; border-top: 1px solid var(--panel-line); background: var(--bg-panel); color: var(--muted); font-size: var(--fs-micro); }
+/* The sticky header over scrolled rows: the same solid tint as the layer above, or the
+   rows would show through it in the glass look too. */
+html[data-glass] .tfl-th { background: color-mix(in srgb, var(--stg-tint) var(--pn-a), var(--bg)); }
 .tfl-th button { min-height: 0; padding: 0; border: 0; background: none; box-shadow: none; color: inherit; font: inherit; cursor: pointer; }
 .tfl-th button:hover, .tfl-th button.is-on { color: var(--text); }
 .tfl .c-num { text-align: right; justify-self: end; white-space: nowrap; }

@@ -1114,12 +1114,12 @@ function AtDetails({ coin, venues, pick, wallets, lev, onClose }: { coin: string
         <b>Liquidations then</b>
         <button type="button" aria-label="Close" onClick={onClose}>×</button>
       </header>
-      <dl>
-        <dt>Price range</dt><dd>{fmtPx(pick.from)} – {fmtPx(pick.to)}</dd>
-        <dt>As of</dt><dd>{whenFmt(d?.snapT ?? pick.at)}</dd>
-        <dt>Price then</dt><dd>{d?.price ? `${fmtPx(d.price)} (${pct((pick.from + pick.to) / 2 / d.price - 1)})` : '–'}</dd>
-        {!isAllLev(lev) && <><dt>Leverage</dt><dd>{lev.map((b) => LEV_LABEL[b]).join(', ')}</dd></>}
-      </dl>
+      <p className="lqm-det-meta">
+        <b>{fmtPx(pick.from)} – {fmtPx(pick.to)}</b>
+        {' · '}as of {whenFmt(d?.snapT ?? pick.at)}
+        {d?.price ? <> · then {fmtPx(d.price)} ({pct((pick.from + pick.to) / 2 / d.price - 1)})</> : null}
+        {!isAllLev(lev) && <> · lev {lev.map((b) => LEV_LABEL[b]).join(', ')}</>}
+      </p>
       <div className="lqm-seg lqm-det-side" role="group" aria-label="Side">
         <button type="button" className={side === 'long' ? 'is-on' : ''} onClick={() => setSide('long')}>Longs</button>
         <button type="button" className={side === 'short' ? 'is-on' : ''} onClick={() => setSide('short')}>Shorts</button>
@@ -1187,13 +1187,12 @@ function Details({ coin, venues, pick, price, wallets, lev, onClose }: { coin: s
         <b>Liquidation details</b>
         <button type="button" aria-label="Close" onClick={onClose}>×</button>
       </header>
-      <dl>
-        <dt>Price range</dt><dd>{fmtPx(pick.from)} – {fmtPx(pick.to)}</dd>
-        <dt>From current</dt><dd>{price ? pct(mid / price - 1) : '–'}</dd>
-        {/* When the positions listed were taken (the cohort load), not the time on this screen. */}
-        <dt>As of</dt><dd>{asOfText(d?.asOf)?.slice('As of '.length) ?? '…'}</dd>
-        {!isAllLev(lev) && <><dt>Leverage</dt><dd>{lev.map((b) => LEV_LABEL[b]).join(', ')}</dd></>}
-      </dl>
+      <p className="lqm-det-meta">
+        <b>{fmtPx(pick.from)} – {fmtPx(pick.to)}</b>
+        {price ? <> · {pct(mid / price - 1)} from current</> : null}
+        <> · as of {asOfText(d?.asOf)?.slice('As of '.length) ?? '…'}</>
+        {!isAllLev(lev) && <> · lev {lev.map((b) => LEV_LABEL[b]).join(', ')}</>}
+      </p>
       <div className="lqm-seg lqm-det-side">
         <button type="button" className={side === 'long' ? 'is-on' : ''} onClick={() => setSide('long')}>Longs</button>
         <button type="button" className={side === 'short' ? 'is-on' : ''} onClick={() => setSide('short')}>Shorts</button>

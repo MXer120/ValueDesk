@@ -164,8 +164,8 @@
   width: min(270px, calc(100% - 12px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 10px;
+  padding: 12px;
   border-radius: var(--radius-tile);
   /* Never --bg-panel: in the glass look a panel clears it to transparent, and the chart showed
      through the details. An (almost) opaque card of its own, with the pop-ups' blur behind it. */
@@ -176,32 +176,38 @@
   overflow: auto;
 }
 .lqm-det header { display: flex; justify-content: space-between; align-items: center; }
+.lqm-det header b { font-size: 13px; font-weight: 600; }
 .lqm-det header button { border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; }
-.lqm-det dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
-.lqm-det dt { color: var(--dim); font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; align-self: center; }
-.lqm-det dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.lqm-det-side { align-self: flex-start; }
-.lqm-det-sum { margin: 0; display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+/* The picked cell's facts on one quiet line, not a label/value table. */
+.lqm-det-meta { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.lqm-det-meta b { color: var(--text); font-weight: 600; }
+/* The side switch stretches edge to edge, as the ticket's segments do. */
+.lqm-det .lqm-det-side { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; align-self: stretch; }
+.lqm-det .lqm-det-side button { justify-content: center; }
+.lqm-det-sum { margin: 0; display: flex; flex-direction: column; gap: 2px; color: var(--muted); font-size: 11px; }
 .lqm-det-sum strong { font-size: 20px; }
 .lqm-det-sum .is-long, .lqm-det-list .is-long .lqm-det-usd { color: var(--neg); }
 .lqm-det-sum .is-short, .lqm-det-list .is-short .lqm-det-usd { color: var(--pos); }
 .lqm-det-h { margin: 0; color: var(--muted); font-weight: 600; }
-.lqm-det-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+/* The positions read as one table: hairline rows, no boxes - the side shows in the figure's colour,
+   the leverage in the dot, the rest steps down who -> size -> margin/account history. */
+.lqm-det-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .lqm-det-list li {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 1px 8px;
-  padding: 5px 6px;
-  border-radius: 6px;
-  background: var(--tint);
+  column-gap: 10px;
+  row-gap: 1px;
+  align-items: baseline;
+  padding: 7px 2px;
+  border-bottom: 1px solid rgb(var(--ink) / 0.06);
   font-variant-numeric: tabular-nums;
 }
-.lqm-det-list li.is-long { background: linear-gradient(90deg, rgba(239, 74, 60, 0.14), transparent); }
-.lqm-det-list li.is-short { background: linear-gradient(90deg, rgba(0, 180, 129, 0.12), transparent); }
+.lqm-det-list li:last-child { border-bottom-color: transparent; }
+.lqm-det-list li.lqm-empty { border-bottom: 0; color: var(--muted); font-size: 11px; line-height: 1.5; text-align: left; margin: 0; padding: 8px 2px; }
 .lqm-det-who { display: inline-flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lqm-det-usd { text-align: right; font-weight: 600; }
-.lqm-det-sz, .lqm-det-dist { color: var(--dim); font-size: 11px; }
-.lqm-det-dist { text-align: right; }
+.lqm-det-usd { grid-column: 2; grid-row: 1; text-align: right; font-weight: 600; font-size: 12px; }
+.lqm-det-sz, .lqm-det-dist { color: var(--muted); font-size: 11px; }
+.lqm-det-dist { grid-column: 2; grid-row: 2; text-align: right; }
 
 .lqm-cov {
   display: flex;

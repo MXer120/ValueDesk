@@ -2,16 +2,460 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "rt-int-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/rt-int/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/rt-int/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5191",
+        "--strictPort"
+      ],
+      "port": 5191,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "sodex-maint-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/sodex-maint/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/sodex-maint/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5192",
+        "--strictPort"
+      ],
+      "port": 5192,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
       "name": "valuescan-web",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["--prefix", "apps/web", "run", "dev"],
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/web",
+        "run",
+        "dev"
+      ],
       "port": 5180
     },
     {
+      "name": "valuescan-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/web",
+        "run",
+        "dev"
+      ],
+      "port": 5180,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "ship-wt-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/C--Users-lutzs-OneDrive---Fam--Steinfartz-Lutz-Schriftgut--work-valuescan/2f012b44-cf70-44b7-965b-83adbe05feed/scratchpad/wt-9d86551/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/C--Users-lutzs-OneDrive---Fam--Steinfartz-Lutz-Schriftgut--work-valuescan/2f012b44-cf70-44b7-965b-83adbe05feed/scratchpad/wt-9d86551/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5184",
+        "--strictPort"
+      ],
+      "port": 5184,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "valuescan-web-prod-5183",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5183",
+        "--strictPort"
+      ],
+      "port": 5183,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
       "name": "valuescan-server",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["--prefix", "apps/server", "run", "dev"],
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/server",
+        "run",
+        "dev"
+      ],
       "port": 8797
+    },
+    {
+      "name": "valuescan-executor",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "apps/executor/tools/dev.mjs"
+      ],
+      "port": 8799
+    },
+    {
+      "name": "valuescan-beta-server",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/server",
+        "run",
+        "start"
+      ],
+      "port": 8798,
+      "env": {
+        "PORT": "8798",
+        "VALUESCAN_CHANNEL": "beta",
+        "VALUESCAN_INDEXER": "0",
+        "VALUESCAN_RELEASES": "0",
+        "VALUESCAN_STATUS_PROBE": "0",
+        "VALUESCAN_FEEDBACK_REPLIES": "0"
+      }
+    },
+    {
+      "name": "valuescan-beta-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5181",
+        "--strictPort"
+      ],
+      "port": 5181,
+      "env": {
+        "VITE_CHANNEL": "beta",
+        "VALUETRADE_DEV_API_PORT": "8798"
+      }
+    },
+    {
+      "name": "valuescan-web-lite",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "scripts/with-node.mjs",
+        "--prefix",
+        "apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5182",
+        "--strictPort"
+      ],
+      "port": 5182,
+      "env": {
+        "VALUETRADE_DEV_API_PORT": "8798"
+      }
+    },
+    {
+      "name": "invites-dev",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/server",
+        "run",
+        "invites-dev"
+      ],
+      "port": 18797,
+      "url": "http://127.0.0.1:18797"
+    },
+    {
+      "name": "bots-wt-server",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/server",
+        "run",
+        "start"
+      ],
+      "port": 8796,
+      "env": {
+        "PORT": "8796",
+        "VALUESCAN_INDEXER": "0",
+        "VALUESCAN_RELEASES": "0",
+        "VALUESCAN_STATUS_PROBE": "0",
+        "VALUESCAN_FEEDBACK_REPLIES": "0"
+      }
+    },
+    {
+      "name": "bots-wt-executor",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/executor/tools/dev.mjs"
+      ],
+      "port": 8799,
+      "env": {
+        "EXECUTOR_DATA_DIR": "C:/Users/lutzs/AppData/Local/Valuescan/executor-bots-dev",
+        "EXECUTOR_VIP_URL": "http://127.0.0.1:8800/api/copy/v1",
+        "EXECUTOR_VIP_PUBKEY": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmvoTQv0V_KbkG3vVeZpEsIbRo9GxT0ydwe5rk0dcV4NT3ePmfpwqATbxo4W88beSrfsqpFx9YXT3rbNs1YNBfA",
+        "EXECUTOR_VIP_OPEN": "1",
+        "EXECUTOR_VIP_TOKEN": "dev-internal-vip"
+      }
+    },
+    {
+      "name": "bots-wt-executor-vip",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/executor/tools/dev.mjs"
+      ],
+      "port": 8800,
+      "env": {
+        "EXECUTOR_DATA_DIR": "C:/Users/lutzs/AppData/Local/Valuescan/executor-bots-dev-vip",
+        "PORT": "8800",
+        "EXECUTOR_TIER": "vip",
+        "EXECUTOR_LOCATION": "AWS Tokyo (dev)",
+        "EXECUTOR_VIP_TOKEN": "dev-internal-vip"
+      }
+    },
+    {
+      "name": "bots-wt-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180,
+      "env": {
+        "VS_BOTS_FIXTURES": "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/web/dev-fixtures",
+        "VS_BOTS_LATENCY": "1",
+        "VALUETRADE_DEV_API": "prod",
+        "VS_DEV_TEST_EXECUTOR": "http://127.0.0.1:18799"
+      }
+    },
+    {
+      "name": "bots-wt-test-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5187",
+        "--strictPort"
+      ],
+      "port": 5187,
+      "env": {
+        "VS_BOTS_FIXTURES": "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/bots/apps/web/dev-fixtures",
+        "VS_BOTS_LATENCY": "1",
+        "VALUETRADE_DEV_API": "prod",
+        "VS_DEV_EXECUTOR": "local"
+      }
+    },
+    {
+      "name": "swap-wt-test-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/swap/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/swap/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5188",
+        "--strictPort"
+      ],
+      "port": 5188,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "swap-wt-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/swap/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/swap/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "notranslate-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/notranslate/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/notranslate/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "growth-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/growth/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/growth/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5182",
+        "--strictPort"
+      ],
+      "port": 5182,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
+    },
+    {
+      "name": "growth-preview",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/growth/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/growth/apps/web",
+        "exec",
+        "--",
+        "vite",
+        "preview",
+        "--outDir",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/growth/apps/web/dist",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180,
+      "env": {}
+    },
+    {
+      "name": "landing-wt-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/mystifying-bhabha-19a264/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/OneDrive - Fam. Steinfartz/Lutz Schriftgut/.work/valuescan/.claude/worktrees/mystifying-bhabha-19a264/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180,
+      "env": {
+        "VALUETRADE_DEV_API": "prod",
+        "VS_DEV_TEST_EXECUTOR": "http://127.0.0.1:18899"
+      }
+    },
+    {
+      "name": "landing-exec",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/landing/apps/executor/tools/dev.mjs"
+      ],
+      "port": 18899,
+      "env": {
+        "PORT": "18899",
+        "EXECUTOR_PRACTICE_BOTS": "1",
+        "EXECUTOR_DATA_DIR": "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/exec-data"
+      }
+    },
+    {
+      "name": "landing-setup-web",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/landing/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/landing/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5182",
+        "--strictPort"
+      ],
+      "port": 5182,
+      "env": {
+        "VALUETRADE_DEV_API": "prod",
+        "VS_DEV_TEST_EXECUTOR": "http://127.0.0.1:18899"
+      }
+    },
+    {
+      "name": "boxstage-web-prod",
+      "runtimeExecutable": "C:/Users/lutzs/AppData/Local/ddx-tools/node-v24.22.1-win-x64/node.exe",
+      "runtimeArgs": [
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/boxstage/scripts/with-node.mjs",
+        "--prefix",
+        "C:/Users/lutzs/AppData/Local/Temp/claude/b4838a453a3919bd/0604ef7f-538e-405f-baed-53db50542592/scratchpad/boxstage/apps/web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5193",
+        "--strictPort"
+      ],
+      "port": 5193,
+      "env": {
+        "VALUETRADE_DEV_API": "prod"
+      }
     }
   ]
 }
