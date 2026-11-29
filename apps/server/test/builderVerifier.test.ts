@@ -18,7 +18,7 @@ import { BuilderService, type TermsBody } from '../src/builder/service.js';
 import { BuilderStore } from '../src/builder/store.js';
 import { termsMessage, writeNewKeyFile } from '../src/builder/terms.js';
 import {
-  MAX_APPROVALS, MAX_JOBS, MAX_SWEEP_PAGES, OVERLAP_MS, PAGE, REVERIFY_MS, VERIFY_EVERY_MAX_MS, VERIFY_EVERY_MS, perMinFrom,
+  MAX_APPROVALS, MAX_JOBS, MAX_SWEEP_PAGES, OVERLAP_MS, PAGE, REVERIFY_MS, STARVED_MS, VERIFY_EVERY_MAX_MS, VERIFY_EVERY_MS, perMinFrom,
 } from '../src/builder/verifier.js';
 import { BUILDER, CHAIN, Clock, FakeSodex, MemoryLog, OTHER_BUILDER, addr, apiKey, drive, tempDir, type ApiKey } from './builderFakes.js';
 
@@ -809,6 +809,35 @@ test('re-read without a hint: a wallet that trades only through the executor is 
   w.clock.advance(REVERIFY_MS);
   await drive(w.svc.verifier!, w.clock, HOUR);
   assert.equal(w.ask(wallet).volume.perpsUsd, 110, 'the sweep re-read it and counted the new order');
+});
+
+test('fair turns: busy wallets re-hinted every minute no longer keep an idle wallet waiting - it is read within STARVED_MS of its turn (2026-11-29)', async () => {
+  const w = world();
+  const busy = [1, 2].map((n) => trader(w, 370 + n));
+  const idle = trader(w, 379);
+  w.clock.advance(SEC);
+  for (const b of [...busy, idle]) {
+    w.sodex.order(b.wallet, { engine: 'perps', orderId: nextId(), at: w.clock.now(), builder: { id: BUILDER, fee: 20 }, key: b.app, fills: [{ price: '50000', quantity: '0.001' }] });
+  }
+  w.clock.advance(SEC);
+  for (const b of [...busy, idle]) await w.verify(b.wallet);
+  assert.equal(w.ask(idle.wallet).volume.perpsUsd, 50);
+  // The idle wallet: many passes that found nothing (production: idle_runs 15-30), so its hint waits VERIFY_EVERY_MAX_MS.
+  w.svc.store!.db.prepare('UPDATE wallets SET idle_runs = 30 WHERE address = ?').run(idle.wallet);
+  w.sodex.order(idle.wallet, { engine: 'perps', orderId: nextId(), at: w.clock.now(), builder: { id: BUILDER, fee: 20 }, key: idle.app, fills: [{ price: '60000', quantity: '0.001' }] });
+  w.ask(idle.wallet, true);
+  // Two bots: a new order every 30 s each and a hint each minute - more than the one-page-a-minute lane can read.
+  const start = w.clock.now();
+  for (let m = 0; m < 120 && w.ask(idle.wallet).volume.perpsUsd < 110; m++) {
+    for (const b of busy) {
+      for (let k = 0; k < 2; k++) w.sodex.order(b.wallet, { engine: 'perps', orderId: nextId(), at: w.clock.now(), builder: { id: BUILDER, fee: 20 }, key: b.app, fills: [{ price: '50000', quantity: '0.001' }] });
+      w.ask(b.wallet, true);
+    }
+    await drive(w.svc.verifier!, w.clock, MIN);
+  }
+  assert.equal(w.ask(idle.wallet).volume.perpsUsd, 110, 'the idle wallet got its turn (before: never, while the bots traded)');
+  const took = w.clock.now() - start;
+  assert.ok(took <= VERIFY_EVERY_MAX_MS + STARVED_MS + 5 * MIN, `its back-off, STARVED_MS and a page or two: ${took / MIN} min`);
 });
 
 // --- the explorer ---------------------------------------------------------------------------------------

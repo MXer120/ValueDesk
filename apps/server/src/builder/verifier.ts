@@ -111,6 +111,8 @@ const EXPLORER_POLL_MS = 30_000;
  * page a minute) two hours keeps up with ~60 active wallets; more simply wait their turn.
  */
 export const REVERIFY_MS = 2 * 60 * 60_000;
+/** A job due this long is served before busier wallets' (nextJob): every wallet's turn comes. */
+export const STARVED_MS = 20 * 60_000;
 /** How often the ledger is looked over for wallets past REVERIFY_MS, and how many are queued at a time. */
 const SWEEP_EVERY_MS = 10 * 60_000;
 const SWEEP_BATCH = 25;
@@ -486,7 +488,12 @@ export class Verifier {
     return Math.max(this.historyAt, this.historyPause, this.gate('/api/v1/perps/accounts/{a}/trades'));
   }
 
-  /** The job to serve next: wallets whose last verifications found something first, then the one due longest. */
+  /**
+   * The job to serve next: wallets whose last verifications found something first, then the one due longest - but a
+   * job due for STARVED_MS or more goes ahead of them all, the longest overdue first. Without that (production
+   * 2026-11-29) a busy bot wallet was back at level 0 within a minute and took every page of the one-a-minute lane:
+   * the idle wallets - referrals among them - were last read 12-14 h before, not within REVERIFY_MS.
+   */
   private nextJob(): Job | null {
     let best: Job | null = null;
     const now = this.now();
@@ -499,7 +506,15 @@ export class Verifier {
       const bDue = best.due <= now;
       if (jDue !== bDue) {
         if (jDue) best = j;
-      } else if (jDue ? j.level < best.level || (j.level === best.level && j.due < best.due) : j.due < best.due) best = j;
+      } else if (!jDue) {
+        if (j.due < best.due) best = j;
+      } else {
+        const jStarved = now - j.due >= STARVED_MS;
+        const bStarved = now - best.due >= STARVED_MS;
+        if (jStarved !== bStarved) {
+          if (jStarved) best = j;
+        } else if (jStarved ? j.due < best.due : j.level < best.level || (j.level === best.level && j.due < best.due)) best = j;
+      }
     }
     return best;
   }

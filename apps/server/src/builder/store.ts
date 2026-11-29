@@ -326,6 +326,15 @@ const orderOf = (r: Row): OrderRow => ({
   nextAt: num(r.next_at),
 });
 
+/**
+ * The client ids our own orders carry: the engines' (`va-` algos and bots, `vdc-` copies, `vds-`: tiers.ts
+ * ENGINE_ORDER_ID) and the site's manual tickets (`vs-`, web trading/orderParams.ts genClOrdID). The explorer still
+ * decides whose an order is; this only says which to ask about first (nextLookup).
+ */
+const OWN_ORDER_SQL = "(coalesce(cl, '') LIKE 'va-%' OR coalesce(cl, '') LIKE 'vdc-%' OR coalesce(cl, '') LIKE 'vds-%' OR coalesce(cl, '') LIKE 'vs-%')";
+/** Wallets with orders waiting, in turn, for the own-orders pass of nextLookup. */
+const OWN_FIRST_WALLETS = 200;
+
 export class BuilderStore {
   readonly db: DatabaseSync;
   private stmts = new Map<string, StatementSync>();
@@ -478,6 +487,26 @@ export class BuilderStore {
     return r && r.t !== null && r.t !== undefined ? num(r.t) : null;
   }
 
+  /**
+   * The first fill of the wallet's oldest order OF OURS still waiting for the explorer (null: none waits). Another
+   * builder's waiting order never adds to what we count, so it does not hold back up to when the count is complete.
+   */
+  oldestOwnOpen(builder: number, address: string): number | null {
+    const r = this.q(`SELECT min(t) AS t FROM orders WHERE builder = ? AND address = ? AND state IN (${OrderState.pending}, ${OrderState.check}) AND ${OWN_ORDER_SQL}`).get(builder, address) as Row | undefined;
+    return r && r.t !== null && r.t !== undefined ? num(r.t) : null;
+  }
+
+  /**
+   * Up to when the wallet's fees are counted: read through (readThrough) and nothing of ours waiting before that.
+   * Null while the ledger never read it (not a wallet of ours, or its first read is still to come).
+   */
+  countedThrough(builder: number, address: string): number | null {
+    const read = this.readThrough(builder, address);
+    if (!(read > 0)) return null;
+    const open = this.oldestOwnOpen(builder, address);
+    return open === null ? read : Math.min(read, open - 1);
+  }
+
   /** How many wallets the ledger holds (one count at open; kept current by the caller). */
   walletCount(): number {
     return num((this.q('SELECT count(*) AS n FROM wallets').get() as Row).n);
@@ -621,11 +650,27 @@ export class BuilderStore {
   }
 
   /**
-   * The next order for the explorer: of the wallet that has waited longest
-   * among those least likely to waste the lookup, its newest order that is due.
+   * The next order for the explorer.
+   *
+   * 1. OUR OWN ORDERS FIRST, every wallet in turn (the one looked at longest ago first): an order whose client id our
+   *    site or engines gave it (OWN_ORDER_SQL). On production 2026-11-29 13,797 of the 14,042 counted orders were the
+   *    engine's `va-` and none of the 15,117 other builders' orders carried one of these ids - yet 6,350 of the 9,061
+   *    waiting orders were others', looked up first, and one busy wallet (misses 0) took every lookup: the counted
+   *    volume, fees and referral credits of everyone else sat ~12 h behind (owner: "optimize so users see their fees").
+   * 2. Then the rest as before: of the wallet that has waited longest among those least likely to waste the lookup,
+   *    its newest order that is due - an order our key signed with another id still gets found (tampered/underpaid).
+   *
    * A wallet with nothing due is put at the back, so one call never loops.
    */
   nextLookup(builder: number, now: number): { wallet: WalletRow; engine: Engine; row: OrderRow } | null {
+    const turn = this.q('SELECT * FROM wallets WHERE builder = ? AND open_n > 0 ORDER BY looked_at LIMIT ?').all(builder, OWN_FIRST_WALLETS) as Row[];
+    for (const raw of turn) {
+      const r = this.q(
+        `SELECT * FROM orders WHERE builder = ? AND address = ? AND state = ${OrderState.pending} AND next_at <= ? AND ${OWN_ORDER_SQL}
+         ORDER BY last_t DESC LIMIT 1`,
+      ).get(builder, str(raw.address), now) as Row | undefined;
+      if (r) return { wallet: walletOf(raw), engine: str(r.engine) === 'spot' ? 'spot' : 'perps', row: orderOf(r) };
+    }
     const wallets = this.q('SELECT * FROM wallets WHERE builder = ? AND open_n > 0 ORDER BY misses, looked_at LIMIT 4').all(builder) as Row[];
     for (const raw of wallets) {
       const w = walletOf(raw);
@@ -693,10 +738,31 @@ export class BuilderStore {
     });
   }
 
-  /** Keep at most `keep` of a wallet's orders, the newest; the rest go like pruned ones. */
+  /**
+   * Keep about `keep` of a wallet's orders. Finished ones go first, oldest first (their volume is in `days` already);
+   * then waiting ones that are not ours (OWN_ORDER_SQL: another builder's, all but always). A waiting order of ours is
+   * never dropped here: before 2026-11-29 the oldest rows went whatever they were, so a busy wallet's own orders could
+   * go before the explorer had counted them - volume, fees and referral credits lost for good.
+   */
   capOrders(builder: number, address: string, keep: number): number {
-    const r = this.q('SELECT last_t FROM orders WHERE builder = ? AND address = ? ORDER BY last_t DESC LIMIT 1 OFFSET ?').get(builder, address, keep) as Row | undefined;
-    return r ? this.pruneOrders(builder, address, num(r.last_t) + 1) : 0;
+    return this.tx(() => {
+      const total = num((this.q('SELECT count(*) AS n FROM orders WHERE builder = ? AND address = ?').get(builder, address) as Row).n);
+      let over = total - keep;
+      if (over <= 0) return 0;
+      const open = `state IN (${OrderState.pending}, ${OrderState.check})`;
+      const done = Number(this.q(
+        `DELETE FROM orders WHERE builder = ? AND address = ? AND (engine, order_key) IN (
+           SELECT engine, order_key FROM orders WHERE builder = ? AND address = ? AND NOT ${open} ORDER BY last_t LIMIT ?)`,
+      ).run(builder, address, builder, address, over).changes);
+      over -= done;
+      if (over <= 0) return done;
+      const theirs = Number(this.q(
+        `DELETE FROM orders WHERE builder = ? AND address = ? AND (engine, order_key) IN (
+           SELECT engine, order_key FROM orders WHERE builder = ? AND address = ? AND ${open} AND NOT ${OWN_ORDER_SQL} ORDER BY last_t LIMIT ?)`,
+      ).run(builder, address, builder, address, over).changes);
+      if (theirs > 0) this.q('UPDATE wallets SET open_n = max(open_n - ?, 0) WHERE builder = ? AND address = ?').run(theirs, builder, address);
+      return done + theirs;
+    });
   }
 
   // --- the keys our app registered --------------------------------------------------------
