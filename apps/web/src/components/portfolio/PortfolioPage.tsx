@@ -221,7 +221,10 @@ export type ChartView = 'value' | 'pnl' | 'calendar';
 
 /** The value / PnL / calendar chart with its timeframe and share (the portfolio versions use it as it is). */
 /** Who a share names when the page is someone else's (Scan): shareData scanShare. */
-export type ShareAs = Pick<PortfolioFigures, 'title' | 'label' | 'link' | 'foot'>;
+export type ShareAs = Pick<PortfolioFigures, 'title' | 'label' | 'link' | 'foot' | 'valueLabel'> & {
+  /** The figure the page shows beside the element (Scan: its card's Total value), in place of the account's own. */
+  value?: number | null;
+};
 
 export function ChartCard({ c, h24, viewKey = 'vs.pf.chart.view', defaultView = 'value', shareAs }: {
   c: PortfolioContext; h24: ChartPoint[] | null;

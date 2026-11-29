@@ -260,6 +260,76 @@ export function windowCurve(
 }
 
 /* ---------------------------------------------------------------------------
+ * DAILY PnL - the PnL calendar of a venue that is not SoDEX (owner 2026-11-29:
+ * "like portfolio page add the option to view pnl calendar in top pnl chart").
+ * ------------------------------------------------------------------------ */
+
+/** The local day a moment falls on, as Portfolio.tsx calDayKey keys it. */
+const dayKey = (t: number): string => {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+};
+const dayStart = (t: number): number => {
+  const d = new Date(t);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+};
+const nextDay = (start: number): number => {
+  const d = new Date(start);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+};
+
+/** Two points further apart than this say nothing about one day (Hyperliquid's month window: one about every 23 h). */
+export const DAY_GAP_MS = 26 * 3_600_000;
+
+/** The cumulative PnL at `t`, on the straight line between the points around it; null outside them or across a gap. */
+function pnlAtTime(pts: ReadonlyArray<{ t: number; pnl: number }>, t: number): number | null {
+  if (!pts.length || t < pts[0]!.t || t > pts[pts.length - 1]!.t) return null;
+  let lo = 0;
+  let hi = pts.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid]!.t <= t) lo = mid; else hi = mid;
+  }
+  const a = pts[lo]!;
+  const b = pts[hi]!;
+  if (a.t === t) return a.pnl;
+  if (b.t === t) return b.pnl;
+  if (b.t - a.t > DAY_GAP_MS) return null;
+  return a.pnl + ((b.pnl - a.pnl) * (t - a.t)) / (b.t - a.t);
+}
+
+/**
+ * Each day's PnL from a venue's windows: the cumulative PnL at the day's end less the one at its start (local
+ * midnights, read on the line between the points around them; today ends at the newest point). A window's series is
+ * cumulative from its own start, so both ends come from the same window, the finest that has them. An end between
+ * two points more than DAY_GAP_MS apart is not read: Hyperliquid's all-time series (a point every two days or more,
+ * 2026-11-29) fills no day, so a calendar shows what the venue can say day by day - its last 30 days - and blank days
+ * before them, never a guess.
+ */
+export function venueDays(equity: Partial<Record<Window, EquityPoint[]>> | undefined): { days: Map<string, number>; first: number | null; last: number | null } {
+  const days = new Map<string, number>();
+  let first: number | null = null;
+  let last: number | null = null;
+  for (const w of ['1d', '7d', '30d', 'all'] as const) {
+    const pts = (equity?.[w] ?? []).filter((p): p is EquityPoint & { pnl: number } => finite(p.t) && finite(p.pnl)).sort((a, b) => a.t - b.t);
+    if (pts.length < 2) continue;
+    const end = pts[pts.length - 1]!;
+    for (let s = dayStart(pts[0]!.t); s <= end.t; s = nextDay(s)) {
+      const k = dayKey(s);
+      if (days.has(k)) continue;
+      const e = nextDay(s);
+      const v0 = pnlAtTime(pts, s);
+      const v1 = e > end.t ? end.pnl : pnlAtTime(pts, e);
+      if (v0 === null || v1 === null) continue;
+      days.set(k, v1 - v0);
+      if (first === null || s < first) first = s;
+      if (last === null || s > last) last = s;
+    }
+  }
+  return { days, first, last };
+}
+
+/* ---------------------------------------------------------------------------
  * FILLS - what the loaded page of fills adds up to.
  * ------------------------------------------------------------------------ */
 

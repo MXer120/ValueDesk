@@ -641,6 +641,8 @@ export function Standing({ d }: { d: PfData }) {
   const m = useMasks();
   const wait = <Skeleton className="pfv-skel-num" />;
   const rank = (s: PfData['month']) => (s === null ? wait : s.rank ? `#${fmt(s.rank, 0)}` : 'Not ranked');
+  // Compact past $100k, the full figure on hover: a whale's all-time PnL ran into the next cell (owner 2026-11-29).
+  const fit = (v: number | null) => (v !== null && Math.abs(v) >= 100_000 ? `${v < 0 ? '−' : '+'}${fmtCompactUsd(Math.abs(v))}` : signedUsd(v));
   return (
     <div className="pfv-sum is-grid">
       <div className="pfv-sum__cell">
@@ -650,7 +652,7 @@ export function Standing({ d }: { d: PfData }) {
       </div>
       <div className="pfv-sum__cell">
         <span className="pfv-sum__k">PnL, 30 days</span>
-        <b className={cx('pfv-sum__v', tone(d.month?.pnl))}>{d.month === null ? wait : m.pnl(signedUsd(d.month.pnl))}</b>
+        <b className={cx('pfv-sum__v', tone(d.month?.pnl))} title={d.month ? signedUsd(d.month.pnl) : undefined}>{d.month === null ? wait : m.pnl(fit(d.month.pnl))}</b>
         <span className="pfv-sum__s">Volume {d.month === null || d.month.volume === null ? DASH : m.funds(fmtCompactUsd(d.month.volume))}</span>
       </div>
       <div className="pfv-sum__cell">
@@ -659,7 +661,7 @@ export function Standing({ d }: { d: PfData }) {
       </div>
       <div className="pfv-sum__cell">
         <span className="pfv-sum__k">PnL, all time</span>
-        <b className={cx('pfv-sum__v', tone(d.ever?.pnl))}>{d.ever === null ? wait : m.pnl(signedUsd(d.ever.pnl))}</b>
+        <b className={cx('pfv-sum__v', tone(d.ever?.pnl))} title={d.ever ? signedUsd(d.ever.pnl) : undefined}>{d.ever === null ? wait : m.pnl(fit(d.ever.pnl))}</b>
         <span className="pfv-sum__s">Volume {d.ever === null || d.ever.volume === null ? DASH : m.funds(fmtCompactUsd(d.ever.volume))}</span>
       </div>
     </div>

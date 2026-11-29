@@ -10,25 +10,25 @@
  *   moved over 7 days, where the money is; then the venue's account (unrealised PnL, positions, open orders, the
  *   largest positions) and On-chain;
  * - the chart (the Portfolio's: its picker, its timeframe switch, its curve): PnL or Total value, PnL first;
- * - Trading, Standing and Volume as the Portfolio's figure grids;
+ * - Trading and Standing as the Portfolio's figure grids (no Volume: Trading has it, owner 2026-11-29);
  * - the band: positions and history, and On-chain with its NFTs.
  */
 import { useMemo, useState, type ReactNode } from 'react';
 import { Panel, Segmented, Shell, ShellHeader, Skeleton, StatusPill, Tabs } from '../bots/kit/kit';
 import { CoinIcon } from '../CoinIcon';
-import { VenueLogo } from '../VenueLogo';
 import { DASH, fmt, fmtUsd, signClass } from '../../format';
 import { Private, useMask } from '../../privacy';
 import { useStored } from '../../hooks';
 import { VENUE_LABEL, type Venue, type Window } from '../../vsApi';
 import type { HlState } from './HlCards';
 import { VenueBand } from './VenueBand';
-import { windowCurve } from './hlModel';
+import { venueDays, windowCurve } from './hlModel';
+import { VenueCardArt, VenueCardBrand, venueCardStyle } from './venueCard';
 import { fmtAgo } from '../copy/TraderCard';
 import { Card, EquityCurve, fmtCompactUsd } from '../portfolio/parts';
 import { RangePicker, ViewSeg } from '../portfolio/RangePicker';
 import { atLevel, type ShareAs } from '../portfolio/PortfolioPage';
-import { fmtSigned } from '../Portfolio';
+import { DayCalendar, fmtSigned } from '../Portfolio';
 import { ShareButton } from '../share/host';
 import { AllocBar, AllocLegend, Fig, ViewAll, shortAddr, signedUsd, tone, useMasks } from '../portfolio/wallet/blocks';
 import { ValueMove } from '../portfolio/wallet/Wallet';
@@ -42,14 +42,15 @@ import '../bots/botsPages.css';
 import '../portfolio/wallet/wallet.css';
 
 type Tab = 'venue' | 'onchain';
-type View = 'pnl' | 'value';
+type View = 'pnl' | 'value' | 'calendar';
 const ROWS = 4;
 
 /** A signed figure that fits: compact past $100k (a whale's week is millions). */
 const signedFit = (v: number) => (Math.abs(v) >= 100_000 ? `${v < 0 ? '−' : '+'}${fmtCompactUsd(Math.abs(v))}` : signedUsd(v));
 
 /* The Portfolio's chart choices and timeframes, over the venue's windows. */
-const VIEWS: ReadonlyArray<readonly [View, string]> = [['pnl', 'PnL'], ['value', 'Total Value']];
+// The PnL calendar as on the Portfolio (owner 2026-11-29), from the venue's own series (hlModel venueDays).
+const VIEWS: ReadonlyArray<readonly [View, string]> = [['pnl', 'PnL'], ['value', 'Total Value'], ['calendar', 'PnL Calendar']];
 const WINS: ReadonlyArray<readonly [Window, string]> = [['1d', '24h'], ['7d', '7d'], ['30d', '30d'], ['all', 'All time']];
 const WIN_WORDS: Record<Window, string> = { '1d': '24h', '7d': '7d', '30d': '30d', all: 'all time' };
 const WIN_RANGE: Record<Window, string> = { '1d': '24H', '7d': '7D', '30d': '30D', all: 'ALL' };
@@ -59,21 +60,23 @@ function VenueChart({ hl, address, shareAs }: { hl: HlState; address: string; sh
   const [view, setView] = useStored<View>('vs.scan.venue.view', 'pnl');
   const [win, setWin] = useStored<Window>('vs.scan.venue.window', '30d');
   const p = hl.trader.data;
-  const curve = p ? windowCurve(p.equity, win, view === 'value' ? 'accountValue' : 'pnl') : null;
+  const cal = view === 'calendar';
+  const curve = p && !cal ? windowCurve(p.equity, win, view === 'value' ? 'accountValue' : 'pnl') : null;
+  const days = useMemo(() => (cal && p ? venueDays(p.equity) : null), [cal, p]);
   const mask = useMask(view === 'value' ? 'funds' : 'pnl');
   const empty = (body: ReactNode) => <div className="pf-chart pf-chart--empty"><p>{body}</p></div>;
   return (
     <Card
       className="pf-card--chart pfx-chart"
       title={<RangePicker value={view} options={VIEWS} onChange={setView} label="Chart" align="start" />}
-      action={(
+      action={cal ? undefined : (
         <span className="pfx-chart__acts">
           {curve && curve.change !== null && (
             <ShareButton
               label={view === 'value' ? 'Share this chart' : 'Share this PnL'}
               make={(b) => b.portfolioCard({
                 range: WIN_RANGE[win], change: curve.change!, ys: curve.points.map((x) => x.v), trades: null, volume: null,
-                value: p?.summary.accountValue ?? null, wallet: address, view, ...shareAs,
+                value: p?.summary.accountValue ?? null, wallet: address, view: view === 'value' ? 'value' : 'pnl', ...shareAs,
               })}
             />
           )}
@@ -88,6 +91,7 @@ function VenueChart({ hl, address, shareAs }: { hl: HlState; address: string; sh
         </div>
       )}
       {!p ? (hl.trader.loading || !hl.trader.settled ? empty(<><span className="pf-spin" aria-hidden="true" />Reading</>) : empty(hl.trader.error ?? 'No history for this wallet.'))
+        : days ? (days.days.size ? <DayCalendar days={days.days} first={days.first} last={days.last} /> : empty('No day-by-day PnL from this venue yet.'))
         : curve && curve.points.length > 1
           ? <EquityCurve win={view === 'value' ? atLevel(curve) : curve} tone={view === 'value' ? 'equity' : 'pnl'} level={view === 'value'} compactAxis clean privacy={view === 'value' ? 'funds' : 'pnl'} />
           : empty(`No ${view === 'value' ? 'account value' : 'PnL'} history in ${win === 'all' ? 'this history' : `the last ${WIN_WORDS[win]}`}.`)}
@@ -156,27 +160,6 @@ function VenueStanding({ hl, venue }: { hl: HlState; venue: Venue }) {
   );
 }
 
-function VenueVolume({ hl }: { hl: HlState }) {
-  const m = useMasks();
-  const s = hl.trader.data?.summary ?? null;
-  const ready = !!hl.trader.data;
-  const wait = <Skeleton className="pfv-skel-num" />;
-  const v = (w: Window) => (ready ? (s?.volume[w] === null || s?.volume[w] === undefined ? DASH : m.funds(fmtCompactUsd(s.volume[w]))) : wait);
-  return (
-    <Shell className="pfv3-fees">
-      <ShellHeader title="Volume" subtitle="Traded, as the venue counts it" />
-      <Panel className="pfv-pad">
-        <div className="pfv-sum is-grid">
-          <Cell k="24 hours" v={v('1d')} />
-          <Cell k="7 days" v={v('7d')} />
-          <Cell k="30 days" v={v('30d')} />
-          <Cell k="All time" v={v('all')} />
-        </div>
-      </Panel>
-    </Shell>
-  );
-}
-
 export function VenueWallet({ hl, venue, address, shareAs }: { hl: HlState; venue: Venue; address: string; shareAs: ShareAs }) {
   const m = useMasks();
   const p = hl.trader.data;
@@ -199,12 +182,16 @@ export function VenueWallet({ hl, venue, address, shareAs }: { hl: HlState; venu
   const alias = aliasFor(address);
   const goBand = (t: Tab) => { setTab(t); requestAnimationFrame(() => document.querySelector('.pfv3-band')?.scrollIntoView({ behavior: 'smooth', block: 'start' })); };
   const loading = hl.trader.loading && !p;
+  // Every share here carries the card's Total value under that name, as the page shows it (owner 2026-11-29).
+  const shares: ShareAs = { ...shareAs, value: total, valueLabel: 'Total value' };
   const moved = week.length > 1 ? week[week.length - 1]! - week[0]! : null;
 
   const card = (
-    <section className="pfv3-card" aria-label="Total value">
+    <section className="pfv3-card is-venue" style={venueCardStyle(venue)} aria-label="Total value">
+      {/* In the venue's own colours (owner 2026-11-29: "trader card ... in venue style & colors"). */}
+      <VenueCardArt venue={venue} />
       <div className="pfv3-card__top">
-        <span className="pfv3-card__brand"><VenueLogo venue={venue} size={18} />{name}</span>
+        <VenueCardBrand venue={venue} />
         <span className="pfv3-card__tr">
           <span className="pfv-id">
             <i className="pfv-id__dot" aria-hidden="true" />
@@ -214,7 +201,7 @@ export function VenueWallet({ hl, venue, address, shareAs }: { hl: HlState; venu
           {moved !== null && (
             <ShareButton
               label="Share this card"
-              make={(b) => b.portfolioCard({ range: '7D', change: moved, ys: week.map((v) => v - week[0]!), trades: null, volume: null, value: total, wallet: address, view: 'value', ...shareAs })}
+              make={(b) => b.portfolioCard({ range: '7D', change: moved, ys: week.map((v) => v - week[0]!), trades: null, volume: null, value: total, wallet: address, view: 'value', ...shares })}
             />
           )}
         </span>
@@ -297,11 +284,11 @@ export function VenueWallet({ hl, venue, address, shareAs }: { hl: HlState; venu
         <div className="pfv3-split">
           <div className="pfv3-left">{combo}</div>
           <div className="pfv3-right">
-            <div className="pf pfx pfv3-chart"><VenueChart hl={hl} address={address} shareAs={shareAs} /></div>
+            <div className="pf pfx pfv3-chart"><VenueChart hl={hl} address={address} shareAs={shares} /></div>
             <VenueTrading hl={hl} />
           </div>
         </div>
-        <div className="pfv3-pair"><VenueStanding hl={hl} venue={venue} /><VenueVolume hl={hl} /></div>
+        <div className="pfv3-pair is-one"><VenueStanding hl={hl} venue={venue} /></div>
         <Shell className="pfv3-band">
           <div className="pfv3-band__bar">
             <div className="pfv-sectabs2">

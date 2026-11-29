@@ -1234,19 +1234,32 @@ function fmtCoinAmount(amount: number, coin: string | null): ReactNode {
  * with the day's figure and the month's total above.
  */
 export function CrossFadeCal({ points, mode }: { points: ChartPoint[]; mode: SeriesMode }) {
-  const mask = useMask('pnl');
   const days = useMemo(() => {
     const out = new Map<string, number>();
     for (let i = 1; i < points.length; i++) {
       const p = points[i]!;
-      const d = new Date(p.ts);
-      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const key = calDayKey(p.ts);
       out.set(key, (out.get(key) ?? 0) + (pnlAt(mode, p) - pnlAt(mode, points[i - 1]!)));
     }
     return out;
   }, [points, mode]);
-  const last = points.length ? new Date(points[points.length - 1]!.ts) : new Date();
-  const first = points.length ? new Date(points[0]!.ts) : new Date();
+  return <DayCalendar days={days} first={points.length ? points[0]!.ts : null} last={points.length ? points[points.length - 1]!.ts : null} />;
+}
+
+/** A day's key in the calendar's map: the local year, month (0-11) and day. */
+export const calDayKey = (ts: number): string => {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+};
+
+/**
+ * The month grid over any day map (calDayKey -> that day's PnL): the Portfolio's series above, and Scan's other venues
+ * (hlModel venueDays, owner 2026-11-29). A day missing from the map is drawn blank, never as 0.
+ */
+export function DayCalendar({ days, first: firstTs, last: lastTs }: { days: ReadonlyMap<string, number>; first: number | null; last: number | null }) {
+  const mask = useMask('pnl');
+  const last = lastTs !== null ? new Date(lastTs) : new Date();
+  const first = firstTs !== null ? new Date(firstTs) : new Date();
   const [month, setMonth] = useState(() => ({ y: last.getFullYear(), m: last.getMonth() }));
   const monthStart = new Date(month.y, month.m, 1);
   const daysIn = new Date(month.y, month.m + 1, 0).getDate();

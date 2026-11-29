@@ -38,6 +38,8 @@ import { OnchainPanel } from './Onchain';
 import { useReserve } from './reserve';
 import { useNftCollections } from './nfts';
 import type { PortfolioContext } from '../../Portfolio';
+import type { Venue } from '../../../vsApi';
+import { VenueCardArt, VenueCardBrand, venueCardStyle } from '../../scan/venueCard';
 import '../../bots/kit/kit.css';
 import '../../bots/botsPages.css';
 import '../../vip.css';
@@ -124,7 +126,7 @@ export function ValueMove({ values, w = 160, h = 44 }: { values: number[]; w?: n
   );
 }
 
-function Card({ c, d, shareAs, still }: { c: PortfolioContext; d: PfData; shareAs?: ShareAs; still?: boolean }) {
+function Card({ c, d, shareAs, still, venue }: { c: PortfolioContext; d: PfData; shareAs?: ShareAs; still?: boolean; venue?: Venue }) {
   const m = useMasks();
   const up = d.today === null || Math.abs(d.today) < 0.005 ? 'neutral' : d.today > 0 ? 'positive' : 'negative';
   // The card leans a little toward the mouse (owner 2026-11-26), as the VIP pass does.
@@ -134,9 +136,11 @@ function Card({ c, d, shareAs, still }: { c: PortfolioContext; d: PfData; shareA
   const vals = win && win.points.length > 1 ? win.points.map((p) => p.v) : null;
   const moved = win?.change ?? null;
   return (
-    <section className="pfv3-card tf-tilt" aria-label="Total value" ref={tilt.ref} onPointerMove={tilt.onMove} onPointerLeave={tilt.onLeave}>
+    <section className={`pfv3-card tf-tilt${venue ? ' is-venue' : ''}`} style={venue ? venueCardStyle(venue) : undefined} aria-label="Total value" ref={tilt.ref} onPointerMove={tilt.onMove} onPointerLeave={tilt.onLeave}>
+      {/* Scan: the venue's card, in its colours (owner 2026-11-29); the Portfolio keeps ValueDesk's. */}
+      {venue && <VenueCardArt venue={venue} />}
       <div className="pfv3-card__top">
-        <span className="pfv3-card__brand"><BrandMark size={18} />ValueDesk</span>
+        {venue ? <VenueCardBrand venue={venue} /> : <span className="pfv3-card__brand"><BrandMark size={18} />ValueDesk</span>}
         <span className="pfv3-card__tr">
           <Identity c={c} />
           {/* The card shows the total and how the value moved over 7 days: that is what it shares (owner 2026-11-28). */}
@@ -208,12 +212,15 @@ export function PortfolioWallet({ c, provider, onOpenMarket, onOpenTab, scan }: 
     );
   }
 
-  const card = <Card c={c} d={d} shareAs={scan?.shareAs} still={!!scan} />;
+  // Scan's shares carry the figure the page shows beside them: Total value, the card's (owner 2026-11-29: "share card
+  // shows different data than actual scan page"; the chart's share said "Account value" over the Perps account only).
+  const shareAs: ShareAs | undefined = scan ? { ...scan.shareAs, value: d.s.total, valueLabel: 'Total value' } : undefined;
+  const card = <Card c={c} d={d} shareAs={shareAs} still={!!scan} venue={scan ? 'sodex' : undefined} />;
   const keys = <div className="pfv3-keys">{scan ? scan.keys : <MoneyKeys c={c} onSwap={() => setSwap(true)} />}</div>;
   // In the Original page's own wrapper (`pf pfx`): its controls' styles start there (the timeframe's sliding mark).
   const chart = (
     <div className="pf pfx pfv3-chart">
-      {scan ? <ChartCard c={c} h24={d.h24} viewKey="vs.scan.chart.view" defaultView="pnl" shareAs={scan.shareAs} /> : <ChartCard c={c} h24={d.h24} />}
+      {scan ? <ChartCard c={c} h24={d.h24} viewKey="vs.scan.chart.view" defaultView="pnl" shareAs={shareAs} /> : <ChartCard c={c} h24={d.h24} />}
     </div>
   );
   const accounts = (

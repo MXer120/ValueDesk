@@ -824,3 +824,47 @@ button.pfo-chainchip:hover { border-color: rgb(var(--ink) / 0.2); }
 .pfo-addrmenu__t { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
 .pfo-addrmenu__t b { font-size: 13px; }
 .pfo-addrmenu__t small { overflow: hidden; font: 400 11.5px var(--font-num); color: var(--tf-muted); text-overflow: ellipsis; white-space: nowrap; }
+
+/* --- Scan round 3 (owner 2026-11-29) ------------------------------------------------------------------------------ */
+/* The card in the venue's own colours (scan/venueCard.tsx; --vc = venueBrand.ts): a ground tinted by it, its light in
+   the top corner, its mark large and faint in the bottom one. Dark in both themes, as every card. */
+.pfv3-card.is-venue {
+  background: linear-gradient(155deg, color-mix(in srgb, var(--vc) 26%, #131315) 0%, color-mix(in srgb, var(--vc) 8%, #0c0c0d) 42%, #09090a 74%, color-mix(in srgb, var(--vc) 12%, #111113) 100%);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--vc) 42%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--vc) 20%, rgb(255 255 255 / 0.06)), 0 28px 60px -30px rgb(0 0 0 / 0.75);
+}
+.pfv3-card__glow { position: absolute; inset: 0; z-index: 0; pointer-events: none; background: radial-gradient(60% 75% at 100% 0%, color-mix(in srgb, var(--vc) 30%, transparent), transparent 72%); }
+.pfv3-card__mark { position: absolute; right: -58px; bottom: -78px; z-index: 0; display: block; line-height: 0; opacity: 0.06; pointer-events: none; transform: rotate(-14deg); }
+.pfv3-card.is-venue > :not(.pfv3-card__glow):not(.pfv3-card__mark) { position: relative; z-index: 1; }
+.pfv3-card__brand.is-venue { gap: 10px; font-size: 15px; }
+.pfv3-card__vlogo { display: inline-grid; flex: none; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: color-mix(in srgb, var(--vc) 16%, rgb(255 255 255 / 0.04)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--vc) 38%, transparent); }
+
+/* Standing: four figures in a row when there is room, two by two in the left column (its figures ran into each other). */
+.pfv3-standing { container: pfvstand / inline-size; }
+@container pfvstand (max-width: 640px) {
+  .pfv3-standing .pfv-sum.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pfv3-standing .pfv-sum.is-grid .pfv-sum__cell:nth-child(2) { padding-right: 0; }
+  .pfv3-standing .pfv-sum.is-grid .pfv-sum__cell:nth-child(3) { padding-left: 0; border-left: 0; }
+  .pfv3-standing .pfv-sum.is-grid .pfv-sum__cell:nth-child(n + 3) { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--pfv-hair); }
+}
+/* No Volume beside it on the other venues: Standing takes the row. */
+.pfv3-pair.is-one { grid-template-columns: minmax(0, 1fr); }
+
+/* The accounts' open row keeps the panel's rounded corners. */
+.pfv3-accounts > .tf-panel { overflow: hidden; }
+
+/* The band's table draws no frame of its own: the site-wide glass rule (html[data-glass] .pf-card) outranked the reset
+   above and drew a second frame, with another radius, inside the panel ("the inside has 2 corners with different
+   radiuses at the top"). */
+html .pfv .pfv3-band .pfv3-hlband.pf.pfx > .pf-card { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+
+/* Scan's All and On-chain tabs stop at 560px and scroll inside (owner 2026-11-29: "Height of bottom element needs to be
+   capped so users start scrolling, rn infinite NFTs"); the tables keep their own fixed height. */
+.pfv-scan .pfv3-band__body.is-grow { height: auto; min-height: 0; max-height: 560px; overflow: hidden; }
+.pfv-scan .pfv3-band__body.is-grow > .pfv-pad { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+@media (max-width: 760px) {
+  .pfv-scan .pfv3-band__body.is-grow { max-height: 520px; }
+}
+/* In Scan's card the 7-day line is narrower, so its figure stays inside the card (it ran past the right edge). */
+.pfv3-combo .pfv3-card__spark .pfv3-move { width: 120px; height: 33px; }
+.pfv3-combo .pfv3-card__row { flex-wrap: wrap; row-gap: 10px; }
+.pfv3-combo .pfv3-card__spark { margin-left: auto; }

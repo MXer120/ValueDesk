@@ -228,6 +228,8 @@ export interface PortfolioFigures {
   label?: string;
   link?: string;
   foot?: string;
+  /** What `value` is called on the page beside the element ("Total value" on Scan); "Account value" when not given. */
+  valueLabel?: string;
 }
 
 const RANGE_WORDS: Record<string, string> = { '24H': 'Last 24 hours', '7D': 'Last 7 days', '14D': 'Last 14 days', '30D': 'Last 30 days', '90D': 'Last 90 days', ALL: 'All time' };
@@ -258,7 +260,7 @@ export function holdingsCard(h: { title: string; total: number; parts: Array<{ l
 
 export function portfolioCard(p: PortfolioFigures): CardData {
   const facts: CardFact[] = [];
-  if (ok(p.value)) facts.push({ label: 'Account value', value: usdShort(p.value), kind: 'usd' });
+  if (ok(p.value)) facts.push({ label: p.valueLabel ?? 'Account value', value: usdShort(p.value), kind: 'usd' });
   if (ok(p.trades)) facts.push({ label: 'Trades', value: p.trades.toLocaleString('en-US'), kind: 'stat' });
   if (ok(p.volume)) facts.push({ label: 'Volume', value: usdShort(p.volume), kind: 'usd' });
   const when = RANGE_WORDS[p.range] ?? p.range;

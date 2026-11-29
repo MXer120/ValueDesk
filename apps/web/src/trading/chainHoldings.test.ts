@@ -4,7 +4,22 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectAddress, nftPicture, parseLifi, parseNfts, priceBase, units, NFT_CHAINS, chainOf } from './chainHoldings';
+import { detectAddress, looksLikeSpam, nftPicture, parseLifi, parseNfts, priceBase, units, NFT_CHAINS, chainOf } from './chainHoldings';
+
+test('spam by its own words: a link or a prize AND a call to act; a link or a word alone is not spam', () => {
+  // Airdropped adverts as eth.blockscout.com served them on 2026-11-29 (every one reputation "ok" there).
+  assert.equal(looksLikeSpam(['Bored Ape Nike Club', 'Bored Ape Nike Club #60', 'COUNTDOWN OVER. MINTING LIVE.  [https://nikentfs.xyz](https://nikentfs.xyz)']), true);
+  assert.equal(looksLikeSpam(['Takashi Murakami X Hublot', null, 'COUNTDOWN OVER. MINTING LIVE. [https://hublotnfts.xyz]']), true);
+  assert.equal(looksLikeSpam(['$5,000 USDC Reward', 'Claim your reward now']), true);
+  assert.equal(looksLikeSpam(['Visit usdt-claim.site to claim', 'USDT']), true);
+  // Not spam: domain names, plain gifts, commemoratives, ValueChain's own.
+  assert.equal(looksLikeSpam(['NamefiNFT', 'vitalik.cloud', 'Namefi NFT of example.com']), false);
+  assert.equal(looksLikeSpam(['Wei Name Service', 'vitalik.wei', 'Wei Name Service: vitalik.wei']), false);
+  assert.equal(looksLikeSpam(['yearn Gift NFT']), false);
+  assert.equal(looksLikeSpam(['Path to Base Mainnet', 'Path to Base Mainnet #470', 'A commemorative NFT to mark our journey towards mainnet.']), false);
+  assert.equal(looksLikeSpam(['SoDEXTreasureBox', 'SOBOX']), false);
+  assert.equal(looksLikeSpam([null, '', undefined]), false);
+});
 
 const fam = (a: string) => detectAddress(a).map((d) => d.family);
 
@@ -94,6 +109,9 @@ test('NFTs: named, scams out, ERC-1155 counted, linked to the explorer', () => {
   assert.equal(out[1]!.collection, 'PASS');
   assert.equal(out[2]!.image, null);
   assert.equal(out[2]!.collection, '0x0400…0000');
+  assert.equal(out.some((n) => n.spam), false);
+  const ads = parseNfts(NFT_CHAINS[1]!, { items: [{ id: '60', metadata: { name: 'Mercedes-Benz #38', description: 'COUNTDOWN OVER. MINTING LIVE.  [https://mercedesnft.xyz](https://mercedesnft.xyz)' }, token: { address_hash: '0x05', name: 'Mercedes Benz', reputation: 'ok' } }] });
+  assert.equal(ads[0]!.spam, true);
 });
 
 test('NFT pictures: only Blockscout thumbnails and IPFS through the one gateway (index.html img-src)', () => {

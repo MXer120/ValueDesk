@@ -20,7 +20,7 @@ import { chainOf, detectAddress, supportedChains, type ChainHolding, type Detect
 import { share, shortAddr, useMasks, ViewAll } from './blocks';
 import type { OnchainState } from './useOnchain';
 import type { NftState } from './nfts';
-import { NftGrid, NftThumb } from './AllView';
+import { NftGrid, NftThumb, SpamToggle } from './AllView';
 import { ShareButton } from '../../share/host';
 import type { ShareAs } from '../PortfolioPage';
 
@@ -242,16 +242,16 @@ function Rows({ rows, dim }: { rows: ChainHolding[]; dim?: boolean }) {
   );
 }
 
-function NftRows({ nfts }: { nfts: NftState }) {
+function NftRows({ nfts, spam = false }: { nfts: NftState; spam?: boolean }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const toggle = (k: string) => setOpen((x) => { const n = new Set(x); if (n.has(k)) n.delete(k); else n.add(k); return n; });
   return (
     <>
-      {nfts.collections.map((c) => [
-        <tr key={c.key} className={cx('is-group', open.has(c.key) && 'is-open')} onClick={() => toggle(c.key)}>
+      {(spam ? nfts.spam : nfts.collections).map((c) => [
+        <tr key={c.key} className={cx('is-group', open.has(c.key) && 'is-open', spam && 'is-dim')} onClick={() => toggle(c.key)}>
           <td><div className="pfo-tbl__asset">
             <span className="pfv-coins__ic"><NftThumb nfts={nfts} k={c.key} icon={c.chainIcon} /></span>
-            <span className="pfo-tbl__t"><b>{c.name}</b><small>NFT collection<span className="pfo-tbl__onchain"> · {c.chainLabel}</span></small></span>
+            <span className="pfo-tbl__t"><b>{c.name}</b><small>{spam ? 'Likely spam' : 'NFT collection'}<span className="pfo-tbl__onchain"> · {c.chainLabel}</span></small></span>
           </div></td>
           <td className="pfo-tbl__chain">{c.chainLabel}</td>
           <td className="pfo-tbl__num"><button type="button" className="pfa-where__more" aria-expanded={open.has(c.key)} onClick={(e) => { e.stopPropagation(); toggle(c.key); }}>{c.count} NFT{c.count === 1 ? '' : 's'}<Chevron /></button></td>
@@ -266,7 +266,7 @@ function NftRows({ nfts }: { nfts: NftState }) {
 
 function Holdings({ o, nfts }: { o: OnchainState; nfts: NftState }) {
   const [all, setAll] = useState(false);
-  const [extra, setExtra] = useState<'none' | 'unpriced' | 'hidden'>('none');
+  const [extra, setExtra] = useState<'none' | 'unpriced' | 'hidden' | 'spam'>('none');
   if (o.total === null && o.loading) return <div className="pfv-skels">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="pfv-skel-row" />)}</div>;
   if (!o.counted.length && !o.unpriced.length && !o.loading && !nfts.collections.length) {
     return <div className="pfv-empty"><EmptyState icon="wallet" title="Nothing on chain" description={o.failed.length ? 'Some chains could not be read just now; they are tried again in a moment.' : 'No coins on the chains read for these addresses.'} /></div>;
@@ -282,6 +282,7 @@ function Holdings({ o, nfts }: { o: OnchainState; nfts: NftState }) {
             <NftRows nfts={nfts} />
             {extra === 'unpriced' && <Rows rows={o.unpriced} dim />}
             {extra === 'hidden' && <Rows rows={o.hidden} dim />}
+            {extra === 'spam' && <NftRows nfts={nfts} spam />}
           </tbody>
         </table>
       </div>
@@ -297,6 +298,7 @@ function Holdings({ o, nfts }: { o: OnchainState; nfts: NftState }) {
             {o.hidden.length} unverified hidden
           </button>
         )}
+        {nfts.spam.length > 0 && <SpamToggle n={nfts.spam.length} on={extra === 'spam'} onChange={(v) => setExtra(v ? 'spam' : 'none')} />}
         {o.failed.map((f) => <StatusPill key={f.id} tone="warning" size="sm" icon="warning" title={f.error}>{f.label}: not read, retrying</StatusPill>)}
         {nfts.loading && <StatusPill size="sm" dot pulse>Reading NFTs</StatusPill>}
       </div>

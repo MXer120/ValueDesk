@@ -351,7 +351,9 @@ function ScanOriginal(props: Omit<PortfolioProps, 'address'> & { address: string
   });
   const shareAs = scanShare(scanned, venue, VENUE_LABEL[venue]);
   return (
-    <div className="scanv scanv--pf">
+    // `tf`: the header's controls (search field, Search, the platform switch) take the kit's radius from it; outside it
+    // they were drawn square (owner 2026-11-29: "a lot of stuff that just doesnt have rounded corners").
+    <div className="scanv scanv--pf tf">
       {!embed && (
         <div className="sxh-bar">
           <Button variant="quiet" icon="arrowLeft" onClick={backToSearch}>New search</Button>

@@ -31,7 +31,7 @@ const ROWS = 10;
 const cx = (...xs: Array<string | false | null | undefined>) => xs.filter(Boolean).join(' ');
 
 interface Piece { bucket: Bucket; where: string; usd: number; amount: number | null; chainIcon?: string }
-interface AssetRow { key: string; symbol: string; icon: { coin?: string; bucket?: Bucket; chain?: string }; name: string; usd: number; pieces: Piece[]; nft?: { count: number; floor: boolean } }
+interface AssetRow { key: string; symbol: string; icon: { coin?: string; bucket?: Bucket; chain?: string }; name: string; usd: number; pieces: Piece[]; nft?: { count: number; floor: boolean }; spam?: boolean }
 
 /** Every asset across the four accounts, by coin, each dollar once (the same rules as summary.ts); each place inside. */
 export function assetRows(d: PfData): AssetRow[] {
@@ -163,9 +163,11 @@ export function AllView({ d, onSection, automation = true, reserve, nfts, shareA
   const segs = useMemo(() => allocationSegments(d, reserve), [d, reserve]);
   // NFT collections as rows after the coins (no published floor yet: they count nothing).
   // NFT collections after the coins, at their floors (valuemint.store, ValueChain only); not in Total value.
-  const nftRows: AssetRow[] = nfts.collections.map((c) => ({
-    key: `#NFT:${c.key}`, symbol: c.name, icon: { chain: c.chainIcon }, name: `${c.count} NFT${c.count === 1 ? '' : 's'} · ${c.chainLabel}`, usd: c.valueUsd ?? 0,
-    pieces: [{ bucket: 'evm', where: c.chainLabel, usd: c.valueUsd ?? 0, amount: c.count, chainIcon: c.chainIcon }], nft: { count: c.count, floor: c.valueUsd !== null },
+  // Airdropped adverts stay out unless asked for (owner 2026-11-29: "hide scam/dust per default").
+  const [spam, setSpam] = useState(false);
+  const nftRows: AssetRow[] = [...nfts.collections, ...(spam ? nfts.spam : [])].map((c) => ({
+    key: `#NFT:${c.key}`, symbol: c.name, icon: { chain: c.chainIcon }, name: `${c.count} NFT${c.count === 1 ? '' : 's'} · ${c.chainLabel}${c.spam ? ' · likely spam' : ''}`, usd: c.valueUsd ?? 0,
+    pieces: [{ bucket: 'evm', where: c.chainLabel, usd: c.valueUsd ?? 0, amount: c.count, chainIcon: c.chainIcon }], nft: { count: c.count, floor: c.valueUsd !== null }, spam: c.spam,
   }));
   const rows = [...assets, ...nftRows];
   const shown = all ? rows : rows.slice(0, ROWS);
@@ -211,7 +213,7 @@ export function AllView({ d, onSection, automation = true, reserve, nfts, shareA
                   const isOpen = open.has(r.key);
                   const sh = total && total > 0 && r.usd > 0 ? r.usd / total : null;
                   return [
-                    <tr key={r.key} className={cx(many && 'is-group', isOpen && 'is-open')} onClick={many ? () => toggle(r.key) : undefined}>
+                    <tr key={r.key} className={cx(many && 'is-group', isOpen && 'is-open', r.spam && 'is-dim')} onClick={many ? () => toggle(r.key) : undefined}>
                       <td><div className="pfo-tbl__asset">
                         <span className="pfv-coins__ic">{r.icon.bucket ? <BucketIcon k={r.icon.bucket} size={26} />
                           : r.nft ? <NftThumb nfts={nfts} k={r.key.slice(5)} icon={r.icon.chain!} />
@@ -253,7 +255,12 @@ export function AllView({ d, onSection, automation = true, reserve, nfts, shareA
               </tbody>
             </table>
           </div>
-          {rows.length > ROWS && <div className="pfo-foot"><ViewAll label={all ? 'Show fewer' : `Show all ${rows.length}`} dir={all ? 'up' : 'down'} onClick={() => setAll(!all)} /></div>}
+          {(rows.length > ROWS || nfts.spam.length > 0) && (
+            <div className="pfo-foot">
+              {rows.length > ROWS && <ViewAll label={all ? 'Show fewer' : `Show all ${rows.length}`} dir={all ? 'up' : 'down'} onClick={() => setAll(!all)} />}
+              {nfts.spam.length > 0 && <SpamToggle n={nfts.spam.length} on={spam} onChange={(v) => { setSpam(v); if (v) setAll(true); }} />}
+            </div>
+          )}
         </div>
       )}
       {!d.c.address && <div className="pfa-connect"><Button variant="primary" icon="wallet" onClick={requestConnect}>Connect a wallet to see yours</Button></div>}
@@ -261,9 +268,21 @@ export function AllView({ d, onSection, automation = true, reserve, nfts, shareA
   );
 }
 
+/** "N likely spam hidden": shows the airdropped adverts (dimmed, unvalued) or hides them again. */
+export function SpamToggle({ n, on, onChange }: { n: number; on: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <button type="button" className="pfo-more" aria-pressed={on} onClick={() => onChange(!on)} title="NFT collections that read as airdropped adverts (a link or a prize with a call to claim, mint or redeem). Never valued.">
+      {on ? `Hide ${n} likely spam` : `${n} likely spam hidden`}
+    </button>
+  );
+}
+
+/** One collection by its key, spam included (shown on request). */
+export const nftOf = (nfts: NftState, k: string) => nfts.collections.find((x) => x.key === k) ?? nfts.spam.find((x) => x.key === k);
+
 /** A collection's first picture, small, as its asset icon (its chain's icon when it has none). */
 export function NftThumb({ nfts, k, icon }: { nfts: NftState; k: string; icon: string }) {
-  const c = nfts.collections.find((x) => x.key === k);
+  const c = nftOf(nfts, k);
   const pic = c?.items.find((n) => n.image)?.image ?? null;
   const [broken, setBroken] = useState(false);
   return pic && !broken
@@ -273,7 +292,7 @@ export function NftThumb({ nfts, k, icon }: { nfts: NftState; k: string; icon: s
 
 /** The NFTs of one collection, as pictures (opened from its row). */
 export function NftGrid({ nfts, k }: { nfts: NftState; k: string }) {
-  const c = nfts.collections.find((x) => x.key === k);
+  const c = nftOf(nfts, k);
   if (!c) return null;
   return (
     <ul className="pfo-nftgrid pfa-nftgrid">

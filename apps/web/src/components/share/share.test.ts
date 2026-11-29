@@ -102,3 +102,12 @@ test('a portfolio share says which chart and window it is (owner 2026-11-28: exa
   assert.match(value.link, /\/scan\?address=/);
   assert.equal(cardView(portfolioCard({ range: '14D', change: 1, ys: [0, 1], trades: null, volume: null, value: null, wallet: W }), ON).bigLabel, 'PnL, last 14 days');
 });
+
+test("a Scan share carries the page's own Total value under that name (owner 2026-11-29: shares showed other data)", () => {
+  // As Scan passes it: the account's own figure first, the page's ShareAs (value + its name) spread over it.
+  const shareAs: { value?: number | null; valueLabel?: string } = { value: 201_388, valueLabel: 'Total value' };
+  const scan = portfolioCard({ range: '30D', change: 54_967, ys: [0, 1], trades: null, volume: null, value: 149_000, wallet: W, title: '0x1978…fe04 on SoDEX', label: 'Scan', ...shareAs });
+  assert.deepEqual(scan.facts.map((f) => [f.label, f.value]), [['Total value', '$201K']]);
+  const own = portfolioCard({ range: '30D', change: 1, ys: [0, 1], trades: null, volume: null, value: 9_000, wallet: W });
+  assert.equal(own.facts[0]!.label, 'Account value');
+});

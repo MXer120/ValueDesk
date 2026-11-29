@@ -171,7 +171,8 @@ function TrackMenu({ address }: { address: string }) {
   }, [open]);
   return (
     <div className="sxh-track" ref={box}>
-      <Button variant="secondary" size="md" icon="star" aria-expanded={open} onClick={() => setOpen(!open)} className={cx(inLists.length > 0 && 'is-tracked')}>
+      {/* A crosshair, not a star (owner 2026-11-29: "the track button is bad btw, it should be a crosshair icon"). */}
+      <Button variant="secondary" size="md" icon="crosshair" aria-expanded={open} onClick={() => setOpen(!open)} className={cx(inLists.length > 0 && 'is-tracked')}>
         {inLists.length ? (inLists.length === 1 ? inLists[0]!.name : `${inLists.length} lists`) : 'Track'}
       </Button>
       {open && (

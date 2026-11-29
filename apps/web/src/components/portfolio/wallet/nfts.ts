@@ -42,10 +42,15 @@ export interface NftCollection {
   /** What its NFTs are worth together at their floors, USD; null when none is valued. */
   valueUsd: number | null;
   floorSource: string | null;
+  /** One of its NFTs reads as an airdropped advert (chainHoldings looksLikeSpam): the whole contract is spam. */
+  spam: boolean;
 }
 
 export interface NftState {
+  /** What the wallet holds, spam left out (owner 2026-11-29: "hide scam/dust per default"). */
   collections: NftCollection[];
+  /** The airdropped adverts, shown only on request and never valued. */
+  spam: NftCollection[];
   loading: boolean;
   /** Chains whose explorer did not answer. */
   failed: string[];
@@ -118,7 +123,9 @@ export function useNftCollections(owner: string | null, enabled = true): NftStat
         const g = groups.get(key) ?? {
           key, chain: n.chain, chainLabel: n.chainLabel, chainIcon: n.chainIcon, contract: n.contract, name: n.collection, count: 0, items: [],
           floorSoso: f?.floor ?? null, floorUsd: f?.floor != null && soso !== null ? f.floor * soso : null, valueUsd: null, floorSource: f?.floor != null ? 'valuemint.store' : null,
+          spam: false,
         };
+        if (n.spam) g.spam = true;
         const tier = n.tier ?? (n.contract.toLowerCase() === SOBOX ? boxLevel.get(n.id) ?? null : null);
         const tf = tier && f ? f.tiers[tier]?.floor ?? null : null;
         const floorSoso = tf ?? f?.floor ?? null;
@@ -129,8 +136,10 @@ export function useNftCollections(owner: string | null, enabled = true): NftStat
         groups.set(key, g);
       }
     }
+    const all = [...groups.values()].sort((a, b) => (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || b.count - a.count || a.name.localeCompare(b.name));
     return {
-      collections: [...groups.values()].sort((a, b) => (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || b.count - a.count || a.name.localeCompare(b.name)),
+      collections: all.filter((g) => !g.spam),
+      spam: all.filter((g) => g.spam).map((g) => ({ ...g, valueUsd: null })),
       loading: NFT_CHAINS.some((c) => by[c.key] === 'loading' || (owner && enabled && by[c.key] === undefined)),
       failed: NFT_CHAINS.filter((c) => by[c.key] === 'failed').map((c) => c.label),
     };

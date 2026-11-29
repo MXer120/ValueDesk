@@ -56,6 +56,7 @@ const PATHS = {
   arrowLeft: <path d="M12 4.5 6.5 10l5.5 5.5" />,
   arrowRight: <path d="M8 4.5 13.5 10 8 15.5" />,
   star: <path d="m10 3.8 1.9 3.9 4.2.6-3 3 .7 4.2L10 13.5l-3.8 2 .7-4.2-3-3 4.2-.6z" />,
+  crosshair: <><circle cx="10" cy="10" r="5.6" /><path d="M10 2.6v4M10 13.4v4M2.6 10h4M13.4 10h4" /><circle cx="10" cy="10" r="0.6" /></>,
   wallet: <><rect x="3" y="5.5" width="14" height="10" rx="2.4" /><path d="M3 8.5h10.5M13 12h1.5" /></>,
   share: <><path d="M10 12.5V3.5M6.8 6.7 10 3.5l3.2 3.2" /><path d="M5.5 10v4.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5V10" /></>,
   pen: <><path d="M12.8 4.2 15.8 7.2 7.6 15.4 4 16l.6-3.6z" /><path d="M11.3 5.7l3 3" /></>,

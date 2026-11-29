@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { TraderProfile, VsPosition } from '../../vsApi';
-import { analyticsSuspectNote, chartValueIsPnl, curveOf, exposureOf, fillStats, hasActivity, marginOf, maxDrawdownOf, priceDp, unrealizedOf, windowCurve } from './hlModel';
+import { analyticsSuspectNote, chartValueIsPnl, curveOf, exposureOf, fillStats, hasActivity, marginOf, maxDrawdownOf, priceDp, unrealizedOf, venueDays, windowCurve } from './hlModel';
 
 test('analyticsSuspectNote: one sentence per flag, null when the history is usable', () => {
   assert.equal(analyticsSuspectNote(null), null);
@@ -156,4 +156,28 @@ test('chartValueIsPnl: SoDEX analytics that never saw a deposit (value == PnL at
   assert.equal(chartValueIsPnl([pt(1e6, 0), pt(1.1e6, 1e5), pt(1.2e6, 2e5)]), null); // deposits recorded
   assert.equal(chartValueIsPnl([pt(10, 10), pt(10, 10)]), null); // too few points to mean anything
   assert.equal(chartValueIsPnl(null), null);
+});
+
+test('venueDays: each day = PnL at its end less at its start, finest window first, no day across a long gap', () => {
+  const H = 3_600_000;
+  const d0 = new Date(2026, 10, 10).getTime(); // local midnight, Nov 10
+  const pt = (h: number, pnl: number) => ({ t: d0 + h * H, accountValue: null, pnl });
+  // 30d: a point every 12 h from Nov 10 00:00; +100 a day on Nov 10, -40 on Nov 11, +10 on Nov 12 (to 12:00, the newest).
+  const month = [pt(0, 0), pt(12, 50), pt(24, 100), pt(36, 80), pt(48, 60), pt(60, 70)];
+  // all: a point every 48 h - no day can be read from it.
+  const all = [pt(-96, -500), pt(-48, -300), pt(0, 0)];
+  const r = venueDays({ '30d': month, all });
+  const k = (day: number) => { const d = new Date(2026, 10, day); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
+  assert.equal(r.days.get(k(10)), 100);
+  assert.equal(r.days.get(k(11)), -40);
+  assert.equal(r.days.get(k(12)), 10);
+  assert.equal(r.days.has(k(8)), false, 'the 48-hour steps of the all-time series say nothing about one day');
+  assert.equal(r.days.has(k(9)), false);
+  assert.equal(r.first, d0);
+  // A finer window wins its days; a step past 26 h leaves a day blank.
+  const week = [pt(24, 0), pt(30, 5), pt(36, 7), pt(42, 9), pt(48, 12)];
+  assert.equal(venueDays({ '7d': week, '30d': month }).days.get(k(11)), 12);
+  const gap = [pt(0, 0), pt(30, 10), pt(48, 20)];
+  assert.equal(venueDays({ '30d': gap }).days.has(k(10)), false);
+  assert.equal(venueDays(undefined).days.size, 0);
 });

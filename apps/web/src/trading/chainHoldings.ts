@@ -296,7 +296,8 @@ async function readValueChain(owner: string): Promise<Base[]> {
     if (!t || (t.type && t.type !== 'ERC-20')) continue;
     const amount = units(b.value, Number(t.decimals ?? 18));
     if (!(amount > 0) || !t.symbol) continue;
-    out.push({ chain: VALUECHAIN.key, chainLabel: VALUECHAIN.label, chainIcon: VALUECHAIN.icon, owner, symbol: t.symbol, name: t.name ?? t.symbol, token: String(t.address_hash ?? t.address ?? '').toLowerCase(), amount, verified: true });
+    // A token named like an advert ("Visit claim-usdt.xyz to redeem") is airdropped spam: hidden like any unverified one.
+    out.push({ chain: VALUECHAIN.key, chainLabel: VALUECHAIN.label, chainIcon: VALUECHAIN.icon, owner, symbol: t.symbol, name: t.name ?? t.symbol, token: String(t.address_hash ?? t.address ?? '').toLowerCase(), amount, verified: !looksLikeSpam([t.name, t.symbol]) });
   }
   return out;
 }
@@ -615,6 +616,27 @@ export interface Nft {
   link: string;
   /** Its rarity tier from its own metadata (a Tier, Rarity, Level or Grade trait), when it has one. */
   tier: string | null;
+  /** Airdropped spam by its own words (looksLikeSpam): hidden unless asked for, never valued. */
+  spam: boolean;
+}
+
+/*
+ * SPAM, BY ITS OWN WORDS (owner 2026-11-29: "hide scam/dust per default e.g. these nfts and tokens which try to scam
+ * people that are sent to millions of wallets"). The explorers' own flag does not catch them: on 2026-11-29 every one
+ * of the fake "Bored Ape Nike Club", "Takashi Murakami X Hublot" and "BAYC Otherside Land" NFTs on a well-known wallet
+ * was reputation "ok" on eth.blockscout.com. What they all carry is an advert: a link AND a call to act on it
+ * ("COUNTDOWN OVER. MINTING LIVE. [https://nikentfs.xyz]"), or a prize in dollars to claim ("$5,000 USDC reward").
+ * A link alone is not enough (a domain-name NFT is named "example.com"), nor a word alone ("Yearn Gift NFT").
+ */
+const LINK = /(https?:\/\/|www\.|\bt\.me\/|\b[a-z0-9][a-z0-9-]{0,40}\.(xyz|top|site|online|app|club|live|link|vip|pro|fun|gift|win|claims?|rewards?|io|com|net|org|cc|me|co|us|info|tech|space|website|store|shop|biz|lol|today|world|network|finance|events?|games?|tokens?|bond|cash|money)\b)/i;
+const ACT = /\b(claim|claiming|reward|rewards|airdrop|airdropped|voucher|redeem|eligible|minting live|mint now|free mint|countdown|bonus|giveaway|prize|congratulations|you (have )?won|activate|withdraw now|get your)\b/i;
+const PRIZE = /(\$\s?\d[\d,.]*\s?k?|\b\d[\d,.]*\s?(usdt|usdc|eth|weth)\b)/i;
+
+/** Whether these words (a name, a symbol, a description) read as an airdropped advert. */
+export function looksLikeSpam(texts: ReadonlyArray<string | null | undefined>): boolean {
+  const t = texts.filter((x): x is string => typeof x === 'string' && x.length > 0).join(' | ').slice(0, 2_000);
+  if (!t) return false;
+  return ACT.test(t) && (LINK.test(t) || PRIZE.test(t));
 }
 
 /** The first Tier, Rarity, Level or Grade trait (the same rule as the server's floors, valuedesk/nftFloors.ts). */
@@ -646,7 +668,7 @@ export const NFT_CHAINS: ReadonlyArray<ChainInfo & { host: string }> = [
 
 interface RawNft {
   id?: string; image_url?: string | null; media_url?: string | null; media_type?: string | null; value?: string; token_type?: string;
-  thumbnails?: Record<string, string> | null; metadata?: { name?: string; image?: string; attributes?: unknown } | null;
+  thumbnails?: Record<string, string> | null; metadata?: { name?: string; image?: string; description?: string; attributes?: unknown } | null;
   token?: { address_hash?: string; name?: string | null; symbol?: string | null; type?: string; reputation?: string | null } | null;
 }
 
@@ -686,6 +708,7 @@ export function parseNfts(chain: ChainInfo & { host: string }, body: { items?: R
       image: picture(n), standard: n.token_type ?? t.type ?? 'ERC-721', count: Math.max(1, Number(n.value) || 1),
       link: `${chain.host}/token/${t.address_hash}/instance/${id}`,
       tier: nftTier(n.metadata?.attributes),
+      spam: looksLikeSpam([t.name, t.symbol, n.metadata?.name, typeof n.metadata?.description === 'string' ? n.metadata.description : null]),
     });
   }
   return out;
