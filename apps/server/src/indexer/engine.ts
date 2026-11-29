@@ -202,6 +202,9 @@ const CACHE_MAX = 50_000;
  * in up to 15 minutes more: under 1% of a day, 0.15% of a week.
  */
 const STATS_FROM_STEP = 15 * 60_000;
+/** prereadTomorrow: how long before 00:00 UTC, and the windows whose first day moves to a finished, cold day then (1d's is today). */
+const PREREAD_MS = 3 * HOUR_MS;
+const PREREAD_WINDOWS: readonly BoardWindow[] = ['7d', '30d', '90d'];
 export function statsFrom(window: BoardWindow, now: number): number {
   const f = windowStart(window, now);
   return f > 0 ? Math.floor(f / STATS_FROM_STEP) * STATS_FROM_STEP : f;
@@ -2273,6 +2276,7 @@ export class Indexer {
       lap('tracking');
       await this.sweepStats(now);
       lap('sweep');
+      this.prereadTomorrow(now, built);
     } finally {
       this.lastBuildStepMs = steps;
       this.building = false;
@@ -2280,6 +2284,42 @@ export class Indexer {
       this.lastBuildMs = Date.now() - t0;
     }
   }
+
+  /**
+   * In the PREREAD_MS before 00:00 UTC: the days the PREREAD_WINDOWS' first days move to then, read ahead for this build's
+   * picks of those windows (store.ts prereadDays: the reason, the measurements, and why the figures stay the same).
+   * In the background, one read at a time on a reader thread the boards' own reads pass by; one pass at a time, and a
+   * later build's pass reads only what is not held yet (new picks).
+   */
+  private prereadTomorrow(now: number, built: Map<string, BoardRow>): void {
+    const next = (dayOf(now) + 1) * DAY_MS;
+    if (this.prereading || this.stopped || next - now > PREREAD_MS || !this.store.dayScanStatus?.on) return;
+    const jobs: Array<{ venue: Venue; dayStart: number; addresses: string[] }> = [];
+    for (const window of PREREAD_WINDOWS) {
+      const dayStart = dayOf(statsFrom(window, next)) * DAY_MS;
+      for (const venue of VENUES) {
+        const prefix = `${venue}|${window}|`;
+        const addresses: string[] = [];
+        for (const k of built.keys()) if (k.startsWith(prefix)) addresses.push(k.slice(prefix.length));
+        if (addresses.length) jobs.push({ venue, dayStart, addresses });
+      }
+    }
+    if (!jobs.length) return;
+    this.prereading = true;
+    void (async () => {
+      try {
+        for (const j of jobs) {
+          if (this.stopped) break;
+          await this.store.prereadDays(j.venue, j.addresses, j.dayStart);
+        }
+      } catch (e) {
+        this.lastError = `preread: ${String(e)}`;
+      } finally {
+        this.prereading = false;
+      }
+    })();
+  }
+  private prereading = false;
 
   /** Build one board, write it, queue the reads it still needs. Returns every address it wants indexed. */
   private async buildBoard(

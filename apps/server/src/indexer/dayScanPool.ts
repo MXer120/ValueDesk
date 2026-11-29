@@ -37,7 +37,7 @@ export const dayScanThreads = (): number => {
 const DEATH_WINDOW_MS = 60_000;
 const DEATHS_MAX = 3;
 
-type Slot = { w: Worker; flying: Map<number, { resolve: (r: DayScanResult) => void; reject: (e: Error) => void }> };
+type Slot = { w: Worker; flying: Map<number, { resolve: (r: DayScanResult) => void; reject: (e: Error) => void; low: boolean }>; low: number };
 
 export class DayScanPool {
   private slots: Array<Slot | null>;
@@ -64,15 +64,22 @@ export class DayScanPool {
     return n;
   }
 
-  scan(ask: Omit<DayScanAsk, 'id'>): Promise<DayScanResult> {
+  /**
+   * `low`: a read nobody waits for (the read-ahead before 00:00 UTC, engine.ts prereadTomorrow). Those all go to the last
+   * thread, and the other reads pass a thread with one in flight by whenever there is another: a cold day of a market maker
+   * takes minutes, and a board's read queued behind it waited that long.
+   */
+  scan(ask: Omit<DayScanAsk, 'id'>, low = false): Promise<DayScanResult> {
     if (!this.on) return Promise.reject(new Error('day scan threads off'));
     // The least busy thread: a market maker's day on one does not hold up the reads queued behind it on another.
-    let at = 0;
-    for (let i = 1; i < this.slots.length; i++) if ((this.slots[i]?.flying.size ?? 0) < (this.slots[at]?.flying.size ?? 0)) at = i;
+    const load = (i: number) => { const s = this.slots[i]; return s ? s.flying.size + (s.low > 0 ? 1_000_000 : 0) : 0; };
+    let at = low ? this.slots.length - 1 : 0;
+    if (!low) for (let i = 1; i < this.slots.length; i++) if (load(i) < load(at)) at = i;
     const slot = this.slots[at] ?? this.spawn(at);
     const id = this.nextId++;
+    if (low) slot.low++;
     return new Promise<DayScanResult>((resolve, reject) => {
-      slot.flying.set(id, { resolve, reject });
+      slot.flying.set(id, { resolve, reject, low });
       slot.w.postMessage({ ...ask, id } satisfies DayScanAsk);
     });
   }
@@ -92,12 +99,13 @@ export class DayScanPool {
   private spawn(i: number): Slot {
     const w = new Worker(new URL(import.meta.url), { workerData: { dayScanThread: true, path: this.path }, resourceLimits: { maxOldGenerationSizeMb: 1_536 } });
     w.unref();
-    const slot: Slot = { w, flying: new Map() };
+    const slot: Slot = { w, flying: new Map(), low: 0 };
     this.slots[i] = slot;
     w.on('message', (m: Answer) => {
       const f = slot.flying.get(m.id);
       if (!f) return;
       slot.flying.delete(m.id);
+      if (f.low) slot.low--;
       this.spentMs += m.ms;
       if (m.error !== undefined) {
         this.failed++;

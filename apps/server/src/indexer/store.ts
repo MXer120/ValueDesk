@@ -739,7 +739,7 @@ type ScanJob = { venue: Venue; address: string; from: number; to: number; cursor
  * A finished day's fills from some time on, as the scan ate them (partialDayAsync): a later start
  * in that day is summed from these, not read again. `sym` indexes `syms`; null PnL and fee are NaN.
  */
-type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Float64Array; pnl: Float64Array; fee: Float64Array; side: Int8Array; src: Int8Array; sym: Uint16Array; syms: string[] };
+type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Float64Array; pnl: Float64Array; fee: Float64Array; side: Int8Array; src: Int8Array; sym: Uint16Array; syms: string[]; pre?: number };
 /**
  * Rows held for partial days, in all and per day (~45 bytes a row, off the JS heap but for the names).
  *
@@ -750,6 +750,13 @@ type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Floa
  */
 const HELD_ROWS_MAX = 30_000_000;
 const HELD_DAY_MAX = 5_000_000;
+/**
+ * Rows read ahead for the day after 00:00 UTC (prereadDays), held ON TOP of HELD_ROWS_MAX until a build first uses them
+ * (`pre` = when read): counted in the cap, they would push out the first days today's builds still read, and at the
+ * cap's edge that thrashes (above). Not used within PRE_KEEP_MS: they count like any other held day again.
+ */
+const PREREAD_ROWS_MAX = 20_000_000;
+const PRE_KEEP_MS = 4 * 3_600_000;
 
 /** Rows as the held cache keeps them, or null when the arrays could not give one back as it was read. */
 function packHeld(ver: number, from: number, rows: ScanRow[]): HeldRows | null {
@@ -1625,8 +1632,11 @@ export class IndexStore {
   }
 
   /** The partial days held in memory (partialDayAsync), for the status. */
-  get heldPartials(): { days: number; rows: number; hits: number; scans: number; evicted: number } {
-    return { days: this.held.size, rows: this.heldRows, hits: this.heldHits, scans: this.heldScans, evicted: this.heldEvicted };
+  get heldPartials(): { days: number; rows: number; hits: number; scans: number; evicted: number; preRows: number; preReads: number; preUsed: number } {
+    return {
+      days: this.held.size, rows: this.heldRows, hits: this.heldHits, scans: this.heldScans, evicted: this.heldEvicted,
+      preRows: this.preRows, preReads: this.preReads, preUsed: this.preUsed,
+    };
   }
 
   /**
@@ -2770,6 +2780,11 @@ export class IndexStore {
       this.held.delete(dk);
       this.held.set(dk, held);
       this.heldHits++;
+      if (held.pre !== undefined) {
+        held.pre = undefined;
+        this.preRows -= held.n;
+        this.preUsed++;
+      }
       await this.eatHeld(job, held, pause);
     } else {
       this.heldScans++;
@@ -2863,8 +2878,17 @@ export class IndexStore {
     this.letGo(dk);
     this.held.set(dk, h);
     this.heldRows += n;
-    for (const old of this.held.keys()) {
-      if (this.heldRows <= HELD_ROWS_MAX) break;
+    if (h.pre !== undefined) this.preRows += n;
+    if (this.heldRows - this.preRows <= HELD_ROWS_MAX) return;
+    const now = Date.now();
+    for (const [old, x] of this.held) {
+      if (this.heldRows - this.preRows <= HELD_ROWS_MAX) break;
+      if (x.pre !== undefined) {
+        // Read ahead and not used yet: kept, until PRE_KEEP_MS says nobody will.
+        if (now - x.pre < PRE_KEEP_MS) continue;
+        x.pre = undefined;
+        this.preRows -= x.n;
+      }
       this.letGo(old);
       this.heldEvicted++;
     }
@@ -2875,12 +2899,67 @@ export class IndexStore {
     if (!h) return;
     this.held.delete(dk);
     this.heldRows -= h.n;
+    if (h.pre !== undefined) this.preRows -= h.n;
   }
 
   private dropHeld(): void {
     this.held.clear();
     this.heldRows = 0;
+    this.preRows = 0;
     this.heldGen++;
+  }
+  /** Held rows read ahead and not used yet (`pre`), and since this start: read-ahead reads, and days a build found so. */
+  private preRows = 0;
+  private preReads = 0;
+  private preUsed = 0;
+
+  /**
+   * Read ahead (2026-11-29): the whole UTC day starting `dayStart` for these wallets, on the reader threads as a low read
+   * (dayScanPool.ts), held as partialDayRead would hold it, so a later start inside that day is summed from memory.
+   *
+   * Why: at 00:00 UTC the 7d / 30d / 90d windows' first days move to a day nobody has read from a start inside it, and
+   * those days are cold on disk. The first build after midnight read them for every pick (3 reader threads in disk wait,
+   * ~250 reads/s each) and took 40 min on 2026-11-28, 55 min on 11-27, 45+ on 11-29: the boards stood that long,
+   * against an hour to "degraded". engine.ts prereadTomorrow asks for them in the hours before; the figures are those
+   * the same read gives at 00:00 (same rows, same loop), and a day written to meanwhile (dayVersion) is not kept.
+   * Only a finished day, only on reader threads (never on the indexer's thread), `inFlight` reads at a time, at most
+   * PREREAD_ROWS_MAX rows waiting. Returns the reads made.
+   */
+  async prereadDays(venue: Venue, addresses: Iterable<string>, dayStart: number, inFlight = 1): Promise<number> {
+    const pool = this.dayScans;
+    const end = dayStart + DAY;
+    if (!pool?.on || dayStart % DAY !== 0 || end > Date.now()) return 0;
+    const d0 = dayStart / DAY;
+    const heldFor = (dk: string): boolean => {
+      const h = this.held.get(dk);
+      return !!h && h.ver === (this.dayVersion.get(dk) ?? 0) && h.from <= dayStart;
+    };
+    const todo: string[] = [];
+    for (const address of new Set(addresses)) {
+      if (!this.withAgg(venue, address, false) || this.frozenDay(venue, address, d0)) continue;
+      if (!heldFor(`${venue}|${address}|${d0}`)) todo.push(address);
+    }
+    let made = 0;
+    let i = 0;
+    const lane = async (): Promise<void> => {
+      while (i < todo.length && pool.on && this.preRows < PREREAD_ROWS_MAX) {
+        const address = todo[i++]!;
+        const wk = `${venue}|${address}`;
+        const dk = `${wk}|${d0}`;
+        if (heldFor(dk)) continue;
+        const ver = this.dayVersion.get(dk) ?? 0;
+        const gen = this.heldGen;
+        const gone = this.rowsGone.get(wk) ?? 0;
+        const r = await pool.scan({ venue, address, fromT: dayStart, end, keep: true }, true).catch(() => null);
+        made++;
+        this.preReads++;
+        if (!r?.held || this.preRows + r.held.n > PREREAD_ROWS_MAX) continue;
+        if ((this.dayVersion.get(dk) ?? 0) !== ver || this.heldGen !== gen || (this.rowsGone.get(wk) ?? 0) !== gone || heldFor(dk)) continue;
+        this.putHeld(dk, { ...r.held, ver, from: dayStart, pre: Date.now() });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, inFlight) }, lane));
+    return made;
   }
 
   /**
