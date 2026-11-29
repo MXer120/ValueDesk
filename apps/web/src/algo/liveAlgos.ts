@@ -1,6 +1,8 @@
 /**
- * Real algo orders are switched off for now: only practice runs start, in this browser or on an
- * executor. The ticket says so, and the browser runner and the executor client refuse one anyway.
+ * Real algo orders are ON for every wallet since 2026-11-29 (owner: the ticket said "Real algo orders are off for now"
+ * and "ValueDesk executor not set up" - "This should be possible fix"). The executor has its own switch
+ * (EXECUTOR_LIVE_ALGOS=1 in server 2's executor.env): it is turned on first, so this page never offers what the
+ * executor still refuses. Set this back to false to make every new algo a practice run again (running ones go on).
  *
  * THE LIVE TEST'S WALLETS, ON A DEV SERVER ONLY. `VITE_LIVE_ALGOS_WALLETS` (comma-separated
  * addresses, in apps/web/.env.local) lets those wallets start real algos, so the live test
@@ -9,7 +11,7 @@
  * reads none of it, whatever the variable says, and deploy/release/build-web.sh exports it empty:
  * no wallet of a deployed site starts a real algo until LIVE_ALGOS is on for everyone.
  */
-export const LIVE_ALGOS = false;
+export const LIVE_ALGOS: boolean = true;
 
 export const LIVE_ALGOS_OFF = 'Real algo orders are off for now. Turn on Practice run to try one against the live market.';
 

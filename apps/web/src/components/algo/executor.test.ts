@@ -75,6 +75,10 @@ test('blocked: an executor that cannot start, with or without a wallet; never co
   assert.equal(key?.short, 'Self-hosted copier key missing');
   assert.match(key!.message, /Or open Advanced/);
   assert.equal(blockedState('hosted', { ready: false, why: 'Accept the terms of the ValueDesk executor in Copy → Set up.' }, true)?.short, 'ValueDesk executor not set up');
+  // Real algos switched off is not the executor's setup (owner 2026-11-29: the ticket read "ValueDesk executor not set up").
+  const off = blockedState('hosted', { ready: false, why: 'Real algo orders are off for now. Turn on Practice run to try one against the live market.' }, true);
+  assert.equal(off?.short, 'Real algos off');
+  assert.doesNotMatch(off!.message, /Open Advanced|not set up/);
 });
 
 test('only this browser from a close-only place, or where the country is unknown; not open, not blocked', async () => {

@@ -21,8 +21,15 @@ test('the variable is read on a dev server only: its addresses, lower-case, and 
   assert.equal(LIVE_ALGOS_WALLETS.size, 0, 'outside Vite (no import.meta.env) there are none');
 });
 
-test('a listed wallet may start a real algo; every other one only practice runs, while real algos are off', () => {
-  assert.equal(LIVE_ALGOS, false);
+test('real algos are on for every wallet (owner 2026-11-29); a practice run always starts', () => {
+  assert.equal(LIVE_ALGOS, true);
+  assert.equal(liveAlgosFor('0x00000000000000000000000000000000000000cc', new Set()), true);
+  assert.equal(liveAlgosFor(null, new Set()), true, 'the switch, not the wallet: the ticket asks for a wallet itself');
+  assert.doesNotThrow(() => requirePaperAlgo({ kind: 'twap', paper: false }, B, new Set()));
+  assert.doesNotThrow(() => requirePaperAlgo({ kind: 'twap', paper: true }, null, new Set()));
+});
+
+test('with the switch off: a listed wallet may start a real algo; every other one only practice runs', { skip: LIVE_ALGOS ? 'real algos are on' : false }, () => {
   const listed = liveAlgoWalletsFrom(A, true);
   assert.equal(liveAlgosFor(A.toLowerCase(), listed), true);
   assert.equal(liveAlgosFor(B, listed), false);
@@ -46,7 +53,7 @@ test('real bots: the beta channel (its door lets in only listed wallets) or the 
   const { liveBotsFor } = await import('./liveAlgos');
   const w = '0x04fb000000000000000000000000000000000277';
   assert.equal(liveBotsFor(w, true, new Set()), true, 'beta');
-  assert.equal(liveBotsFor(w, false, new Set()), false, 'main site: practice only');
+  assert.equal(liveBotsFor(w, false, new Set()), LIVE_ALGOS, 'main site: real once real algos are on, else practice only');
   assert.equal(liveBotsFor(w, false, new Set([w])), true, 'the live-algo test wallet');
   assert.equal(liveBotsFor(null, true, new Set()), false);
 });
