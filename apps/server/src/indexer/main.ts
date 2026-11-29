@@ -9,6 +9,8 @@
  * indexer and take over from it (handover.ts, standby.ts). Without it a start finds the writer lock free or refuses
  * (exit 73): never two writers.
  */
+// First: the settings file (envFile.ts), so every module below reads its values; a handover applies a changed one.
+import './envFile.js';
 import './fetchThreadOn.js';
 import { runIndexer, WriterLockHeld, type Running } from './worker.js';
 import { startStandby } from './standby.js';
