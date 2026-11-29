@@ -35,6 +35,9 @@ function stored(): Sample {
   }
 }
 
+/** The page reads the wallet's referrals again this often while it is looked at: the server works credits out each minute. */
+const REFRESH_MS = 60_000;
+
 export function ReferralsPage({ address, provider }: { address: string | null; provider: Eip1193Provider | null }) {
   const [pick, setPick] = useState(stored);
   const real = useInviteMeState(address);
@@ -42,12 +45,14 @@ export function ReferralsPage({ address, provider }: { address: string | null; p
   const demo = useMemo(() => (sample ? sampleMe(pick === 'vip') : null), [sample, pick]);
   const sodex = useSodexRewards(sample ? null : address, provider);
   const demoSodex = useMemo(() => (sample ? sampleSodex() : null), [sample]);
-  // A page left open over a Tuesday 12:00 UTC: the new week's claim is read when the tab is looked at again.
+  // A page left open over a Tuesday 12:00 UTC: the new week's claim is read when the tab is looked at again. And every
+  // REFRESH_MS while it is looked at, so new fees and credits come in by themselves (owner 2026-11-29: "users see their fees").
   useEffect(() => {
     if (!address) return;
     const back = () => { if (document.visibilityState === 'visible') void loadMe(address); };
     document.addEventListener('visibilitychange', back);
-    return () => document.removeEventListener('visibilitychange', back);
+    const t = window.setInterval(back, REFRESH_MS);
+    return () => { document.removeEventListener('visibilitychange', back); window.clearInterval(t); };
   }, [address]);
   const { me, error, loading, absent } = demo ? { me: demo, error: false, loading: false, absent: false } : real;
   // New credit since this wallet last looked: counted once (analytics, after consent only).

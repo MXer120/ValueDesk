@@ -208,4 +208,10 @@ export interface InviteMe {
   days?: CreditDay[];
   /** Joins with this wallet's code this week, of INVITES_PER_WEEK (absent: a server from before the limit). */
   invites?: { week: number; max: number; resetsAt: number };
+  /**
+   * How fresh this is (absent: a server from before 2026-11-29). `counted`: the volume and fees of this wallet and its
+   * referrals are counted up to then (the earliest of them; null: none of them was read yet). `credited`: when the
+   * credits were last worked out from them. The page says "Updated" at the earlier of the two.
+   */
+  asOf?: { counted: number | null; credited: number | null };
 }

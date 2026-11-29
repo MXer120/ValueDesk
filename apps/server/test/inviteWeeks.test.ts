@@ -25,7 +25,7 @@ function setup(from = TUE) {
   const clock = { now: from };
   const builder = {
     tiers: { current: () => ({ builderId: 7 }) },
-    store: { wallet: () => null, countedOrders: () => [], tradedMicro: () => ({ perps: 0, spot: 0 }), readThrough: () => 0, oldestOpen: () => null },
+    store: { wallet: () => null, countedOrders: () => [], tradedMicro: () => ({ perps: 0, spot: 0 }), readThrough: () => 0, oldestOpen: () => null, oldestOwnOpen: () => null, countedThrough: () => null },
     standardFee: () => 15, setExtraPrograms() {}, setPerkBudget() {}, vipNow: () => false, vipProgramOf: () => null,
   } as unknown as BuilderService;
   const svc = new InviteService(s, builder, { now: () => clock.now, isVip: () => false });

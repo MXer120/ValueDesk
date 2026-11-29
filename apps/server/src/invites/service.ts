@@ -337,7 +337,8 @@ export class InviteService {
     const balance = this.store.totals(a).balance;
     const per = (p: 'copy' | 'bots') => { const std = this.builder.standardFee(a, p, now); return std === null ? 0 : Math.max(0, std - CREDIT_FEE) / 100_000; };
     // The balance holds what the ledger counted by the last tick; orders still waiting for the explorer are not in it.
-    const open = c.st.oldestOpen(c.id, a);
+    // Only our own waiting orders hold it back: another builder's (production: 799 of one wallet, 13 days old) never count.
+    const open = c.st.oldestOwnOpen(c.id, a);
     const through = Math.min(c.st.readThrough(c.id, a), this.tickedAt || now, open === null ? Infinity : open - 1);
     return { kind: 'credits', capUsd: Math.max(0, balance / MICRO), perUsd: { copy: per('copy'), bots: per('bots') }, through };
   }
@@ -428,6 +429,7 @@ export class InviteService {
     let spot = 0;
     // Tier by tier: the wallets that joined this one, then those that joined them, then the next.
     let level: string[] = [a];
+    const seen: string[] = [];
     for (let tier = 1; tier <= TIERS && level.length; tier++) {
       const next: string[] = [];
       for (const up of level) {
@@ -438,6 +440,7 @@ export class InviteService {
           perps += v.perps;
           spot += v.spot;
           next.push(j.wallet);
+          if (seen.length < 2_000) seen.push(j.wallet);
           // Every referral counts; the list names the first 2,000.
           if (referrals.length < 2_000) referrals.push({
             wallet: short(j.wallet), tier: tier as 1 | 2 | 3, rate: rates[tier - 1]!, at: j.at,
@@ -448,6 +451,15 @@ export class InviteService {
       level = next;
     }
     const used = join?.welcome ? this.welcomeUsed(a) ?? 0 : null;
+    // Freshness: the earliest "counted up to" of this wallet and its referrals (the first 2,000 are enough to say it).
+    const c = this.cfgStore();
+    let counted: number | null = null;
+    if (c) {
+      for (const w of [a, ...seen]) {
+        const t = c.st.countedThrough(c.id, w);
+        if (t !== null && (counted === null || t < counted)) counted = t;
+      }
+    }
     return {
       ok: true,
       joined: join ? { inviter: short(join.inviter), code: join.code, at: join.at } : null,
@@ -462,6 +474,7 @@ export class InviteService {
       referrals,
       invites: { week: this.store.joinsThisWeek(a, this.now()), max: INVITES_PER_WEEK, resetsAt: inviteWeekStart(this.now()) + 7 * 86_400_000 },
       days: this.store.days(a),
+      asOf: { counted, credited: this.tickedAt || null },
       // The removed VIP credit: shown only for what it paid.
       history: this.store.history(a).filter((e) => e.kind !== 'grant' || t.granted > 0).map((e) => (e.kind === 'grant' ? { ...e, micro: t.granted } : e)).map((e) => ({ at: e.at, kind: e.kind, usd: e.micro / MICRO, tier: e.tier, from: e.source ? short(e.source) : null })),
     };

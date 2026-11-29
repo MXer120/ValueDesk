@@ -36,6 +36,7 @@ export function sampleMe(vip: boolean, now = Date.now()): InviteMe {
   };
   me.days = me.history.map((h): CreditDay => ({ day: Math.floor(h.at / D), kind: h.kind as CreditDay['kind'], tier: h.tier, usd: h.usd }));
   me.invites = { week: 2, max: 3, resetsAt: now + 3 * D };
+  me.asOf = { counted: now - 4 * 60_000, credited: now - 40_000 };
   return me;
 }
 

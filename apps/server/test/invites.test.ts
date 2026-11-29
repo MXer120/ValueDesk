@@ -45,6 +45,7 @@ function fakeLedger() {
   const orders = new Map<string, Array<{ key: string; engine: 'perps' | 'spot'; cl: string | null; t: number; rate: number; countedMicro: number }>>();
   const traded = new Map<string, Array<{ day: number; engine: 'perps' | 'spot'; micro: number }>>();
   const read = new Map<string, number>();
+  const ownOpen = new Map<string, number>();
   let extra: ((a: string, n: number) => unknown[]) | null = null;
   let budget: ((a: string, n: number) => Budget) | null = null;
   const builder = {
@@ -59,6 +60,8 @@ function fakeLedger() {
       },
       readThrough: (_b: number, a: string) => read.get(a) ?? 0,
       oldestOpen: () => null,
+      oldestOwnOpen: (_b: number, a: string) => ownOpen.get(a) ?? null,
+      countedThrough: (_b: number, a: string) => { const r = read.get(a) ?? 0; if (!(r > 0)) return null; const o = ownOpen.get(a); return o === undefined ? r : Math.min(r, o - 1); },
     },
     standardFee: (_a: string, p: string) => (p === 'perps' || p === 'spot' ? 15 : p === 'bots' ? 4 : 25),
     setExtraPrograms: (f: typeof extra) => { extra = f; },
@@ -85,6 +88,8 @@ function fakeLedger() {
       L.traded(a, t, usd);
     },
     readTo(a: string, t: number) { read.set(a, t); },
+    /** One of our orders of the wallet waits for the explorer, first filled at `t`. */
+    ownOpen(a: string, t: number) { ownOpen.set(a, t); },
   };
   return L;
 }
@@ -411,4 +416,23 @@ test('a VIP code renamed on SoDEX keeps its VIP days: the upgrade follows its ow
   assert.equal((await svc.check('NEWCODE1')).vipDays, VIP_CODE_DAYS, 'the new name of the same wallet');
   const other = setup({ OTHERCO1: wallet().address.toLowerCase() });
   assert.equal((await other.svc.check('OTHERCO1')).vipDays, 0, "another wallet's code gets nothing from it");
+});
+
+test('how fresh the page is: counted up to the earliest of the wallet and its referrals, our waiting orders holding it back (2026-11-29)', async () => {
+  const [a, b, c] = [wallet(), wallet(), wallet()];
+  const { L, svc, join, clock } = setup({ AAAA1111: a.address, BBBB1111: b.address });
+  assert.ok((await join(b, 'AAAA1111')).ok);
+  assert.ok((await join(c, 'BBBB1111')).ok);
+  assert.deepEqual(svc.me(a.address).asOf, { counted: null, credited: null }, 'nothing read, no tick yet');
+  L.readTo(a.address, T0 - 60_000);
+  L.readTo(b.address, T0 - 5 * 60_000);
+  L.readTo(c.address, T0 - 2 * 60_000);
+  assert.equal(svc.me(a.address).asOf?.counted, T0 - 5 * 60_000, 'the earliest: b');
+  // c (tier 2) has an order of ours still waiting for the explorer from before: counted only up to just before it.
+  L.ownOpen(c.address, T0 - 30 * 60_000);
+  assert.equal(svc.me(a.address).asOf?.counted, T0 - 30 * 60_000 - 1);
+  assert.equal(svc.me(c.address).asOf?.counted, T0 - 30 * 60_000 - 1, 'c itself, the same');
+  clock.now = T0 + 1_000;
+  svc.tick();
+  assert.equal(svc.me(a.address).asOf?.credited, T0 + 1_000);
 });

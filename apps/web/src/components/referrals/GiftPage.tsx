@@ -20,6 +20,7 @@ import { Icon } from '../bots/kit/kit';
 import { ClaimField } from './Claim';
 import { Gift } from './Gift';
 import { RewardsPanel, Traders } from './Rewards';
+import { agoText, updatedAt } from './updated';
 import { OwnLinkBar } from './OwnCode';
 import { UseCodeButton } from './UseCode';
 import { compact, credit, day, pct, useLink, usd2, welcomeText, type RefView } from './parts';
@@ -170,11 +171,25 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
             {me?.vipUntil && <div><dt className="vip-text">VIP fee until</dt><dd className="vip-text">{day(me.vipUntil)}</dd></div>}
             {me?.vipCode && <div><dt className="vip-text">Your link gives</dt><dd className="vip-text">{VIP_CODE_DAYS} days of VIP fee</dd></div>}
             {me?.joined ? <div><dt>Referred by</dt><dd>{me.joined.inviter}</dd></div> : s.stats?.referredBy ? <div><dt>Referred by</dt><dd>{s.stats.referredBy}</dd></div> : null}
+            <Updated me={me} />
           </dl>
         </div>
         <RewardsPanel v={v} s={s} provider={provider} />
         <Traders v={v} s={s} />
       </div>
     </>
+  );
+}
+
+/** The "Updated" row: from when the numbers are, the exact time on hover. */
+function Updated({ me }: { me: InviteMe | null }) {
+  const now = Date.now();
+  const t = updatedAt(me, now);
+  if (t === null) return null;
+  const at = new Date(t).toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return (
+    <div title={`Volume, fees and credits counted up to ${at} UTC. Newer trades show once SoDEX's records of them are read.`}>
+      <dt>Updated</dt><dd>{agoText(t, now)}</dd>
+    </div>
   );
 }
