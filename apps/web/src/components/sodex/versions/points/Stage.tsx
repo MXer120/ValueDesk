@@ -467,8 +467,11 @@ function EarnMore({ v, plan, bands, steps, refEst }: { v: PointsView; plan: Plan
   const { c } = v;
   const b = boostedOf(c);
   const bot = useRotating(BOT_MARKETS, 2600);
-  const list = levers(plan, b.coef, v.mine ? v.squad : null, c.boost, v.mine ? v.last?.split.referral ?? null : null, v.mine ? bands : null,
+  const earn = useEarnMarginRow();
+  const ranked = levers(plan, b.coef, v.mine ? v.squad : null, c.boost, v.mine ? v.last?.split.referral ?? null : null, v.mine ? bands : null,
     { steps, refEst, boosted: b.rows.map((r) => r.symbol), bot });
+  // USDC Earn as margin pays, so it is not ranked by points: it stands before the invite row, which closes the list.
+  const list = [...ranked.filter((l) => l.id !== 'invite'), earn, ...ranked.filter((l) => l.id === 'invite')];
   const pages = Math.max(1, Math.ceil(list.length / PAGE));
   const [page, setPage] = useState(0);
   const at = Math.min(page, pages - 1);
@@ -503,6 +506,34 @@ function EarnMore({ v, plan, bands, steps, refEst }: { v: PointsView; plan: Plan
       )}
     </section>
   );
+}
+
+/**
+ * "Keep your margin in USDC Earn" (owner 2026-11-27: "use usdc earn as margin? Make this a suggestion on earn more"):
+ * SoDEX's live 7-day APY and the collateral ratio it gives vsoUSDC, and the way to the Wealth page's USDC Earn sheet.
+ * No points figure: whether SoDEX scores shares held as Futures margin as Wealth is not confirmed yet.
+ */
+function useEarnMarginRow(): ReturnType<typeof levers>[number] {
+  const [apy, setApy] = useState<number | null>(null);
+  const [ratio, setRatio] = useState<number | null>(null);
+  useEffect(() => {
+    let off = false;
+    // Loaded when the row is drawn, so the Wealth code stays out of this page's own bundle.
+    void import('../../../../trading/wealthEarn').then(async (m) => {
+      const [q, c] = await Promise.all([m.readEarnBoard().catch(() => null), m.earnCoins().catch(() => null)]);
+      if (off) return;
+      const v = Number(q?.apy7d);
+      if (Number.isFinite(v)) setApy(v);
+      if (c) setRatio(c.share.marginRatio ?? null);
+    }).catch(() => undefined);
+    return () => { off = true; };
+  }, []);
+  // Whole sentences, so the language layer translates each as one.
+  const r = ratio !== null && ratio > 0 ? Math.round(ratio * 100) : null;
+  const line = apy !== null && r !== null ? `Earns ${apy.toFixed(2)}% a year and counts ${r}% as Futures margin`
+    : r !== null ? `Earns SoDEX’s USDC yield and counts ${r}% as Futures margin`
+    : 'Earns SoDEX’s USDC yield and still counts as Futures margin';
+  return { id: 'earn-margin', icon: 'piggy', title: 'Keep your margin in USDC Earn', line, gain: null, value: apy !== null ? `${apy.toFixed(1)}%` : '', est: false, href: '/wealth?open=earn', go: 'Use USDC Earn' };
 }
 
 /** One of `items` after another, every `ms` (the bot row's market). Stops while the tab is hidden. */
