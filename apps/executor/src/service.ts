@@ -2074,8 +2074,10 @@ export class ExecutorService {
 
   /** The builder fee on an algo's orders, tenths of a bp: a bot's from the bot ladder (botFeeFor), every other algo's the copy ladder's. */
   private async algoFee(a: AlgoRecord): Promise<number> {
-    if (a.spec?.bot === true) return this.botFee(a.owner, await this.freshVolume(a.owner));
-    return this.copyFee(a.owner, await this.freshVolume(a.owner));
+    const fee = a.spec?.bot === true ? this.botFee(a.owner, await this.freshVolume(a.owner)) : this.copyFee(a.owner, await this.freshVolume(a.owner));
+    // A self-hosted test run may raise it (EXECUTOR_TEST_ALGO_FEE), to SoDEX's cap for the engine at most; never lower.
+    const t = this.cfg.testAlgoFee;
+    return t === null ? fee : Math.max(fee, Math.min(t, isSpotSpec(a.spec) ? 2000 : 200));
   }
 
   /** The sink of an algo: the key this wallet registered for this executor, its fee (algoFee) as the builder. */

@@ -133,6 +133,11 @@ export interface ExecutorConfig {
   liveAlgos: boolean;
   /** Besides: the wallets (lowercase) real algo orders may start for, or '*' for every wallet (EXECUTOR_LIVE_ALGOS_WALLETS). */
   liveAlgoWallets: readonly string[] | '*';
+  /**
+   * Self-hosted test runs only (EXECUTOR_TEST_ALGO_FEE, tenths of a bp): every algo's builder fee is raised to this, capped
+   * at SoDEX's engine cap (perps 200, spot 2000). Raise-only: it never lowers a fee below the ladder's. Hosted: always null.
+   */
+  testAlgoFee: number | null;
   /** The emergency brake's file (brake.ts); null: none. */
   brakeFile: string | null;
   /** Self-hosted: Host header names allowed besides loopback names and IP literals. */
@@ -248,6 +253,16 @@ export function liveAlgoWalletsFrom(raw: string | undefined): readonly string[] 
 export const liveAlgosFor = (cfg: Pick<ExecutorConfig, 'liveAlgos' | 'liveAlgoWallets'>, owner: string): boolean =>
   cfg.liveAlgos || cfg.liveAlgoWallets === '*' || cfg.liveAlgoWallets.includes(owner.toLowerCase());
 
+/** EXECUTOR_TEST_ALGO_FEE: a whole number 1..2000 on a self-hosted executor, else null (a hosted one refuses it). */
+export function testAlgoFeeFrom(kind: 'hosted' | 'self', raw: string | undefined): number | null {
+  const t = raw?.trim();
+  if (!t) return null;
+  if (kind === 'hosted') throw new Error('EXECUTOR_TEST_ALGO_FEE is for self-hosted test runs only');
+  const v = Number(t);
+  if (!Number.isInteger(v) || v < 1 || v > 2000) throw new Error(`EXECUTOR_TEST_ALGO_FEE must be a whole number 1..2000 (got "${t}")`);
+  return v;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ExecutorConfig {
   const rawKind = (env.EXECUTOR_KIND ?? 'self').trim();
   if (rawKind !== 'hosted' && rawKind !== 'self') throw new Error(`EXECUTOR_KIND must be hosted or self (got "${env.EXECUTOR_KIND}")`);
@@ -317,6 +332,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ExecutorConfig
     executorId,
     liveAlgos: env.EXECUTOR_LIVE_ALGOS === '1',
     liveAlgoWallets: liveAlgoWalletsFrom(env.EXECUTOR_LIVE_ALGOS_WALLETS),
+    testAlgoFee: testAlgoFeeFrom(kind, env.EXECUTOR_TEST_ALGO_FEE),
     brakeFile: brake === 'none' ? null : brake ? resolve(brake) : kind === 'hosted' ? '/var/lib/valuescan/brake.json' : join(dataDir, 'brake.json'),
     allowedHosts: env.EXECUTOR_ALLOWED_HOSTS?.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) ?? [],
     alertTelegramToken: env.ALERT_TELEGRAM_TOKEN?.trim() || null,

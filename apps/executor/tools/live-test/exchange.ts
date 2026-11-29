@@ -376,7 +376,7 @@ export class SodexWallet implements FlattenVenue {
    * for `days` (what the web app's copy setup sends: the exchange route, one
    * signature by the master wallet). Registering a name that exists replaces it.
    */
-  async registerKey(name: string, publicKey: string, days: number): Promise<{ expiresAt: number }> {
+  async registerKey(name: string, publicKey: string, days: number, engines: Array<'perps' | 'spot'> = ['perps']): Promise<{ expiresAt: number }> {
     if (!this.accountId) throw new Error(`${this.name}: this wallet has no SoDEX account yet (deposit first)`);
     const expiresAt = Date.now() + days * DAY_MS - 60_000;
     const prepared = prepareApiKeyRegistrationExchange({
@@ -388,11 +388,13 @@ export class SodexWallet implements FlattenVenue {
       nonce: await this.masterNonce(),
       sodexChainId: CHAIN_ID,
       signatureChainId: CHAIN_ID,
-      engines: ['perps'],
+      engines,
       expiryPolicy: { maxTtlMs: Math.max(days, 1) * DAY_MS + DAY_MS },
     });
-    const [req] = assembleExchangeRequests(prepared, walletSign(prepared.digest, this.master), { base: '' });
-    await this.reads.write({ method: req!.method, gatewayPath: req!.gatewayPath, headers: req!.headers, body: req!.body });
+    // One signature, one request per engine (spot first when asked, as the web's spot key setup sends it).
+    for (const req of assembleExchangeRequests(prepared, walletSign(prepared.digest, this.master), { base: '' })) {
+      await this.reads.write({ method: req.method, gatewayPath: req.gatewayPath, headers: req.headers, body: req.body });
+    }
     return { expiresAt };
   }
 

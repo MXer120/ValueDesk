@@ -57,6 +57,8 @@ export interface ExecutorOptions {
    * runner's loopback stub (feeStub.ts) as EXECUTOR_BUILDER_URL. Absent: it reads none (the first step).
    */
   builderVolume?: { url: string; token: string } | null;
+  /** Extra EXECUTOR_* settings for this run (e.g. EXECUTOR_TEST_ALGO_FEE). Never keys. */
+  extraEnv?: Record<string, string>;
 }
 
 /** A free loopback port (the OS picks one; it is released before the executor binds it). */
@@ -121,6 +123,7 @@ export class ExecutorProcess {
       LOG_LEVEL: 'info',
       ...(this.o.mode === 'live' ? { EXECUTOR_LIVE_ALGOS: '1' } : {}),
       ...(this.o.builderVolume ? { EXECUTOR_BUILDER_URL: this.o.builderVolume.url, EXECUTOR_BUILDER_TOKEN: this.o.builderVolume.token } : {}),
+      ...(this.o.extraEnv ?? {}),
     };
     // One process (no tsx wrapper), so a kill stops the executor itself and not just a launcher.
     const loader = import.meta.resolve('tsx');
