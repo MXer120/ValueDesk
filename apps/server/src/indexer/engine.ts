@@ -529,6 +529,8 @@ export class Indexer {
   private stopped = false;
   lastBuildMs = 0;
   lastBuildAt = 0;
+  /** The last build's time to its boards and pools (lastBuildAt is then); lastBuildMs is the whole pass with the sweep. */
+  lastBoardsMs = 0;
   /** venue -> how long its boards took in the last build (ms). */
   lastBuildVenueMs: Partial<Record<Venue, number>> = {};
   /**
@@ -1117,6 +1119,7 @@ export class Indexer {
         ...Object.fromEntries([...this.trackedExt].map(([v, s]) => [v, s.size])),
       },
       lastBuildAt: this.lastBuildAt,
+      lastBoardsMs: this.lastBoardsMs,
       prevBuildAt: this.prevBuildAt,
       handover: this.handover,
       lastBuildMs: this.lastBuildMs,
@@ -2218,6 +2221,7 @@ export class Indexer {
     const steps: Record<string, number> = {};
     let ts = t0;
     const lap = (name: string) => { const t = Date.now(); steps[name] = (steps[name] ?? 0) + t - ts; ts = t; };
+    let boardsDone = 0;
     try {
       const now = this.now();
       const snap = await this.hlSnapshot();
@@ -2274,13 +2278,18 @@ export class Indexer {
       }
       this.updateTracking(want, now);
       lap('tracking');
+      // Every board and pool is written: that is the build the status's "Leaderboards" figure and the health check mean.
+      // The sweep after it refreshes wallets on no board (screener / Scan figures, 4 min budget, up to 520 s measured on
+      // 2026-11-28) and held this stamp back by that long.
+      boardsDone = this.now();
+      this.lastBoardsMs = Date.now() - t0;
       await this.sweepStats(now);
       lap('sweep');
       this.prereadTomorrow(now, built);
     } finally {
       this.lastBuildStepMs = steps;
       this.building = false;
-      this.lastBuildAt = this.now();
+      this.lastBuildAt = boardsDone || this.now();
       this.lastBuildMs = Date.now() - t0;
     }
   }
