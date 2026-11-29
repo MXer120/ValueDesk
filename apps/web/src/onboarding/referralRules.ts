@@ -47,6 +47,9 @@ export interface Benefit {
   title: string;
   /** The full sentence, shown on hover and read by screen readers. */
   line: string;
+  /** The popup's big figure and the words under it (owner 2026-11-29, the popup redesigned as the Referrals page). */
+  figure: string;
+  what: string;
   source: { label: string; url: string };
 }
 
@@ -58,10 +61,12 @@ const PROGRAMME = {
 
 /** What the wallet gets. */
 export const YOU_GET: readonly Benefit[] = [
-  { id: 'points', title: '+5% SoPoints', line: 'Invitees get an extra 5% points boost on the points they earn.', source: SEASON },
+  { id: 'points', title: '+5% SoPoints', figure: '+5%', what: 'SoPoints', line: 'Invitees get an extra 5% points boost on the points they earn.', source: SEASON },
   {
     id: 'squad',
     title: 'Squad boost, up to +25%',
+    figure: '+5–25%',
+    what: 'Squad boost',
     line: 'You join our Squad. A Squad\'s boost is +5% to +25%, set by its members\' trading volume in the season\'s 4-week window.',
     source: SEASON,
   },
@@ -69,8 +74,8 @@ export const YOU_GET: readonly Benefit[] = [
 
 /** What ValueDesk gets, said as plainly. */
 export const WE_GET: readonly Benefit[] = [
-  { id: 'points-rebate', title: '25% points rebate', line: 'SoDEX gives the inviter a rebate of 25% of the points its invitees generate.', source: SEASON },
-  { id: 'fee-rebate', title: '10% fee rebate', line: 'SoDEX gives the inviter 10% of its invitees\' trading fees.', source: PROGRAMME },
+  { id: 'points-rebate', title: '25% points rebate', figure: '25%', what: 'SoPoints rebate', line: 'SoDEX gives the inviter a rebate of 25% of the points its invitees generate.', source: SEASON },
+  { id: 'fee-rebate', title: '10% fee rebate', figure: '10%', what: 'Fee rebate', line: 'SoDEX gives the inviter 10% of its invitees\' trading fees.', source: PROGRAMME },
 ];
 
 /**

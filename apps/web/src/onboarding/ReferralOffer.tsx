@@ -86,50 +86,67 @@ export function ReferralOffer({ wallet, code = REFERRAL_CODE, theirs = false, wh
   useEffect(() => {
     if (!seen.current) { seen.current = true; markOffered(wallet); }
   }, [wallet]);
+  const who = other ? short(wallet) : 'This wallet';
   return (
-    <Modal open size="md" title={joined ? 'Code applied' : theirs ? "Use your inviter's SoDEX code" : 'Use ValueDesk\'s SoDEX code'} className="dlg ref-offer" onClose={onClose}>
+    // As the Referrals page (owner 2026-11-29: "Redesign this pop up"): the code as a ticket on the dark green stage, what
+    // was checked as chips under it, then what each side gets as figures, each linked to where SoDEX says so.
+    <Modal open size="md" title={joined ? 'Code applied' : theirs ? "Your inviter's SoDEX code" : "ValueDesk's SoDEX code"} className="dlg ref-offer" onClose={onClose}>
       {why && <p className="ref-offer__why">{why}</p>}
-      <div className={`onb-code${joined ? ' is-on' : ''}`}>
-        <i aria-hidden="true">{joined && <Check />}</i>
-        <b>{code}</b>
+      <section className={`ref-offer__stage${joined ? ' is-on' : ''}`} aria-label="The referral code">
+        <span className="ref-offer__light" aria-hidden="true" />
+        <span className="ref-offer__ribs" aria-hidden="true" />
+        <div className="ref-offer__ticket">
+          <span className="ref-offer__tk">
+            <span className="ref-offer__venue"><img src="/logos/brand/sodex.svg" width="15" height="15" alt="" />SoDEX referral code</span>
+            <b>{code}</b>
+          </span>
+          <span className="ref-offer__stub" aria-hidden="true">{joined ? <Check size={20} /> : <Ticket />}</span>
+        </div>
+        <ul className="ref-offer__chips">
+          {joined ? (
+            <li className="is-ok"><Check />{state === 'pending' ? 'Joined. SoDEX finishes it after your first deposit' : `${other ? short(wallet) : 'Your wallet'} is on ${code}`}</li>
+          ) : (
+            <>
+              <li className="is-ok" title="SoDEX says this wallet has no inviter yet"><Check />{who} has no inviter yet</li>
+              <li>You confirm on sodex.com</li>
+              <li>No funds move</li>
+            </>
+          )}
+        </ul>
+      </section>
+      <div className="ref-offer__pays">
+        <Gets label="You get" items={you} mine />
+        <Gets label={theirs ? 'Your inviter gets' : 'ValueDesk gets'} items={WE_GET} />
       </div>
-      <p className="ref-offer__note">
-        {joined
-          ? state === 'pending'
-            ? 'Joined. SoDEX finishes it on your next visit to sodex.com after your first deposit.'
-            : `${other ? short(wallet) : 'Your wallet'} is on ${code}.`
-          : <>{other ? short(wallet) : 'This wallet'} has no referral code yet (SoDEX). You confirm on sodex.com; no funds move.</>}
-      </p>
-      <div className="ref-offer__cols">
-        <BenefitList label="You get" items={you} />
-        <BenefitList label={theirs ? 'Your inviter gets, from SoDEX' : 'ValueDesk gets, from SoDEX'} items={WE_GET} />
-      </div>
+      {opened && !joined && (
+        <p className="ref-offer__wait" aria-live="polite"><span className="ref-offer__spin" aria-hidden="true" />{other ? `Connect ${short(wallet)} on sodex.com and confirm there.` : 'Confirm with your wallet in the SoDEX tab.'} This updates when you come back.</p>
+      )}
       <DlgFoot left={joined ? undefined : <button type="button" className="dlg-btn" onClick={onClose}>{opened ? 'Close' : 'Not now'}</button>}>
         {joined ? (
           <button type="button" className="dlg-btn is-go" onClick={onClose}>Done</button>
         ) : (
           <a className="dlg-btn is-go ref-offer__go" href={referralUrl(code)} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
-            {opened ? 'Open SoDEX again' : 'Apply on SoDEX'}
+            {opened ? 'Open SoDEX again' : 'Apply on SoDEX'}<Out />
           </a>
         )}
       </DlgFoot>
-      {opened && !joined && (
-        <p className="ref-offer__note">{other ? `Connect ${short(wallet)} on sodex.com and confirm there.` : 'Confirm with your wallet in the SoDEX tab.'} This updates when you come back.</p>
-      )}
     </Modal>
   );
 }
 
-function BenefitList({ label, items }: { label: string; items: readonly Benefit[] }) {
+/** One side of the bar: its figures, each with SoDEX's mark and a link to where SoDEX says so (the Gift page's Pay). */
+function Gets({ label, items, mine }: { label: string; items: readonly Benefit[]; mine?: boolean }) {
   return (
-    <section className="ref-offer__list">
-      <div className="dlg-label"><span>{label}</span></div>
+    <section className={`ref-offer__g${mine ? ' is-you' : ''}`}>
+      <h3>{label}{!mine && <small>from SoDEX</small>}</h3>
       <ul>
         {items.map((b) => (
           <li key={b.id} title={b.line}>
-            <b>{b.title}</b>
+            <b>{b.figure}</b>
+            <a href={b.source.url} target="_blank" rel="noopener noreferrer" title={`${b.line} Source: ${b.source.label}`}>
+              <img src="/logos/brand/sodex.svg" width="13" height="13" alt="" />{b.what}
+            </a>
             <span className="ref-offer__sr">{b.line}</span>
-            <a href={b.source.url} target="_blank" rel="noopener noreferrer" aria-label={`Source: ${b.source.label}`} title={b.source.label}><Out /></a>
           </li>
         ))}
       </ul>
@@ -138,9 +155,14 @@ function BenefitList({ label, items }: { label: string; items: readonly Benefit[
 }
 
 const Out = () => (
-  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.5 3.5h-3v9h9v-3M9 3h4v4M13 3 7.5 8.5" /></svg>
+  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.5 3.5h-3v9h9v-3M9 3h4v4M13 3 7.5 8.5" /></svg>
 );
 
-const Check = () => (
-  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7" /></svg>
+const Check = ({ size = 13 }: { size?: number }) => (
+  <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7" /></svg>
+);
+
+/** The stub's mark: a ticket's perforation, as the code is the ticket. */
+const Ticket = () => (
+  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5V10a2 2 0 0 0 0 4v2.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5V14a2 2 0 0 0 0-4z" /><path d="M14.5 6.5v11" strokeDasharray="1.6 2.2" /></svg>
 );
