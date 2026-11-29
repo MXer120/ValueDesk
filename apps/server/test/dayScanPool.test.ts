@@ -111,3 +111,87 @@ test('with the threads gone, first days are read inline: same figures', async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('read ahead (prereadDays): whole days held for the starts inside them, same figures, nothing read again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vs-dayscan-'));
+  const pooled = new IndexStore(join(dir, 'index.db'), { aggRefreshMs: 0 });
+  const inline = new IndexStore(':memory:', { aggRefreshMs: 0 });
+  try {
+    assert.equal(pooled.startDayScans(3), true);
+    const day = Math.floor(Date.now() / DAY) * DAY - 7 * DAY;
+    const wallets = ['0xa', '0xb', '0xc'];
+    const rows = wallets.flatMap((a, i) => rowsOf(a, 'hyperliquid', day, 800 + i * 500));
+    for (const s of [pooled, inline]) {
+      s.putFills(rows);
+      for (const a of wallets) s.windowStats('hyperliquid', a, 0);
+      while (s.buildAggregates(1_000) > 0) { /* build */ }
+    }
+    const pause = async () => {};
+    // Not a day start, a day not over, an unknown wallet: nothing read.
+    assert.equal(await pooled.prereadDays('hyperliquid', wallets, day + 1), 0);
+    assert.equal(await pooled.prereadDays('hyperliquid', wallets, Math.floor(Date.now() / DAY) * DAY), 0);
+    assert.equal(await pooled.prereadDays('hyperliquid', ['0xnone'], day), 0);
+    assert.equal(await pooled.prereadDays('hyperliquid', [...wallets, '0xa'], day), wallets.length, 'one read per wallet');
+    assert.equal(pooled.heldPartials.preReads, wallets.length);
+    assert.ok(pooled.heldPartials.preRows > 0);
+    assert.equal(await pooled.prereadDays('hyperliquid', wallets, day), 0, 'held: not read again');
+    const done = pooled.dayScanStatus!.done;
+    // The starts after 00:00 (the quarters of that day): from memory, the inline figures.
+    for (const from of [day, day + 15 * 60_000, day + 3_600_000 + 30_000, day + 9 * 3_600_000]) {
+      for (const a of wallets) {
+        assert.deepEqual(await pooled.windowStatsAsync('hyperliquid', a, from, pause), await inline.windowStatsAsync('hyperliquid', a, from, pause), `${a} from ${from}`);
+        assert.equal(await pooled.orderCountAsync('hyperliquid', a, from, pause), await inline.orderCountAsync('hyperliquid', a, from, pause), `${a} orders from ${from}`);
+      }
+    }
+    assert.equal(pooled.dayScanStatus!.done, done, 'nothing read from the fills again');
+    assert.equal(pooled.heldPartials.preUsed, wallets.length);
+    assert.equal(pooled.heldPartials.preRows, 0, 'used: ordinary held days now');
+    // A late fill on a day read ahead: not kept as it was, the figures follow.
+    const late = [fill({ id: 'late', t: day + 2 * 3_600_000, oid: 'lo', closedPnl: 2.5, side: -1, address: '0xd' })];
+    for (const s of [pooled, inline]) {
+      s.putFills(rowsOf('0xd', 'hyperliquid', day, 600));
+      s.windowStats('hyperliquid', '0xd', 0);
+      while (s.buildAggregates(1_000) > 0) { /* build */ }
+    }
+    assert.equal(await pooled.prereadDays('hyperliquid', ['0xd'], day), 1);
+    for (const s of [pooled, inline]) { s.putFills(late); s.flushAggregates(1_000); }
+    const from = day + 30 * 60_000;
+    assert.deepEqual(await pooled.windowStatsAsync('hyperliquid', '0xd', from, pause), await inline.windowStatsAsync('hyperliquid', '0xd', from, pause), 'after a late fill');
+  } finally {
+    pooled.close();
+    inline.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read-ahead rows sit on top of the held cap, and a low read never holds up a board read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vs-dayscan-'));
+  const s = new IndexStore(join(dir, 'index.db'), { aggRefreshMs: 0 });
+  try {
+    s.startDayScans(2);
+    const day = Math.floor(Date.now() / DAY) * DAY - 30 * DAY;
+    s.putFills(rowsOf('0xa', 'hyperliquid', day, 500));
+    s.windowStats('hyperliquid', '0xa', 0);
+    while (s.buildAggregates(1_000) > 0) { /* build */ }
+    assert.equal(await s.prereadDays('hyperliquid', ['0xa'], day), 1);
+    const x = s as unknown as { held: Map<string, unknown>; heldRows: number; putHeld: (dk: string, h: unknown) => void };
+    const pre = s.heldPartials.preRows;
+    // Fill the cache past its cap with ordinary days: the one read ahead stays.
+    const big = { ver: 0, from: 0, n: 31_000_000, t: new Float64Array(0), v: new Float64Array(0), pnl: new Float64Array(0), fee: new Float64Array(0), side: new Int8Array(0), src: new Int8Array(0), sym: new Uint16Array(0), syms: [] };
+    x.putHeld('hyperliquid|0xz|1', big);
+    assert.equal(s.heldPartials.preRows, pre);
+    assert.ok([...x.held.keys()].some((k) => k.startsWith('hyperliquid|0xa|')), 'read ahead: kept over the cap');
+    // Pool: with a low read on the last thread, the next reads go to the other.
+    const pool = (s as unknown as { dayScans: { scan: (a: object, low?: boolean) => Promise<unknown>; slots: Array<{ flying: Map<number, unknown>; low: number } | null> } }).dayScans;
+    const ask = { venue: 'hyperliquid', address: '0xa', fromT: day, end: day + DAY, keep: false };
+    const reads = [pool.scan(ask, true), pool.scan(ask), pool.scan(ask), pool.scan(ask)];
+    assert.equal(pool.slots[1]!.flying.size, 1, 'the low read alone on the last thread');
+    assert.equal(pool.slots[1]!.low, 1);
+    assert.equal(pool.slots[0]!.flying.size, 3);
+    await Promise.all(reads);
+    assert.equal(pool.slots[1]!.low, 0);
+  } finally {
+    s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
