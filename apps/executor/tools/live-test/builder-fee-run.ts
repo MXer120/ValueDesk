@@ -208,7 +208,7 @@ async function runLeg(l: Leg): Promise<Any> {
     const v = (await t.algo(id).catch(() => null)) as Any;
     if (!v) continue;
     const b = v.bot ?? {};
-    last = { status: v.algo.status, fills: b.fills, volume: Number(b.volume ?? 0), builderFees: Number(b.builderFees ?? 0), tradeFees: Number(b.tradeFees ?? 0), net: Number(b.net ?? b.pnl ?? 0), inventory: b.inventory };
+    last = { status: v.algo.status, fills: b.fills, volume: Number(b.volume ?? 0), builderFees: Number(b.builderFees ?? 0), tradeFees: Number(b.tradeFees ?? 0), net: Number(b.netPnl ?? 0), inventory: b.inventory };
     out.progress = last;
     save();
     say(`${v.algo.status} fills ${last.fills ?? 0} vol $${last.volume.toFixed(0)} builder $${last.builderFees.toFixed(2)}/${l.targetUsd} trade fees $${last.tradeFees.toFixed(2)} net $${last.net.toFixed(2)} inv ${Number(last.inventory ?? 0).toPrecision(3)}`);
@@ -219,7 +219,7 @@ async function runLeg(l: Leg): Promise<Any> {
   await sleep(25_000);
   const vEnd = (await t.algo(id)) as Any;
   const b = vEnd.bot ?? {};
-  out.botEnd = { status: vEnd.algo.status, reason: vEnd.algo.reason ?? null, fills: b.fills, volume: Number(b.volume ?? 0), builderFees: Number(b.builderFees ?? 0), tradeFees: Number(b.tradeFees ?? 0), net: Number(b.net ?? b.pnl ?? 0), inventory: b.inventory };
+  out.botEnd = { status: vEnd.algo.status, reason: vEnd.algo.reason ?? null, fills: b.fills, volume: Number(b.volume ?? 0), builderFees: Number(b.builderFees ?? 0), tradeFees: Number(b.tradeFees ?? 0), net: Number(b.netPnl ?? 0), inventory: b.inventory };
   out.events = ((await t.events(id, 30).catch(() => [])) as Any[]).slice(-30).map((e) => e.text ?? JSON.stringify(e).slice(0, 200));
   out.refusals = t.refusalAlertsSince(0);
   await t.stop();

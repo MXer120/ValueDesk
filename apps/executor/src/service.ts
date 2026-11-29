@@ -639,7 +639,8 @@ export class ExecutorService {
       log: deps.log,
       sinkFor: (a) => this.algoSink(a),
       // Bots: the bot ladder by 14-day volume; VIP, or beta in its first 30 days, the lowest step (policy.ts botFeeFor).
-      builderRate: (a) => (cfg.builderId > 0 ? (a.spec?.bot === true ? this.botFee(a.owner, this.volumeOf(a.owner)) : this.copyFee(a.owner, this.volumeOf(a.owner))) / 100_000 : 0),
+      // The same fee the orders carry (algoFee), so the bot's books count what SoDEX charges.
+      builderRate: (a) => (cfg.builderId > 0 ? this.withTestFee(a, a.spec?.bot === true ? this.botFee(a.owner, this.volumeOf(a.owner)) : this.copyFee(a.owner, this.volumeOf(a.owner))) / 100_000 : 0),
       onFill: (a, usd, at) => this.noteFill(a.owner, a.spec?.bot === true ? 'bots' : 'copy', usd, at),
       problem: async (a) => this.guard.holdOf({ kind: 'algo', id: a.id, owner: a.owner }) ?? this.algoProblem(a),
       brake: () => this.brakeText('algos'),
@@ -2074,8 +2075,11 @@ export class ExecutorService {
 
   /** The builder fee on an algo's orders, tenths of a bp: a bot's from the bot ladder (botFeeFor), every other algo's the copy ladder's. */
   private async algoFee(a: AlgoRecord): Promise<number> {
-    const fee = a.spec?.bot === true ? this.botFee(a.owner, await this.freshVolume(a.owner)) : this.copyFee(a.owner, await this.freshVolume(a.owner));
-    // A self-hosted test run may raise it (EXECUTOR_TEST_ALGO_FEE), to SoDEX's cap for the engine at most; never lower.
+    return this.withTestFee(a, a.spec?.bot === true ? this.botFee(a.owner, await this.freshVolume(a.owner)) : this.copyFee(a.owner, await this.freshVolume(a.owner)));
+  }
+
+  /** A self-hosted test run may raise an algo's fee (EXECUTOR_TEST_ALGO_FEE), to SoDEX's cap for the engine at most; never lower. */
+  private withTestFee(a: AlgoRecord, fee: number): number {
     const t = this.cfg.testAlgoFee;
     return t === null ? fee : Math.max(fee, Math.min(t, isSpotSpec(a.spec) ? 2000 : 200));
   }
