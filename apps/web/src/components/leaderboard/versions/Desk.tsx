@@ -12,7 +12,7 @@ import { fmtNum } from '../../../numStyle';
 import { Skeleton } from '../../bots/kit/kit';
 import { WinRate } from '../../copy/TraderCard';
 import { ActiveChips, FilterButton, Search, SideTabs, Venues, WindowSeg, type Narrow } from './controls';
-import { Assets, BoardState, DetailSheet, Move, Notes, Place, TraderDetail, VenueMarks, Who, bps, toneOf, useMasks, usdShort, useWidth } from './parts';
+import { Assets, BoardState, DetailSheet, Move, Notes, Place, RowActions, TraderDetail, VenueMarks, Who, bps, toneOf, useMasks, usdShort, useWidth } from './parts';
 import { SORT_HINT, SORT_LABEL, dirOf, edgeOf, hasVolume, shape, usableSort, type AssetGroup, type Row, type SizeBand, type SortKey } from './useBoard';
 import { useBoard } from './useBoard';
 import type { VersionProps } from './types';
@@ -124,6 +124,7 @@ export function Desk({ address, onScan, onCopy, embedded }: VersionProps) {
             <span className="c-rank">#</span>
             <span className="c-who">Trader{rows && board.rows && rows.length !== board.rows.length ? <em>{rows.length} of {board.rows.length}</em> : null}</span>
             {cols.map((c) => <span key={c} className={`c-${c}`}>{head(c)}</span>)}
+            <span className="c-act"><span className="lbv-sr">Copy or counter-trade</span></span>
           </div>
           <BoardState board={board} rows={rows} empty={view.q || asset !== 'all' || size !== 'all' ? 'No trader in this hundred matches' : board.minTrades === 2 ? 'No indexed trader has more than one trade in this window yet' : 'No traders in this hundred'} />
           {!rows && !board.unavailable && !(board.failed && !board.rows) && (
@@ -146,7 +147,9 @@ export function Desk({ address, onScan, onCopy, embedded }: VersionProps) {
                       {vol && <span className="c-volume">{usdShort(r.volume[view.window] ?? null)}</span>}
                       {vol && <span className={`c-edge ${toneOf(edge)}`}>{bps(edge)}</span>}
                       <span className="c-winRate"><WinRate value={r.winRate} closes={r.winRateCloses} /></span>
+                      <span className="c-act" aria-hidden="true" />
                     </button>
+                    <RowActions row={r} onScan={onScan} onCopy={onCopy} />
                   </li>
                 );
               })}

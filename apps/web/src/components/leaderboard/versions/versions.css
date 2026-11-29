@@ -244,3 +244,35 @@ html[data-theme='light'] .lbv-you { color: #007050; background: rgb(0 112 80 / 0
 @media (prefers-reduced-motion: reduce) {
   .lbv *, .lbv-sheet *, .lbv-switch * { transition: none !important; animation: none !important; }
 }
+
+/* --- Copy and Counter on every row (owner 2026-11-29: "include copy/counter trade buttons for all wallets not only top
+   3"). The list gets a last column; the buttons (parts.tsx RowActions) stand over it beside the row's own button, a
+   button holding no buttons. Words when the list has room, the two glyphs alone when it is narrower. Restated for each
+   width the list knows, after the rules above, so every width has the column. -------------------------------------- */
+.lbv-desk__list { --lbv-act: 66px; }
+.lbv-desk__lh, .lbv-row { grid-template-columns: 52px minmax(160px, 1.7fr) repeat(5, minmax(72px, 1fr)) var(--lbv-act); }
+.lbv-desk.is-novol :is(.lbv-desk__lh, .lbv-row) { grid-template-columns: 52px minmax(160px, 1.7fr) repeat(3, minmax(72px, 1fr)) var(--lbv-act); }
+.lbv-rowact { position: absolute; top: 50%; right: 14px; z-index: 2; display: flex; justify-content: flex-end; gap: 6px; width: var(--lbv-act); transform: translateY(-50%); }
+.lbv-rowact .cpy-copybtn--md { flex: 1 1 0; width: auto; min-width: 0; height: 30px; padding: 0; border-radius: 8px; font-size: 12px; }
+.lbv-rowact .cpy-copybtn--md > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.lbv-desk__lh .c-act { min-width: 0; }
+@container lbvlist (min-width: 940px) {
+  .lbv-desk__lh, .lbv-desk__rows { --lbv-act: 176px; }
+  .lbv-rowact .cpy-copybtn--md { padding: 0 10px; }
+  .lbv-rowact .cpy-copybtn--md > span { position: static; width: auto; height: auto; overflow: visible; clip: auto; }
+}
+@container lbvlist (max-width: 780px) {
+  .lbv-desk__lh, .lbv-row { grid-template-columns: 44px minmax(150px, 1.6fr) repeat(3, minmax(70px, 1fr)) var(--lbv-act); }
+  .lbv-desk.is-novol :is(.lbv-desk__lh, .lbv-row) { grid-template-columns: 44px minmax(150px, 1.6fr) repeat(2, minmax(70px, 1fr)) var(--lbv-act); }
+}
+@container lbvlist (max-width: 520px) {
+  .lbv-desk__lh, .lbv-row, .lbv-desk.is-novol :is(.lbv-desk__lh, .lbv-row) { grid-template-columns: 34px minmax(0, 1fr) auto var(--lbv-act); }
+  .lbv-rowact { right: 10px; }
+}
+
+/* The podium's three: Copy and Counter side by side, then Scan. */
+.lbv-pod__act .cpy-copybtn--md { min-width: 0; }
+
+/* The panel: Copy and Counter on one line, Open in Scan under them. */
+.lbv-d__act .cpy-copybtn--lg { flex: 1 1 140px; min-width: 0; padding: 0 12px; font-size: 13.5px; }
+.lbv-d__act > .tf-btn { flex: 1 1 100%; }

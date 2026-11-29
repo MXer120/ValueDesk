@@ -16,7 +16,7 @@ import { CoinIcon } from '../../CoinIcon';
 import { VenueLogo } from '../../VenueLogo';
 import { Modal } from '../../Modal';
 import { CohortIcon } from '../../explore/cohorts/CohortIcon';
-import { Avatar, CopyButton, WinRate, fmtAgo } from '../../copy/TraderCard';
+import { Avatar, CopyButton, ViewButton, WinRate, fmtAgo } from '../../copy/TraderCard';
 import { isCopyable } from '../../copy/gridModel';
 import { Button, EmptyState, Icon, IconButton, Segmented, Skeleton, StatusPill } from '../../bots/kit/kit';
 import { rankMove, rankMoveText, sodexTradesNote } from '../lbState';
@@ -368,7 +368,6 @@ export function TraderDetail({ row, window: w, side, me, rankSince, onScan, onCo
   const curveWindow = PROFILE_WINDOW[w];
   const pts = pointsOf(p?.equity[curveWindow], series);
   const copyable = isCopyable(venue);
-  const direction = side === 'worst' ? 'counter' : 'copy';
   const [copied, setCopied] = useState(false);
   const copyAddr = () => {
     void navigator.clipboard?.writeText(row.address).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1400); }, () => {});
@@ -421,15 +420,18 @@ export function TraderDetail({ row, window: w, side, me, rankSince, onScan, onCo
         : <Positions list={p.positions} max={layout === 'wide' ? 5 : 6} venue={venue} />}
     </section>
   );
+  // Both ways for every trader (owner 2026-11-29: "copy/counter trade buttons for all wallets"), the board's side first.
+  const ways: Array<'copy' | 'counter'> = side === 'worst' ? ['counter', 'copy'] : ['copy', 'counter'];
   const actions = (
     <footer className="lbv-d__act">
       {copyable
-        ? <CopyButton kind={direction} size="lg" label={direction === 'copy' ? 'Copy this trader' : 'Counter-trade'} onClick={() => onCopy(row.address, venue, direction)} title={direction === 'copy' ? 'Open the copy setup for this trader' : 'Open the copy setup to take the other side of this trader'} />
+        ? ways.map((k) => (
+          <CopyButton key={k} kind={k} size="lg" label={k === 'copy' ? 'Copy this trader' : 'Counter-trade'} onClick={() => onCopy(row.address, venue, k)} title={k === 'copy' ? 'Open the copy setup for this trader' : 'Open the copy setup to take the other side of this trader'} />
+        ))
         : <span className="lbv-d__nocopy" title="Copying follows SoDEX and Hyperliquid traders"><Icon name="shield" size={14} />Copy follows SoDEX and Hyperliquid</span>}
       <Button variant="secondary" size="md" icon="search" onClick={() => onScan(row.address, venue)}>Open in Scan</Button>
     </footer>
   );
-  const source = p ? <p className="lbv-d__fine" title={p.source}>Curve and positions from {VENUE_LABEL[venue]}, read {fmtAgo(p.updatedAt)}; the figures above are the board's.</p> : null;
   const last = loading && !p ? undefined : p?.summary.lastActive ?? null;
 
   if (layout === 'wide') {
@@ -437,7 +439,7 @@ export function TraderDetail({ row, window: w, side, me, rankSince, onScan, onCo
       <div className="lbv-d is-wide">
         <div className="lbv-d__c1">{head}{venuePick}<Figures row={row} w={w} me={me} last={last} />{actions}</div>
         <div className="lbv-d__c2">{curve}</div>
-        <div className="lbv-d__c3">{positions}{source}</div>
+        <div className="lbv-d__c3">{positions}</div>
       </div>
     );
   }
@@ -449,7 +451,6 @@ export function TraderDetail({ row, window: w, side, me, rankSince, onScan, onCo
       {curve}
       {positions}
       {actions}
-      {source}
     </div>
   );
 }
@@ -461,6 +462,26 @@ export function DetailSheet(props: Omit<DetailProps, 'layout' | 'onClose'> & { o
     <Modal open={open} onClose={onClose} title="Trader" sheet size="md" className="lbv-sheet">
       <div className="tf lbv-sheet__in"><TraderDetail {...rest} layout="panel" /></div>
     </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------------------------ row actions ----- */
+
+/**
+ * Copy and Counter on a row of the list, as the podium's three have them (owner 2026-11-29: "include copy/counter trade
+ * buttons for all wallets not only top 3"). They stand beside the row's button, not in it (a button holds no buttons),
+ * over the list's last column. A venue a copy cannot follow gets the podium's View, which opens Scan.
+ */
+export function RowActions({ row, onScan, onCopy }: { row: Row; onScan: DetailProps['onScan']; onCopy: OnCopy }) {
+  return (
+    <span className="lbv-rowact">
+      {isCopyable(row.venue) ? (
+        <>
+          <CopyButton kind="copy" onClick={() => onCopy(row.address, row.venue, 'copy')} title={`Copy ${shortAddr(row.address)}: open the copy setup`} />
+          <CopyButton kind="counter" onClick={() => onCopy(row.address, row.venue, 'counter')} title={`Counter-trade ${shortAddr(row.address)}: open the copy setup on the other side`} />
+        </>
+      ) : <ViewButton venue={row.venue} onClick={() => onScan(row.address, row.venue)} />}
+    </span>
   );
 }
 

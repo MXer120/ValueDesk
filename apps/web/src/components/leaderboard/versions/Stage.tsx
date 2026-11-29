@@ -70,8 +70,9 @@ function Podium({ rows, w, side, me, since, onOpen, onScan, onCopy }: {
                 <div><dt>Win rate</dt><dd>{finite(r.winRate) ? `${Math.round(r.winRate * 100)}%` : DASH}</dd></div>
               </dl>
               <div className="lbv-pod__act" onClick={stop}>
+                {/* Both ways, as every row of the list (owner 2026-11-29); the board's side first. */}
                 {isCopyable(r.venue)
-                  ? <CopyButton kind={direction} onClick={() => onCopy(r.address, r.venue, direction)} />
+                  ? (direction === 'copy' ? ['copy', 'counter'] as const : ['counter', 'copy'] as const).map((k) => <CopyButton key={k} kind={k} onClick={() => onCopy(r.address, r.venue, k)} />)
                   : <ViewButton venue={r.venue} onClick={() => onScan(r.address, r.venue)} />}
                 <IconButton icon="search" label="Open in Scan" variant="secondary" onClick={() => onScan(r.address, r.venue)} />
               </div>
