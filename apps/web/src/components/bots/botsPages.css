@@ -1777,6 +1777,18 @@ html[data-theme='light'] .bots-vip__nums b, html[data-theme='light'] .bots-vip__
 html[data-theme='light'] .sv-crown { color: var(--vip-3); }
 html[data-theme='light'] .sv-ladder__rows li.is-vip .sv-ladder__fee { background: linear-gradient(180deg, #c99a3a 0%, #a77c2a 55%, #7d5a1a 100%); -webkit-background-clip: text; background-clip: text; }
 .sv-ladder__note { margin: 0; color: var(--dim); font-size: 11.5px; line-height: 1.4; }
+/* The wallet's row while the welcome or credits lower it (owner 2026-11-30): its own fee struck through, what it pays now beside it. */
+.sv-ladder__slash { display: inline-flex; align-items: baseline; gap: 6px; }
+.sv-ladder__slash s { color: var(--dim); font-weight: 400; text-decoration-thickness: 1.5px; text-decoration-color: rgb(var(--ink) / 0.45); }
+.sv-ladder__slash b { color: var(--pos); font-weight: 600; }
+.sv-ladder__rows li.is-vip .sv-ladder__slash s { -webkit-text-fill-color: currentColor; color: color-mix(in srgb, #e0a93b 55%, transparent); text-decoration-color: color-mix(in srgb, #e0a93b 55%, transparent); }
+.sv-ladder__rows li.is-vip .sv-ladder__slash b { -webkit-text-fill-color: var(--pos); }
+/* The welcome's meter: what of the first $100K is used. */
+.sv-welcome { display: flex; flex-direction: column; gap: 7px; padding: 10px 10px 11px; border-radius: 10px; background: color-mix(in srgb, var(--pos) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pos) 18%, transparent); }
+.sv-welcome__top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.sv-welcome__words { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.sv-welcome__n { font-family: var(--font-num); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.sv-welcome__n span { color: var(--dim); font-weight: 400; }
 
 @media (max-width: 1100px) { .sv-fees { grid-template-columns: repeat(2, minmax(0, 1fr)); } .sv-fees > :last-child { grid-column: 1 / -1; } }
 @media (max-width: 720px) { .sv-fees { grid-template-columns: 1fr; } .sv-fees > :last-child { grid-column: auto; } }

@@ -19,7 +19,7 @@ import { GoldMark, VipGround, VipPass, vipPerks } from './VipScene';
 import { BrandMark } from '../BrandMark';
 import { useTilt } from '../../tilt';
 
-interface Eligibility { eligible: boolean; volumeUsd: number; minUsd: number; days: number; promo?: { until: number | null; label: string } | null; byVolume?: boolean }
+export interface Eligibility { eligible: boolean; volumeUsd: number; minUsd: number; days: number; promo?: { until: number | null; label: string } | null; byVolume?: boolean }
 
 /** Set when the server has no VIP read yet (an API older than this page answers 404): said, not shown as dashes. */
 let vipReadMissing = false;
@@ -28,7 +28,7 @@ let vipReadMissing = false;
  * The wallet's VIP standing (server routes/builder.ts /api/vs/bots/vip), read again every minute while the page is
  * shown so the progress follows the wallet's trading; null while unknown or unreadable.
  */
-function useEligibility(address: string | null): Eligibility | null {
+export function useEligibility(address: string | null): Eligibility | null {
   const [e, setE] = useState<Eligibility | null>(null);
   const [, force] = useState(0);
   useEffect(() => {

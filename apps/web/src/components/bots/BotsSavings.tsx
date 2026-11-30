@@ -27,7 +27,7 @@ import { useBotMarkets, bpToPerMillion } from '../../bots/data';
 import { goBots, type BotsView } from '../../bots/routes';
 import { draftOfSpec, patchOf } from '../../bots/presets';
 import { botName } from './botWords';
-import { BotsVip } from './BotsVip';
+import { BotsVip, useEligibility } from './BotsVip';
 import { BotsHead, isLive, type BotsCtx } from './BotsPage';
 import { Button, EmptyState, IconTile, Panel, Shell, ShellHeader, StatCard, type IconName, type Tone } from './kit/kit';
 import { useEffect, useSyncExternalStore } from 'react';
@@ -94,6 +94,14 @@ export function BotsSavings({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
   const credit = me?.welcome?.active
     ? { fee: '0 bp', words: `Your welcome: ${fmtUsd(me.welcome.leftUsd, 0)} of volume left.` }
     : me?.credits.paying ? { fee: '0.1 bp', words: `Fee credits pay the rest: ${fmtUsd(me.credits.balanceUsd, 2)} left.` } : null;
+  // VIP by standing (server routes/builder.ts /api/vs/bots/vip: volume, a VIP program, a VIP invite's days), not by the fee
+  // the executor charges now: under the welcome that is 0 bp, which read as VIP for every welcomed wallet, and a VIP invite
+  // with its welcome not yet countable read as Standard (owner 2026-11-30, 0x8fe4...344b).
+  const standing = useEligibility(ctx.address);
+  const vipNow = standing ? standing.eligible : ctx.feeTenths <= BOT_FEE_VIP && !credit;
+  const perk = me?.welcome?.active
+    ? { kind: 'welcome' as const, fee: 0, usedUsd: me.welcome.usedUsd, limitUsd: me.welcome.limitUsd }
+    : me?.credits.paying ? { kind: 'credits' as const, fee: 1, balanceUsd: me.credits.balanceUsd } : null;
   const openReferrals = () => {
     history.pushState(history.state, '', pathForTab('referrals'));
     window.dispatchEvent(new PopStateEvent('popstate'));
@@ -177,7 +185,7 @@ export function BotsSavings({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
             <ShellHeader icon="piggy" title="Where you stand" subtitle={basis ? `Savings at ${basis}` : "Your fees now; savings show at your bots' pace once one runs"} />
             <div className="bots-kpigrid is-4">
               <StatCard index={0} label="SoDEX maker fee" value={perps ? `${(makerNow * 10_000).toFixed(2)} bp` : DASH} hint={perps ? `Tier ${tier.tier}${stake.discount ? `, ${Math.round(stake.discount * 100)}% staking off` : ''}` : 'Read from SoDEX'} />
-              <StatCard index={1} label="ValueDesk bot fee" value={credit ? credit.fee : `${(ctx.feeTenths / 10).toFixed(1)} bp`} hint={credit ? (me?.welcome?.active ? 'Welcome' : 'Fee credits') : ctx.feeTenths <= BOT_FEE_VIP ? <b className="vip-text">VIP</b> : terms?.volumeUsd != null ? `${fmtUsd(terms.volumeUsd, 0)} in 14 days` : 'By 14-day volume'} />
+              <StatCard index={1} label="ValueDesk bot fee" value={credit ? credit.fee : `${(ctx.feeTenths / 10).toFixed(1)} bp`} hint={credit ? (me?.welcome?.active ? 'Welcome' : 'Fee credits') : vipNow ? <b className="vip-text">VIP</b> : terms?.volumeUsd != null ? `${fmtUsd(terms.volumeUsd, 0)} in 14 days` : 'By 14-day volume'} />
               <StatCard index={2} label="Fee credits" value={me ? fmtUsd(me.credits.balanceUsd, 2) : DASH} valueTone={me && me.credits.balanceUsd > 0 ? 'positive' : undefined} hint={<><button type="button" className="sv-reflink" onClick={openReferrals}>Referrals →</button></>} />
               <StatCard index={3} label="Could save per $1M" value={totalPerM > 0 ? fmtUsd(totalPerM, 0) : DASH} valueTone={totalPerM > 0 ? 'positive' : undefined} hint={total > 0 ? monthWords(total) : 'What applies, added up'} />
             </div>
@@ -191,9 +199,10 @@ export function BotsSavings({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
               makerFee={tier.perpsMaker}
               perDay={perDay}
               volumeUsd={terms?.volumeUsd ?? null}
-              botTenths={ctx.feeTenths}
-              vip={ctx.feeTenths <= BOT_FEE_VIP}
-              credit={credit}
+              vip={vipNow}
+              vipUntil={standing?.promo ? standing.promo.until : null}
+              vipWhy={standing?.promo ? standing.promo.label : null}
+              perk={perk}
             />
           </Shell>
 

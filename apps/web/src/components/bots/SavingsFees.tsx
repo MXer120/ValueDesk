@@ -19,8 +19,16 @@ const from = (usd: number) => (usd <= 0 ? 'From $0' : `From ${shortUsd(usd)}`);
 
 export interface LadderRow { key: string; when: string; fee: string; sub?: string; vip?: boolean }
 
+/**
+ * What lowers the wallet's bot fee below its row for now (owner 2026-11-30: "It should be the current fee tier and then just
+ * slashed with 0 ... and xyz/100k"): the invite welcome (0 bp on the first $100K) or fee credits paying the rest.
+ */
+export type FeePerk =
+  | { kind: 'welcome'; fee: number; usedUsd: number; limitUsd: number }
+  | { kind: 'credits'; fee: number; balanceUsd: number };
+
 /** One ladder: its rows, the wallet's marked; the next step's need under it. */
-export function Ladder({ title, line, rows, at, next, credit, note }: {
+export function Ladder({ title, line, rows, at, next, credit, slashed, extra, note }: {
   title: string;
   line: string;
   rows: LadderRow[];
@@ -30,6 +38,10 @@ export function Ladder({ title, line, rows, at, next, credit, note }: {
   next?: { words: ReactNode; reach: number | null; vip?: boolean } | null;
   /** Credits or the welcome lower this fee now: said under it, with the fee it is at. */
   credit?: { fee: string; words: string } | null;
+  /** The wallet's row pays this instead for now: its own fee struck through, this one beside it. */
+  slashed?: string | null;
+  /** Under the rows, above the next step: the welcome's meter. */
+  extra?: ReactNode;
   note?: string;
 }) {
   return (
@@ -42,11 +54,17 @@ export function Ladder({ title, line, rows, at, next, credit, note }: {
         {rows.map((r, i) => (
           <li key={r.key} className={[i === at ? 'is-you' : '', r.vip ? 'is-vip' : ''].filter(Boolean).join(' ')} aria-current={i === at ? 'true' : undefined}>
             <span className="sv-ladder__when">{r.vip && <Crown />}{r.when}</span>
-            <span className="sv-ladder__fee">{r.fee}{r.sub && <small>{r.sub}</small>}</span>
+            <span className="sv-ladder__fee">
+              {i === at && slashed
+                ? <span className="sv-ladder__slash"><s aria-label={`was ${r.fee}`}>{r.fee}</s><b>{slashed}</b></span>
+                : r.fee}
+              {r.sub && <small>{r.sub}</small>}
+            </span>
             <span className="sv-ladder__mark">{i === at && <StatusPill size="sm" tone="brand" dot className={r.vip ? 'vip-pill' : undefined}>You</StatusPill>}</span>
           </li>
         ))}
       </ol>
+      {extra}
       {next && (
         <div className="sv-ladder__next">
           {next.reach !== null && <ProgressBar value={next.reach} max={1} size="sm" tone={next.reach >= 1 ? 'positive' : 'brand'} color={next.vip ? 'var(--vip-2)' : undefined} label={`Progress to the next step of ${title}`} />}
@@ -64,7 +82,22 @@ export function sodexRows(): LadderRow[] {
   return FEE_TIERS.map((t: FeeTierRow) => ({ key: `s${t.tier}`, when: t.tier === 0 ? `Up to ${shortUsd(FEE_TIERS[1]?.minVolume ?? 5e6)}` : `Over ${shortUsd(t.minVolume)}`, fee: `${rbp(t.perpsMaker)} / ${rbp(t.perpsTaker)}`, sub: `Tier ${t.tier}` }));
 }
 
-export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd, botTenths, vip, credit }: {
+/** The welcome's meter: what of the first $100K is used, as a bar and in dollars. */
+function WelcomeMeter({ used, limit }: { used: number; limit: number }) {
+  const u = Math.max(0, Math.min(limit, used));
+  return (
+    <div className="sv-welcome">
+      <div className="sv-welcome__top">
+        <StatusPill size="sm" tone="positive" dot>Welcome</StatusPill>
+        <b className="sv-welcome__n">{shortUsd(Math.round(u))} <span>/ {shortUsd(limit)}</span></b>
+      </div>
+      <ProgressBar value={u / limit} max={1} size="sm" tone="positive" label="Welcome volume used" />
+      <small className="sv-welcome__words">0 bp on your first {shortUsd(limit)} of volume · {fmtUsd(Math.max(0, limit - u), 0)} left</small>
+    </div>
+  );
+}
+
+export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd, vip, vipUntil, vipWhy, perk }: {
   /** SoDEX's fee tier index for the wallet (null: not read yet). */
   sodexTier: number | null;
   /** SoDEX's staking tier index (null: not read yet). */
@@ -75,15 +108,24 @@ export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd,
   perDay: number;
   /** The wallet's 14-day volume the builder ledger counted (null: not known). */
   volumeUsd: number | null;
-  /** The bot fee the executor charges this wallet now (tenths of a bp). */
-  botTenths: number;
+  /** VIP by standing (the server's VIP check: volume, a program, a VIP invite's days), never read off the fee charged now. */
   vip: boolean;
-  /** Credits or the welcome lower the bot fee now (null: neither). */
-  credit: { fee: string; words: string } | null;
+  /** A VIP program's or VIP invite's end (null: none, or no end) and its name ("VIP invite"). */
+  vipUntil?: number | null;
+  vipWhy?: string | null;
+  /** The welcome or fee credits lowering the bot fee now (null: neither). */
+  perk: FeePerk | null;
 }) {
   const v = volumeUsd ?? 0;
-  const botRows: LadderRow[] = [...BOT_FEE_LADDER.map((s) => ({ key: `b${s.fromUsd}`, when: s.fromUsd ? from(s.fromUsd) : 'Standard', fee: bp(s.fee) })), { key: 'vip', when: 'VIP', fee: bp(BOT_FEE_VIP), sub: '$1M in 14 days', vip: true }];
-  const botAt = vip ? botRows.length - 1 : (() => { const i = BOT_FEE_LADDER.findIndex((s) => s.fee === botTenths); return i >= 0 ? i : null; })();
+  const vipSub = vip && vipWhy ? `${vipWhy}${vipUntil ? ` · until ${new Date(vipUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}` : '$1M in 14 days';
+  const botRows: LadderRow[] = [...BOT_FEE_LADDER.map((s) => ({ key: `b${s.fromUsd}`, when: s.fromUsd ? from(s.fromUsd) : 'Standard', fee: bp(s.fee) })), { key: 'vip', when: 'VIP', fee: bp(BOT_FEE_VIP), sub: vipSub, vip: true }];
+  // The wallet's row by its standing: VIP, else the ladder's step its 14-day volume reaches (volumeUsd: the ledger's, with a
+  // referred wallet's start). Not by the fee the executor charges now: a welcome or credits lower that below every row.
+  // Volume not read yet: its first step (every wallet starts there).
+  const botAt = vip ? botRows.length - 1 : BOT_FEE_LADDER.reduce((at, s, i) => (v >= s.fromUsd ? i : at), 0);
+  const atFee = botAt === null ? null : botAt === botRows.length - 1 ? BOT_FEE_VIP : BOT_FEE_LADDER[botAt]!.fee;
+  // Struck through only when the perk is below the row (credits at 0.1 bp do nothing for a VIP row at 0.1 bp).
+  const slashed = perk && atFee !== null && perk.fee < atFee ? (perk.fee === 0 ? '0 bp' : bp(perk.fee)) : null;
   const botNext = botAt !== null && !vip
     ? botAt + 1 < BOT_FEE_LADDER.length
       ? { words: `${fmtUsd(Math.max(0, BOT_FEE_LADDER[botAt + 1]!.fromUsd - v), 0)} more 14-day volume to ${bp(BOT_FEE_LADDER[botAt + 1]!.fee)}`, reach: Math.min(1, v / BOT_FEE_LADDER[botAt + 1]!.fromUsd) }
@@ -115,7 +157,9 @@ export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd,
         rows={botRows}
         at={botAt}
         next={botNext}
-        credit={credit}
+        slashed={slashed}
+        extra={perk?.kind === 'welcome' ? <WelcomeMeter used={perk.usedUsd} limit={perk.limitUsd} /> : null}
+        credit={perk?.kind === 'credits' && slashed ? { fee: bp(perk.fee), words: `Fee credits pay the rest: ${fmtUsd(perk.balanceUsd, 2)} left.` } : null}
       />
       <Ladder
         title="Staking"
