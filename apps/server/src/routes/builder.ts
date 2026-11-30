@@ -18,6 +18,7 @@ import type { FastifyInstance } from 'fastify';
 import { clientKey } from '../hosted.js';
 import { VIP_DAYS, VIP_MIN_USD, botsOpen, builderService, vipByVolume, type BuilderService } from '../builder/service.js';
 import { ADDRESS_RE, NONCE_RE } from '../builder/terms.js';
+import type { Lowered } from '../builder/programs.js';
 import { SANCTIONED_WALLET_REASON, isSanctionedAddress } from '../builder/sanctions.js';
 import { AdminStore } from '../admin/store.js';
 
@@ -78,6 +79,14 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
    */
   /** The labels of the invites' programs (invites/service.ts programsFor): their fee goes out with a budget only. */
   const INVITE_PERKS = new Set(['Invite welcome', 'Fee credits']);
+  /**
+   * How far back the executor can count a budget's use from its own fills (apps/executor service.ts PERK_FILLS_KEEP_MS):
+   * a budget read through before this is dropped there as used up, and the wallet paid the standard fee. Found
+   * 2026-11-30: a VIP-invite wallet (VIP until 12-05) not yet in the ledger (`through` 0: it never approved our fee)
+   * showed and would pay the standard 0.2 bp - its welcome (0 bp, budget) was the lowest fee, so the route sent only that
+   * and the executor dropped it. Such a wallet now gets the best fee without the invite perks: here its VIP.
+   */
+  const PERK_COUNT_MS = 6 * 60 * 60_000;
 
   app.get('/api/vs/builder/volume', async (req, reply) => {
     reply.header('Cache-Control', 'no-store, no-transform');
@@ -100,10 +109,16 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
     // A fee lowered by the invite welcome or by fee credits comes with its budget: the executor stops at it
     // (invites/service.ts perkBudget), so neither runs on past what pays for it.
     const budget = INVITE_PERKS.has(lw.fees.copy?.why ?? '') || INVITE_PERKS.has(lw.fees.bots?.why ?? '') ? service.perkBudget(q.address.toLowerCase()) : null;
+    const countable = !!budget && budget.through >= service.clock() - PERK_COUNT_MS;
+    let rest: Lowered | null = null;
     const pick = (p: 'copy' | 'bots') => {
       const f = lw.fees[p];
       if (!f) return null;
-      return INVITE_PERKS.has(f.why) ? (budget ? { fee: f.fee, until: f.until, budget } : null) : { fee: f.fee, until: f.until };
+      if (!INVITE_PERKS.has(f.why)) return { fee: f.fee, until: f.until };
+      // Not countable there yet: the best fee without the invite perks, when there is one; else the budget as before.
+      const g = countable ? undefined : (rest ??= service.loweredFor((q.address as string).toLowerCase(), undefined, INVITE_PERKS)).fees[p];
+      if (g) return { fee: g.fee, until: g.until };
+      return budget ? { fee: f.fee, until: f.until, budget } : null;
     };
     return { ok: true, usd, days, vip: lw.vip, fees: { copy: pick('copy'), bots: pick('bots') } };
   });

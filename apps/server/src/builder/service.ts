@@ -205,6 +205,11 @@ export class BuilderService {
   }
 
   /** The executor's budget for a wallet's lowered fee from credits or the welcome (null: none, or no source). */
+  /** The service's clock (tests run it on a fake one). */
+  clock(): number {
+    return this.now();
+  }
+
   perkBudget(address: string, now = this.now()): PerkBudget | null {
     try {
       return this.budget ? this.budget(address.toLowerCase(), now) : null;
@@ -459,10 +464,14 @@ export class BuilderService {
     return best;
   }
 
-  /** What VIP and the running programs lower each product to, for this wallet now (programs.ts). */
-  loweredFor(address: string, now = this.now()): Lowered {
+  /**
+   * What VIP and the running programs lower each product to, for this wallet now (programs.ts). `skip`: program labels
+   * left out (the executor route's fallback when the invite welcome's budget cannot be counted yet).
+   */
+  loweredFor(address: string, now = this.now(), skip?: ReadonlySet<string>): Lowered {
     const a = address.toLowerCase();
-    return lowered(this.programsOf(a, now), this.vipNow(a), this.tiers.current(), now);
+    const programs = this.programsOf(a, now);
+    return lowered(skip ? programs.filter((g) => !skip.has(g.label)) : programs, this.vipNow(a), this.tiers.current(), now);
   }
 
   /** A wallet's volume or flags changed: put its fee on record now, not when it next asks. */

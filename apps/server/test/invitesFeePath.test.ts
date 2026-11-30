@@ -172,6 +172,13 @@ test('VIP codes: who joins a VIP\'s code, or one upgraded on the dev page, is VI
   assert.equal(progs(a.address).bots!.fee, 0);
   assert.equal(w.svc.standardFee(a.address, 'bots'), 1);
   assert.equal(w.svc.standardFee(b.address, 'bots'), 2);
+  // The executor (volume route): the welcome goes out with a budget the executor counts from the ledger's reading. Not
+  // read yet (`through` 0: the wallet never approved our fee) it would drop the welcome and charge the standard fee, so
+  // the route sends the VIP fee instead (found 2026-11-30: a VIP-invite wallet showed "Standard 0.2 bp").
+  const ex = await w.volume(a.address);
+  assert.deepEqual(ex.fees.bots, { fee: 1, until: w.clock.now() + 7 * 86_400_000 }, 'VIP, not the uncountable welcome');
+  // A joined wallet with no VIP keeps the welcome with its budget, as before.
+  assert.equal((await w.volume(b.address)).fees.bots.budget.kind, 'welcome');
   // Upgraded on the dev page.
   assert.equal(w.inv.store.addVipCode('PLAIN111', vip.address, w.clock.now()), true);
   assert.equal(await check('PLAIN111'), 7);
