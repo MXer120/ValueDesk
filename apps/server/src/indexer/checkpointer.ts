@@ -16,7 +16,16 @@
  */
 import { Worker } from 'node:worker_threads';
 
-export const CHECKPOINT_EVERY_MS = 3_000;
+/**
+ * VALUESCAN_CHECKPOINT_EVERY_MS (2026-11-30, 1 to 120 s): how often a PASSIVE run copies the WAL into the file. Every 3 s
+ * wrote a page changed 20 times a minute back to its random place in the 98 GB file up to 20 times; less often, once. On
+ * 2026-11-30 the index's disk ran ~990 writes/s against ~80 reads/s (queue 5-9) and the 15-minute liquidation steps took
+ * 2-14 min. A setting so it can be tried and undone at a handover (/etc/valuescan/indexer.local.env, envFile.ts).
+ */
+export const CHECKPOINT_EVERY_MS = (() => {
+  const v = Number(process.env.VALUESCAN_CHECKPOINT_EVERY_MS);
+  return Number.isFinite(v) && v > 0 ? Math.min(120_000, Math.max(1_000, Math.round(v))) : 3_000;
+})();
 const RESTART_AFTER_MS = 60_000;
 /** No answer for this long, and not inside a run: hung (the loop of the thread itself is stuck). */
 const HUNG_MS = 180_000;
