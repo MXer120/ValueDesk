@@ -331,7 +331,15 @@ export class InviteService {
     if (!c) return null;
     const used = this.welcomeUsed(a);
     if (used !== null && used < WELCOME_USD * MICRO) {
-      return { kind: 'welcome', capUsd: (WELCOME_USD * MICRO - used) / MICRO, perUsd: { copy: 1, bots: 1 }, through: c.st.readThrough(c.id, a) };
+      // A wallet the ledger has not taken on has no fill of ours at all: it is taken on when it approves our fee (the
+      // approval check after a hint, builder/verifier.ts), and SoDEX attaches no builder fee without that approval. So
+      // nothing is used up to now, and the executor counts its own fills from here. Read through 0, the executor saw the
+      // budget as unknown and dropped it: every joined wallet paid the standard fee until its first ledger read
+      // (owner 2026-11-30: "Fix so the welcome credit actually works for all elgibile"). Once taken on, the ledger reads
+      // it back the whole volume window, so what was traded meanwhile counts against the $100K from then on.
+      const read = c.st.readThrough(c.id, a);
+      const through = read > 0 || c.st.wallet(c.id, a) ? read : now;
+      return { kind: 'welcome', capUsd: (WELCOME_USD * MICRO - used) / MICRO, perUsd: { copy: 1, bots: 1 }, through };
     }
     if (!this.paying.has(a)) return null;
     const balance = this.store.totals(a).balance;
