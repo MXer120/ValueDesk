@@ -14,6 +14,8 @@ test('warm-up: no bad lookup, every row written, the spill written back through 
   const s = new IndexStore(path);
   try {
     assert.ok(s.startWriter({ force: true }));
+    // The tables into the main file, as on any server that has run a while: the warm lookups read the main file (immutable).
+    s.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     const now = Date.now();
     const rows: FillRow[] = Array.from({ length: 900 }, (_, i) => ({
       venue: 'hyperliquid', address: `0x${(i % 37).toString(16).padStart(40, '0')}`, id: `id${i}`, t: now - i * 1000, symbol: i % 5 ? 'BTC' : 'xyz:TSLA',
@@ -54,6 +56,9 @@ test('warm-up: no bad lookup, every row written, the spill written back through 
     const whoN = (src: number) => Number((s.db.prepare('SELECT COUNT(*) AS n FROM fills WHERE address = ? AND src = ?').get(who, src) as { n: number }).n);
     assert.equal(whoN(0), 5_200 + 52 + 1);
     await s.dropStreamRowsAsync('hyperliquid', who, now - 1_500_000, now, async () => {});
+    // Warm lookups read without a WAL snapshot (2026-11-30: 16 threads held the index's WAL read slots 99% of the time).
+    const warmState = (s as unknown as { warmer: { state: { immutable: number; bad: number } } | null }).warmer!.state;
+    assert.ok(warmState.immutable > 0, 'the warm threads opened the files immutable');
     assert.equal(whoN(0), 1);
     assert.equal(whoN(1), 700);
     const left = n0(s);

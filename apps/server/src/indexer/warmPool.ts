@@ -8,6 +8,14 @@
  * (2026-11-24 17:00), those rows with it. Here the same key lookups run first, side by side, on read-only connections: the
  * pages are in the OS's cache when the one writing thread gets there. Nothing is decided from them and they hold no lock;
  * a lookup that fails or takes too long is only a page the writer reads itself.
+ *
+ * Warm lookups read the files as `immutable` (2026-11-30): no lock and no WAL snapshot. Measured that day, the index's WAL
+ * read slots were held 99% of the time (one stretch 30.7 s), all by the indexer's process, so the WAL never started over
+ * (2-9 GB, every read looking through it) and walguard's TRUNCATE held the write lock 15-40 s (the 14:30 incident).
+ * Sixteen threads reading without a pause were the steady readers. A warm lookup only brings the file's pages into the
+ * OS cache, so the main file's pages are what it wants anyway (a page's newer copy in the WAL is recent, so cached), and
+ * a page caught mid-checkpoint is at worst an error counted in `bad`. The `scan` (store.dropStreamRowsAsync decides from
+ * its ids) keeps a normal reader with its snapshot.
  */
 import { Worker } from 'node:worker_threads';
 
@@ -41,39 +49,55 @@ const CODE = `
 const { workerData, parentPort } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const open = (p) => { const d = new DatabaseSync(p, { readOnly: true }); d.exec('PRAGMA cache_size = -512'); d.exec('PRAGMA busy_timeout = 2000'); return d; };
-let db = null, ldb = null;
+// The same file as immutable: no lock, no WAL snapshot (see the file's header). Any failure: a normal reader.
+const uriOf = (p) => 'file:' + (p.startsWith('/') ? '' : '/') + p.split(String.fromCharCode(92)).join('/').replace(/[%?# ]/g, (c) => encodeURIComponent(c)) + '?immutable=1';
+// Only when the main file already holds the tables its lookups use (a new file has them in its WAL alone); a small page
+// cache, so pages are taken fresh from the OS for each lookup rather than kept from before a checkpoint changed them.
+const openWarm = (p, table) => {
+  if (workerData.immutable === false) return open(p);
+  try {
+    const d = new DatabaseSync(uriOf(p), { readOnly: true });
+    d.exec('PRAGMA cache_size = -64');
+    d.prepare('SELECT 1 FROM ' + table + ' LIMIT 0').all();
+    imm = 1;
+    return d;
+  } catch (e) { return open(p); }
+};
+let imm = 0, told = false;
+let db = null, ldb = null, wdb = null, wldb = null;
+// Statements per connection: the same SQL runs on the scan's reader and the warm one.
 const S = new Map();
-const q = (d, sql) => { let s = S.get(sql); if (!s) S.set(sql, (s = d.prepare(sql))); return s; };
+const q = (d, sql) => { let m = S.get(d); if (!m) S.set(d, (m = new Map())); let s = m.get(sql); if (!s) m.set(sql, (s = d.prepare(sql))); return s; };
 const RUN = {
   fills(k) {
-    q(db, 'SELECT 1 FROM fills WHERE venue = ? AND address = ? AND id >= ? LIMIT 1').get(k[0], k[1], k[2]);
-    q(db, 'SELECT 1 FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND t >= ? LIMIT 1').get(k[0], k[1], k[3]);
+    q(wdb, 'SELECT 1 FROM fills WHERE venue = ? AND address = ? AND id >= ? LIMIT 1').get(k[0], k[1], k[2]);
+    q(wdb, 'SELECT 1 FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND t >= ? LIMIT 1').get(k[0], k[1], k[3]);
   },
   wallets(k) {
-    q(db, 'SELECT to_t FROM coverage WHERE venue = ? AND address = ?').all(k[0], k[1]);
-    q(db, 'SELECT built_at FROM fill_agg WHERE venue = ? AND address = ?').get(k[0], k[1]);
-    q(db, 'SELECT MAX(day) FROM fill_day WHERE venue = ? AND address = ? AND frozen = 1').get(k[0], k[1]);
-    q(db, 'SELECT 1 FROM fill_dirty WHERE venue = ? AND address = ? LIMIT 1').get(k[0], k[1]);
+    q(wdb, 'SELECT to_t FROM coverage WHERE venue = ? AND address = ?').all(k[0], k[1]);
+    q(wdb, 'SELECT built_at FROM fill_agg WHERE venue = ? AND address = ?').get(k[0], k[1]);
+    q(wdb, 'SELECT MAX(day) FROM fill_day WHERE venue = ? AND address = ? AND frozen = 1').get(k[0], k[1]);
+    q(wdb, 'SELECT 1 FROM fill_dirty WHERE venue = ? AND address = ? LIMIT 1').get(k[0], k[1]);
   },
   activity(k) {
     const d = Math.floor(k[2] / 24);
-    q(db, 'SELECT trades FROM activity_hour WHERE venue = ? AND hour = ? AND acct = ?').get(k[0], k[2], k[1]);
-    q(db, 'SELECT 1 FROM activity_hour INDEXED BY activity_hour_acct WHERE venue = ? AND acct = ? AND hour >= ? LIMIT 1').get(k[0], k[1], k[2]);
-    q(db, 'SELECT trades FROM activity_day WHERE venue = ? AND day = ? AND acct = ?').get(k[0], d, k[1]);
-    q(db, 'SELECT 1 FROM activity_day INDEXED BY activity_day_acct WHERE venue = ? AND acct = ? AND day >= ? LIMIT 1').get(k[0], k[1], d);
+    q(wdb, 'SELECT trades FROM activity_hour WHERE venue = ? AND hour = ? AND acct = ?').get(k[0], k[2], k[1]);
+    q(wdb, 'SELECT 1 FROM activity_hour INDEXED BY activity_hour_acct WHERE venue = ? AND acct = ? AND hour >= ? LIMIT 1').get(k[0], k[1], k[2]);
+    q(wdb, 'SELECT trades FROM activity_day WHERE venue = ? AND day = ? AND acct = ?').get(k[0], d, k[1]);
+    q(wdb, 'SELECT 1 FROM activity_day INDEXED BY activity_day_acct WHERE venue = ? AND acct = ? AND day >= ? LIMIT 1').get(k[0], k[1], d);
   },
   members(k) {
-    const r = q(db, 'SELECT rev, at FROM cohort_member WHERE venue = ? AND address = ?').get(k[0], k[1]);
-    if (r) q(db, 'SELECT 1 FROM cohort_member INDEXED BY cohort_member_rev WHERE venue = ? AND rev >= ? LIMIT 1').get(k[0], r.rev);
+    const r = q(wdb, 'SELECT rev, at FROM cohort_member WHERE venue = ? AND address = ?').get(k[0], k[1]);
+    if (r) q(wdb, 'SELECT 1 FROM cohort_member INDEXED BY cohort_member_rev WHERE venue = ? AND rev >= ? LIMIT 1').get(k[0], r.rev);
   },
   books(k) {
-    const r = q(db, 'SELECT rev, at FROM cohort_book WHERE venue = ? AND address = ?').get(k[0], k[1]);
-    if (r) q(db, 'SELECT 1 FROM cohort_book INDEXED BY cohort_book_rev WHERE venue = ? AND rev >= ? LIMIT 1').get(k[0], r.rev);
+    const r = q(wdb, 'SELECT rev, at FROM cohort_book WHERE venue = ? AND address = ?').get(k[0], k[1]);
+    if (r) q(wdb, 'SELECT 1 FROM cohort_book INDEXED BY cohort_book_rev WHERE venue = ? AND rev >= ? LIMIT 1').get(k[0], r.rev);
   },
   liq(k) {
-    q(ldb, 'SELECT 1 FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t >= ? LIMIT 1').get(k[0], k[1], k[2], k[3]);
-    q(ldb, 'SELECT 1 FROM liq_log INDEXED BY liq_log_cell WHERE coin = ? AND liq = ? AND t >= ? LIMIT 1').get(k[1], k[4], k[3]);
-    q(ldb, 'SELECT 1 FROM liq_cur WHERE aid = ? AND coin = ? AND venue = ?').get(k[0], k[1], k[2]);
+    q(wldb, 'SELECT 1 FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t >= ? LIMIT 1').get(k[0], k[1], k[2], k[3]);
+    q(wldb, 'SELECT 1 FROM liq_log INDEXED BY liq_log_cell WHERE coin = ? AND liq = ? AND t >= ? LIMIT 1').get(k[1], k[4], k[3]);
+    q(wldb, 'SELECT 1 FROM liq_cur WHERE aid = ? AND coin = ? AND venue = ?').get(k[0], k[1], k[2]);
   },
 };
 // The ids of a wallet's stream rows in a range (store.dropStreamRowsAsync), up to max of them, and where to go on (null: all).
@@ -100,11 +124,12 @@ parentPort.on('message', (m) => {
     return;
   }
   try {
-    if (!db) { db = open(workerData.path); ldb = workerData.liqPath ? open(workerData.liqPath) : db; }
+    if (!wdb) { wdb = openWarm(workerData.path, 'fills'); wldb = workerData.liqPath ? openWarm(workerData.liqPath, 'liq_log') : wdb; }
     const run = RUN[m.kind];
     for (const k of m.keys) { try { run(k); } catch (e) { bad++; } }
   } catch (e) { bad = m.keys.length; }
-  parentPort.postMessage({ bad });
+  // Once per thread: whether its warm lookups read without a snapshot (the status: warm.immutable).
+  parentPort.postMessage(told || !wdb ? { bad } : (told = true, { bad, imm }));
 });
 `;
 
@@ -121,7 +146,7 @@ export class WarmPool {
   private jobs: Job[] = [];
   private nextId = 1;
   private stopped = false;
-  readonly state = { threads: 0, keys: 0, bad: 0, waits: 0, lastMs: 0, maxMs: 0, timeouts: 0, deaths: 0, queued: 0 };
+  readonly state = { threads: 0, keys: 0, bad: 0, waits: 0, lastMs: 0, maxMs: 0, timeouts: 0, deaths: 0, queued: 0, immutable: 0 };
 
   constructor(private readonly path: string, private readonly liqPath: string | null, threads: number) {
     this.state.threads = threads;
@@ -200,8 +225,9 @@ export class WarmPool {
       if (j && --j.left <= 0) j.done();
       this.pump();
     };
-    w.on('message', (m: { bad: number; out?: ScanAnswer | null }) => {
+    w.on('message', (m: { bad: number; out?: ScanAnswer | null; imm?: number }) => {
       this.state.bad += m.bad;
+      if (m.imm) this.state.immutable += m.imm;
       if (m.out && s.job) s.job.out = m.out;
       answered();
     });
