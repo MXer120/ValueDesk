@@ -12,6 +12,25 @@ export const STATUS_SERVICES = [
 ] as const;
 export type ServiceId = (typeof STATUS_SERVICES)[number]['id'];
 
+/**
+ * Kept off the public status page (owner 2026-12-01: "hide the indexer from the public status page & remove any
+ * notifications from it being degraded etc."): no row, no freshness figures, no incident of its own, not named among a
+ * notice's parts. Still probed and recorded (status.db), shown on the dev page (report's `internal`), and the health
+ * check still alerts the owner when it is down (deploy/server/bin/healthcheck.mjs).
+ */
+export const PUBLIC_HIDDEN: ReadonlySet<ServiceId> = new Set<ServiceId>(['indexer']);
+
+/** The notices as the public sees them: those of hidden services only dropped, hidden services left out of the rest. */
+export function publicNotices(list: readonly Notice[], hidden: ReadonlySet<ServiceId> = PUBLIC_HIDDEN): Notice[] {
+  const out: Notice[] = [];
+  for (const n of list) {
+    const components = n.components.filter((c) => !hidden.has(c));
+    if (!components.length) continue;
+    out.push({ ...n, components, ...(n.parts ? { parts: n.parts.filter((p) => !hidden.has(p.id)) } : {}) });
+  }
+  return out;
+}
+
 export type ServiceState = 'up' | 'degraded' | 'down' | 'unknown';
 
 /** One UTC day of one service: [YYYY-MM-DD, up minutes, degraded minutes, down minutes]. */

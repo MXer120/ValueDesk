@@ -337,7 +337,8 @@ test('prober: on for a hosted server unless switched off, off locally unless swi
   const p = startStatusProber({ store: s, targets: TARGETS, fetch: fakeFetch(ALL_UP), indexerStatus: indexer(Date.now()), firstAfterMs: 60_000, everyMs: 60_000 });
   await p.tick();
   p.stop();
-  assert.deepEqual(s.report().services.map((x) => x.state), ['up', 'up', 'up', 'up']);
+  assert.deepEqual(s.report().services.map((x) => x.state), ['up', 'up', 'up'], 'public: the indexer is not listed (owner 2026-12-01)');
+  assert.deepEqual(s.report(Date.now(), { internal: true }).services.map((x) => x.state), ['up', 'up', 'up', 'up']);
   s.close();
 });
 
@@ -355,7 +356,7 @@ test('route: public, cached 30 s in the process and at the edge', async () => {
   assert.match(String(a.headers['cache-control']), /public, max-age=30/);
   const body = a.json() as { ok: boolean; services: Array<{ id: string; state: string }> };
   assert.equal(body.ok, true);
-  assert.deepEqual(body.services.map((x) => x.id), ['website', 'api', 'executor', 'indexer']);
+  assert.deepEqual(body.services.map((x) => x.id), ['website', 'api', 'executor'], 'the indexer is off the public page (owner 2026-12-01)');
   // A new sample within the cache window is not read yet; after it, it is.
   s.record([{ service: 'api', state: 'down', ms: null }], T0 + 5_000);
   t += 10_000;
@@ -380,7 +381,8 @@ test('admin status: the dev page says what the public page says (maintenance, no
     { service: 'indexer', state: 'degraded', ms: null, why: ['stopping'] },
   ], t);
   s.notices.create({ kind: 'maintenance', title: 'Update v0.2.190', components: ['api', 'indexer'], startsAt: t - 60_000, endsAt: t + 9 * 60_000 }, t - 60_000);
-  const report = s.report(t);
+  // The dev page reads the internal report (the indexer is off the public one since 2026-12-01).
+  const report = s.report(t, { internal: true });
   const j = judge(report, s.lastChecks(), t);
   const indexer = j.services.find((x) => x.id === 'indexer')!;
   assert.equal(indexer.probe, 'degraded');
@@ -393,7 +395,7 @@ test('admin status: the dev page says what the public page says (maintenance, no
   assert.equal(JSON.stringify(report).includes('stopping'), false);
   // A reason from an older round is not shown beside a newer sample.
   s.record([{ service: 'indexer', state: 'up', ms: null }], t + 60_000);
-  const later = judge(s.report(t + 60_000), { at: t - 60_000, checks: [{ service: 'indexer', state: 'degraded', ms: null, why: ['lag'] }] }, t + 60_000);
+  const later = judge(s.report(t + 60_000, { internal: true }), { at: t - 60_000, checks: [{ service: 'indexer', state: 'degraded', ms: null, why: ['lag'] }] }, t + 60_000);
   assert.deepEqual(later.services.find((x) => x.id === 'indexer')!.why, []);
   s.close();
 });

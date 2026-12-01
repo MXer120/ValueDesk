@@ -53,7 +53,7 @@ import { dirname, join } from 'node:path';
 import { dataDir } from '../builder/paths.js';
 import { indexerHealth } from '../hosted.js';
 import {
-  STATUS_DAYS, STATUS_SERVICES, isServiceId, lastDays, uptimeOf, utcDay,
+  PUBLIC_HIDDEN, STATUS_DAYS, STATUS_SERVICES, isServiceId, lastDays, publicNotices, uptimeOf, utcDay,
   type DayTuple, type ServiceId, type ServiceState, type StatusReport,
 } from './statusModel.js';
 import { NoticeStore, healthNoticeReader } from './statusNotices.js';
@@ -133,7 +133,11 @@ export class StatusStore {
   /** The incidents the probes open and resolve themselves (ops/statusAuto.ts). */
   readonly auto: AutoIncidents;
 
-  constructor(readonly path = statusDbPath()) {
+  /** Services kept off the public page (statusModel.ts PUBLIC_HIDDEN); a test may name others. */
+  readonly hidden: ReadonlySet<ServiceId>;
+
+  constructor(readonly path = statusDbPath(), o: { hidden?: ReadonlySet<ServiceId> } = {}) {
+    this.hidden = o.hidden ?? PUBLIC_HIDDEN;
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout = 2000');
@@ -141,7 +145,7 @@ export class StatusStore {
     this.db.exec('PRAGMA synchronous = NORMAL');
     this.db.exec(SCHEMA);
     this.notices = new NoticeStore(this.db);
-    this.auto = new AutoIncidents(this.notices);
+    this.auto = new AutoIncidents(this.notices, this.hidden);
   }
 
   /**
@@ -261,17 +265,22 @@ export class StatusStore {
     }
   }
 
-  /** What the page shows: every service's last sample and its last STATUS_DAYS days. */
-  report(now = Date.now()): StatusReport {
+  /**
+   * What the page shows: every service's last sample and its last STATUS_DAYS days. Public (default): without the
+   * services in PUBLIC_HIDDEN, their notices or their freshness figures; `internal` (the dev page): everything.
+   */
+  report(now = Date.now(), o: { internal?: boolean } = {}): StatusReport {
     const days = lastDays(now, STATUS_DAYS);
     const tallies = this.db.prepare('SELECT day, up, degraded, down FROM days WHERE service = ? AND day >= ?');
     const last = this.db.prepare('SELECT minute, state, ms FROM samples WHERE service = ? ORDER BY minute DESC LIMIT 1');
-    const fresh = this.lastFresh(now);
+    const internal = o.internal === true;
+    // The freshness figures are the indexer's datasets: public only while the indexer is.
+    const fresh = internal || !this.hidden.has('indexer') ? this.lastFresh(now) : null;
     return {
       ok: true,
       at: now,
       probeEveryS: PROBE_EVERY_MS / 1000,
-      services: STATUS_SERVICES.map(({ id, name }) => {
+      services: STATUS_SERVICES.filter(({ id }) => internal || !this.hidden.has(id)).map(({ id, name }) => {
         const byDay = new Map<string, DayTuple>();
         for (const r of tallies.all(id, days[0]!) as Array<{ day: string; up: number; degraded: number; down: number }>) {
           byDay.set(r.day, [r.day, Number(r.up), Number(r.degraded), Number(r.down)]);
@@ -290,7 +299,7 @@ export class StatusStore {
           days: series,
         };
       }),
-      notices: this.notices.shown(now),
+      notices: internal ? this.notices.shown(now) : publicNotices(this.notices.shown(now), this.hidden),
       ...(fresh ? { freshness: fresh } : {}),
     };
   }

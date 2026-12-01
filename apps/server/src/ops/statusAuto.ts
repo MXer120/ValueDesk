@@ -31,7 +31,7 @@
  * through the same rules, so the past outages get their entries too.
  */
 import type { NoticeStore } from './statusNotices.js';
-import { DAY_MIN, STATUS_SERVICES, fmtUtc, noticeSpan, type ServiceId, type ServiceState } from './statusModel.js';
+import { DAY_MIN, PUBLIC_HIDDEN, STATUS_SERVICES, fmtUtc, noticeSpan, type ServiceId, type ServiceState } from './statusModel.js';
 import { whyText } from './indexerJudge.js';
 
 export const AUTO = { downMin: DAY_MIN.down, degradedMin: DAY_MIN.degraded, clearMin: 5, gapMin: 5 } as const;
@@ -118,7 +118,7 @@ export const impactOf = (svc: ServiceId, bad: Bad): 'major' | 'minor' => (bad ==
 export class AutoIncidents {
   private s: AutoState;
 
-  constructor(private readonly notices: NoticeStore) {
+  constructor(private readonly notices: NoticeStore, private readonly hidden: ReadonlySet<ServiceId> = PUBLIC_HIDDEN) {
     this.s = this.load();
   }
 
@@ -208,7 +208,10 @@ export class AutoIncidents {
     this.save();
   }
 
-  private step(svc: ServiceId, state: Seen, minute: number, at: number, why: readonly string[]): void {
+  private step(svc: ServiceId, observed: Seen, minute: number, at: number, why: readonly string[]): void {
+    // Kept off the public page (statusModel.ts PUBLIC_HIDDEN): no incident is opened for it, and one still open resolves
+    // as on any recovery (owner 2026-12-01: no notifications from the indexer being degraded).
+    const state: Seen = this.hidden.has(svc) ? 'up' : observed;
     const t = (this.s.tracks[svc] ??= blankTrack());
     // The service says it is stopping on purpose (the indexer's `stopping`, ops/status.ts): maintenance.
     // Nothing is opened from it and a bad run does not carry across it; an incident already open stays.

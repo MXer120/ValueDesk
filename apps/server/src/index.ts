@@ -331,7 +331,7 @@ await app.register(adminRoutes, {
   ledger: () => (adminLedger ??= openLedger(builderDbPath())),
   tiers: () => builderService().tiers.current(),
   status: {
-    report: () => (adminStatusDb ??= new StatusStore()).report(),
+    report: () => (adminStatusDb ??= new StatusStore()).report(Date.now(), { internal: true }),
     checks: () => (adminStatusDb ??= new StatusStore()).lastChecks(),
     freshDays: () => (adminStatusDb ??= new StatusStore()).freshDays(),
     indexer: indexerStatus,

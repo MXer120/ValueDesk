@@ -9,12 +9,13 @@ import { join } from 'node:path';
 
 import { StatusStore } from '../src/ops/status.js';
 import { AUTO } from '../src/ops/statusAuto.js';
-import type { ServiceId } from '../src/ops/statusModel.js';
+import { PUBLIC_HIDDEN, type ServiceId } from '../src/ops/statusModel.js';
 import { tempDir } from './builderFakes.js';
 
 const DIR = tempDir('vs-status-auto-');
 let caseNo = 0;
-const store = () => new StatusStore(join(DIR, `auto-${caseNo++}.db`));
+/** Nothing hidden: the indexer's incident wording stays tested (the live default hides it, see the test at the end). */
+const store = (hidden: ReadonlySet<ServiceId> = new Set()) => new StatusStore(join(DIR, `auto-${caseNo++}.db`), { hidden });
 const M0 = Math.floor(Date.UTC(2026, 9, 27, 12, 0, 0) / 60_000);
 type St = 'up' | 'degraded' | 'down';
 
@@ -168,5 +169,22 @@ test('the record already there is played once', () => {
   assert.equal(list[0]!.startsAt, (M0 + 10) * 60_000);
   assert.ok(list[0]!.closedAt);
   assert.equal(s.replayAuto(now), 0, 'never twice');
+  s.close();
+});
+
+test('the indexer is kept off the public page by default (owner 2026-12-01): degraded or down, it opens nothing; one opened before is not shown', () => {
+  const s = store(PUBLIC_HIDDEN);
+  play(s, 'indexer', Array.from({ length: 40 }, () => 'degraded'));
+  play(s, 'indexer', Array.from({ length: 30 }, () => 'down'), M0 + 40);
+  assert.equal(s.notices.all().filter((n) => n.components.includes('indexer')).length, 0, 'no incident');
+  assert.equal(s.report((M0 + 80) * 60_000).services.some((x) => x.id === 'indexer'), false, 'no row');
+  assert.equal(s.report((M0 + 80) * 60_000, { internal: true }).services.some((x) => x.id === 'indexer'), true, 'the dev page keeps it');
+  // One opened while it was public (before this release) resolves on the next minute.
+  const open = s.notices.create({ kind: 'incident', title: 'Indexer degraded - figures may be behind', impact: 'minor', components: ['indexer'], startsAt: M0 * 60_000 }, M0 * 60_000);
+  assert.equal(s.report((M0 + 80) * 60_000).notices?.some((n) => n.id === open.id), false, 'not shown in public');
+  // The API's incident stays public, without the indexer among its parts.
+  s.notices.create({ kind: 'maintenance', title: 'Update', components: ['api', 'indexer'], startsAt: M0 * 60_000, endsAt: M0 * 60_000 + 600_000 }, M0 * 60_000);
+  const m = s.report(M0 * 60_000 + 60_000).notices!.find((n) => n.title === 'Update')!;
+  assert.deepEqual(m.components, ['api']);
   s.close();
 });
