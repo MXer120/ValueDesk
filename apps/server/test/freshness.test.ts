@@ -137,7 +137,9 @@ test('record: the page gets the last round\'s figures while recent; the day coun
   round(T0);
   round(T0 + 10_000); // the same minute again: not counted twice
   round(T0 + MIN);
-  const r = st.report(T0 + MIN + 5_000);
+  // The figures are the indexer's: on the dev page's (internal) report only since 2026-12-01 (statusModel.ts PUBLIC_HIDDEN).
+  assert.equal(st.report(T0 + MIN + 5_000).freshness, undefined, 'not on the public page');
+  const r = st.report(T0 + MIN + 5_000, { internal: true });
   assert.ok(r.freshness);
   const byId = Object.fromEntries(r.freshness!.items.map((i) => [i.id, i]));
   assert.deepEqual(byId.writes, { id: 'writes', ms: 12_000, budgetMs: BUDGET.writes, state: 'behind' });
@@ -150,9 +152,9 @@ test('record: the page gets the last round\'s figures while recent; the day coun
   assert.deepEqual(day!.items.liqNow, { warnMin: 0, overMin: 0, worstMs: 0 });
   assert.equal(day!.items.liqStep, undefined, 'no figure, no tally');
   // A stale round is not shown; a round whose indexer could not be judged clears it.
-  assert.equal(st.report(T0 + 10 * MIN).freshness, undefined);
+  assert.equal(st.report(T0 + 10 * MIN, { internal: true }).freshness, undefined);
   st.record([{ service: 'indexer', state: 'down', ms: null }], T0 + 2 * MIN);
-  assert.equal(st.report(T0 + 2 * MIN).freshness, undefined);
+  assert.equal(st.report(T0 + 2 * MIN, { internal: true }).freshness, undefined);
   st.close();
 });
 
