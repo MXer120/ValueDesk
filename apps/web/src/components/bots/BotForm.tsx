@@ -1,6 +1,6 @@
 /**
  * Create a bot, or change one that runs: the strategy, the market, a preset, the few settings that matter in
- * plain words, its limits, practice or live, and what it costs per $1M before it starts. The same window
+ * plain words, its limits, practice or live, and what it costs per $10k before it starts. The same window
  * edits a running bot: only what the executor lets change (runtime BOT_UPDATABLE) is open there.
  */
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
@@ -17,9 +17,9 @@ import { useHistory } from '../algo/liveData';
 import { useTickers } from '../../hooks';
 import { BotIcon } from './BotIcon';
 import {
-  PRESETS,
   PRESET_NAMES,
   cheapestMakerMarkets,
+  DEFAULT_BOT_LEVERAGE,
   PRESET_VALUES,
   STRATEGIES,
   STRATEGY_INFO,
@@ -28,6 +28,7 @@ import {
   draftOfSpec,
   gridRange,
   isMaker,
+  minBalanceUsd,
   patchOf,
   presetOf,
   specOf,
@@ -77,35 +78,66 @@ function NumField({ label, value, onChange, unit, placeholder, disabled, err, op
   );
 }
 
-/** The strategy chooser: one card each, with what it does, what it costs and what it is best for. */
-export function StrategyCards({ onPick, compact }: { onPick: (s: Strategy) => void; compact?: boolean }) {
+/**
+ * Visual only: every setting this page offers is already a safe one (clamped to SoDEX's rules, post-only,
+ * capped, with a loss limit), so there is nothing to press - the chip says it where Sodextra's button would be.
+ */
+export function SafeChip() {
+  return (
+    <span
+      className="bots-safe"
+      title="Every setting here is a safe one: sizes are clamped to SoDEX's rules, every order rests post-only, an inventory cap and a loss limit are always on."
+    >
+      <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path d="M8 1.5 13 3.5v4c0 3.2-2.1 5.4-5 6.5-2.9-1.1-5-3.3-5-6.5v-4L8 1.5z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+        <path d="m5.9 7.7 1.5 1.5 2.8-3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+      Safe settings only
+    </span>
+  );
+}
+
+/**
+ * The strategy chooser, Sodextra-style: one short line each, and what a new user picks on - the least it
+ * starts on and what it costs per $10k - colored inline below. The volume maker (tagged Main, highlighted)
+ * and the grid are the two up front; the Binance-led maker sits under Advanced. With a wallet connected
+ * (stats) each card also says what it traded and how many runs it has, like Sodextra's row.
+ */
+const MAIN_STRATEGIES: Strategy[] = ['maker', 'grid'];
+/** What the user's own bots did on a strategy: volume traded and runs so far. */
+export type StrategyLiveStats = Partial<Record<Strategy, { traded: number; runs: number }>>;
+/** Sodextra's compact volume: $71.14K, $1.20M, $789. */
+const fmtTraded = (v: number): string => (v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `$${(v / 1e3).toFixed(2)}K` : fmtUsd(v, 2));
+export function StrategyCards({ onPick, compact, leverage, stats }: { onPick: (s: Strategy) => void; compact?: boolean; /** The market's leverage the min balance is read as margin at (its default when unknown). */ leverage?: number | null; stats?: StrategyLiveStats }) {
   const cost = costPerMillion(draftFor('maker'), null, null);
+  const lev = leverage ?? null;
+  const card = (s: Strategy) => {
+    const info = STRATEGY_INFO[s];
+    const live = stats?.[s];
+    return (
+      <button key={s} type="button" className={`bots-strat${s === 'maker' ? ' is-main' : ''}`} onClick={() => onPick(s)}>
+        <span className="bots-strat__top">
+          <BotIcon strategy={s} size={20} />
+          <b>{info.name}</b>
+          {s === 'maker' && <span className="bots-tag">Main</span>}
+        </span>
+        <span className="bots-strat__line">{info.line}</span>
+        <span className="bots-strat__stats">
+          <span className="bots-stat--min">Min balance <b>{fmtUsd(minBalanceUsd(s, lev), 2)}</b></span>
+          <span className="bots-stat--cost"><b>{fmtUsd(cost.fees / 100, 2)}</b> cost per $10k</span>
+          {live && live.runs > 0 && <span className="bots-stat--live"><b>{fmtTraded(live.traded)}</b> traded · {live.runs} {live.runs === 1 ? 'run' : 'runs'}</span>}
+          <SafeChip />
+        </span>
+      </button>
+    );
+  };
   return (
     <div className={`bots-strats${compact ? ' is-compact' : ''}`}>
-      {STRATEGIES.map((s) => {
-        const info = STRATEGY_INFO[s];
-        return (
-          <button key={s} type="button" className="bots-strat" onClick={() => onPick(s)}>
-            <span className="bots-strat__top">
-              <BotIcon strategy={s} size={20} />
-              <b>{info.name}</b>
-              {s === 'maker' && <span className="bots-tag">Most volume</span>}
-            </span>
-            <span className="bots-strat__line">{info.line}</span>
-            {!compact && (
-              <ul className="bots-strat__how">
-                {info.how.map((h) => <li key={h}>{h}</li>)}
-              </ul>
-            )}
-            <span className="bots-strat__foot">
-              <span className="bots-strat__k">Fees per $1M</span>
-              <span className="bots-strat__v">{fmtUsd(cost.fees, 0)}</span>
-              <span className="bots-strat__k">Best for</span>
-              <span className="bots-strat__best">{info.best}</span>
-            </span>
-          </button>
-        );
-      })}
+      {MAIN_STRATEGIES.map(card)}
+      <details className="bots-advanced">
+        <summary>Advanced <small>the Binance-led maker</small></summary>
+        {STRATEGIES.filter((s) => !MAIN_STRATEGIES.includes(s)).map(card)}
+      </details>
     </div>
   );
 }
@@ -122,7 +154,7 @@ export function describe(d: BotDraft, range: { low: number; high: number } | nul
   return `Rests ${fmtUsd(d.orderUsd, 0)} orders on ${d.levels} levels of ${m} between ${range ? `${fmtUsd(range.low)} and ${fmtUsd(range.high)}` : 'two prices'}${stop ? ` and ${stop}` : ''}.`;
 }
 
-export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed, botFeeTenths, onStart, onSave, setupWhy, onSetup }: {
+export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed, botFeeTenths, onStart, onSave, setupWhy, onSetup, onArmStart, stats }: {
   open: boolean;
   onClose: () => void;
   /** The strategy to open on; null: choose one first. */
@@ -137,6 +169,13 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
   /** The step of the executor setup still missing, in words, for practice or live. */
   setupWhy: (paper: boolean) => string | null;
   onSetup: (paper: boolean) => void;
+  /**
+   * "Set up and start" pressed with the setup unfinished: the spec waits while the guided setup runs, and
+   * the bot starts the moment the last step lands (one walk through the wallet).
+   */
+  onArmStart?: (spec: Record<string, unknown>, paper: boolean) => void;
+  /** What the user's own bots did on each strategy (traded, runs), for the chooser's stats row. */
+  stats?: StrategyLiveStats;
 }) {
   const before = useMemo(() => (editing ? draftOfSpec(editing.algo.spec) : null), [editing]);
   const [strategy, setStrategy] = useState<Strategy | null>(initial);
@@ -157,6 +196,8 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
   const mark = hist?.length ? hist[hist.length - 1]!.p : null;
   const range = d.strategy === 'grid' ? gridRange(d, mark) : null;
   const cost = costPerMillion(d, market, mark, botFeeTenths);
+  /** The leverage the min balance is read as margin at: SoDEX's own on this market, else the default. */
+  const lev = market?.initLeverage ?? null;
   const preset = presetOf(d);
   // Where a volume maker costs least now (one shared tickers poll): the markets whose spread pays for the fees.
   const tickers = useTickers('perps', { enabled: open && isMaker(d.strategy) && !editing, pollMs: 30_000 });
@@ -182,7 +223,8 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
   const paper = editing ? editing.algo.spec.paper : !liveAllowed || d.paper;
   const why = setupWhy(paper);
   const patch = before ? patchOf(before, d) : null;
-  const can = editing ? !!patch && Object.keys(patch).length > 0 : !check.errors.length && !why && (d.strategy !== 'grid' || !!range);
+  // A missing setup step no longer blocks the button: it arms the bot, and the guided setup takes over.
+  const can = editing ? !!patch && Object.keys(patch).length > 0 : !check.errors.length && (d.strategy !== 'grid' || !!range);
   const locked = !!editing;
 
   const submit = async () => {
@@ -190,7 +232,17 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
     setError(null);
     try {
       if (editing) await onSave(patch!);
-      else await onStart(specOf({ ...d, paper }, mark));
+      else {
+        const spec = specOf({ ...d, paper }, mark);
+        // The setup still misses a step: arm the bot and let the guided setup finish first. The form
+        // stays open behind the sheet; BotsPage starts the armed bot when the setup lands.
+        if (why) {
+          if (onArmStart) { onArmStart(spec, paper); return; }
+          onSetup(paper);
+          return;
+        }
+        await onStart(spec);
+      }
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -206,7 +258,7 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
     body = (
       <>
         <p className="bots-sub">Pick a strategy. Every one rests its orders on the book, so you pay the maker fee and never the spread.</p>
-        <StrategyCards compact onPick={(s) => { setStrategy(s); setD(draftFor(s, 'balanced', d.symbol)); }} />
+        <StrategyCards compact leverage={lev} stats={stats} onPick={(s) => { setStrategy(s); setD(draftFor(s, 'balanced', d.symbol)); }} />
       </>
     );
   } else {
@@ -219,6 +271,7 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
             <b>{info.name}</b>
             <small>{info.line}</small>
           </span>
+          <SafeChip />
           {!editing && <button type="button" className="bots-link" onClick={() => setStrategy(null)}>Change</button>}
         </div>
 
@@ -227,14 +280,14 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
             {locked ? <span className="bots-fixed">{d.symbol}</span> : <MarketSelect value={d.symbol} onChange={(v) => set({ symbol: v, low: null, high: null })} compact />}
           </DlgRow>
           {!locked && isMaker(d.strategy) && cheapest.length > 0 && (
-            <DlgRow title="Lowest cost now" line="Markets whose spread pays for the fees: quoting one tick inside it earns most of the spread on every round trip. Per $1M, before price moves." stack>
+            <DlgRow title="Lowest cost now" line="Markets whose spread pays for the fees: quoting one tick inside it earns most of the spread on every round trip. Per $10k, before price moves." stack>
               <DlgSeg
                 label="Lowest cost now"
                 value={d.symbol}
                 options={cheapest.map((c) => ({
                   value: c.symbol,
-                  label: <span className="bots-cheap"><b>{c.symbol.replace(/-USD$/, '')}</b><small>{c.costPerMillion < 0 ? `earns ${fmtUsd(-c.costPerMillion, 0)}` : fmtUsd(c.costPerMillion, 0)}</small></span>,
-                  title: `${c.symbol}: spread ${c.spreadBps.toFixed(1)} bp, 24 h volume ${fmtUsd(c.volumeUsd, 0)}`,
+                  label: <span className="bots-cheap"><b>{c.symbol.replace(/-USD$/, '')}</b><small>{c.costPerMillion < 0 ? `earns ${fmtUsd(-c.costPerMillion / 100, 2)}` : fmtUsd(c.costPerMillion / 100, 2)}</small></span>,
+                  title: `${c.symbol}: spread ${c.spreadBps.toFixed(1)} bp, 24 h volume ${fmtUsd(c.volumeUsd, 0)}, cost per $10k`,
                 }))}
                 onChange={(v) => set({ symbol: v, low: null, high: null })}
               />
@@ -246,9 +299,20 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
               <DlgSeg<PresetId | 'custom'>
                 label="Preset"
                 value={preset ?? 'custom'}
-                options={[...PRESETS.map((p) => ({ value: p as PresetId | 'custom', label: PRESET_NAMES[p] })), ...(preset ? [] : [{ value: 'custom' as const, label: 'Custom' }])]}
+                options={[
+                  { value: 'steady' as PresetId | 'custom', label: PRESET_NAMES.steady },
+                  { value: 'balanced' as PresetId | 'custom', label: <>{PRESET_NAMES.balanced} <span className="bots-tag">Main</span></> },
+                  ...(preset === 'active' ? [{ value: 'active' as const, label: PRESET_NAMES.active }] : []),
+                  ...(preset ? [] : [{ value: 'custom' as const, label: 'Custom' }]),
+                ]}
                 onChange={(p) => p !== 'custom' && set({ ...PRESET_VALUES[d.strategy][p], low: null, high: null })}
               />
+              {preset !== 'active' && (
+                <details className="bots-advanced bots-advanced--preset">
+                  <summary>Advanced</summary>
+                  <button type="button" className="pf-ctl" onClick={() => set({ ...PRESET_VALUES[d.strategy].active, low: null, high: null })}>Active</button>
+                </details>
+              )}
             </DlgRow>
           )}
         </DlgSection>
@@ -359,12 +423,9 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
           )}
         </DlgSection>
 
-        <div className="bots-cost" aria-label="What it costs per $1M traded">
-          <div className="bots-cost__row"><span>SoDEX maker fee</span><span>{fmtUsd(cost.trade, 0)}</span></div>
-          <div className="bots-cost__row"><span>ValueDesk fee ({(botFeeTenths / 10).toFixed(1)} bp)</span><span>{fmtUsd(cost.builder, 0)}</span></div>
-          <div className="bots-cost__row"><span>Spread</span><span>{fmtUsd(0, 0)} <small>never paid: every order rests</small></span></div>
-          {cost.edge !== null && <div className="bots-cost__row is-pos"><span>{d.strategy === 'grid' ? 'Grid steps earn' : d.strategy === 'lead' && d.refBps > 0 ? `Distance earned (${d.refBps} bp a side, a round trip)` : `Spread earned (one tick, ${market && mark ? ((Number(market.tickSize) / mark) * 10_000).toFixed(2) : '-'} bp, a round trip)`}</span><span>−{fmtUsd(cost.edge, 0)}</span></div>}
-          <div className="bots-cost__row is-total"><span>Per $1M traded{cost.edge !== null ? ', before price moves' : ', before price moves and spread earned'}</span><span className={cost.net < 0 ? 'pos' : ''}>{cost.net < 0 ? `earns ${fmtUsd(-cost.net, 0)}` : fmtUsd(cost.net, 0)}</span></div>
+        <div className="bots-cost" aria-label="What it costs per $10k traded">
+          <div className="bots-cost__row"><span>Min balance</span><span>{fmtUsd(minBalanceUsd(d.strategy, lev, Number(market?.minNotional ?? 10) || 10), 2)} <small>margin at {lev ?? DEFAULT_BOT_LEVERAGE}x, the least it starts on</small></span></div>
+          <div className="bots-cost__row is-total"><span>Cost per $10k traded{cost.edge !== null ? ', before price moves' : ', before price moves and spread earned'}</span><span className={cost.net < 0 ? 'pos' : ''}>{cost.net < 0 ? `earns ${fmtUsd(-cost.net / 100, 2)}` : fmtUsd(cost.net / 100, 2)}</span></div>
         </div>
 
         <p className="bots-summary">{describe(d, range)}</p>
@@ -388,11 +449,11 @@ export function BotForm({ open, onClose, strategy: initial, editing, liveAllowed
       className="fx bots-form"
       dismissOnBackdrop={!busy}
       footer={
-        <DlgFoot left={strategy && !editing ? <span className="bots-foot-note">One wallet signature. Stop it any time.</span> : undefined}>
+        <DlgFoot left={strategy && !editing ? <span className="bots-foot-note">{why ? 'Your wallet walks through the setup, then the bot starts. Stop it any time.' : 'One wallet signature. Stop it any time.'}</span> : undefined}>
           <button type="button" className="dlg-btn" disabled={busy} onClick={onClose}>Cancel</button>
           {strategy && (
             <button type="button" className="dlg-btn is-go" disabled={!can || busy} onClick={() => void submit()}>
-              {busy ? (editing ? 'Saving…' : 'Starting…') : editing ? 'Save changes' : paper ? 'Start practice bot' : 'Start bot'}
+              {busy ? (editing ? 'Saving…' : 'Starting…') : editing ? 'Save changes' : why ? 'Set up and start' : paper ? 'Start practice bot' : 'Start bot'}
             </button>
           )}
         </DlgFoot>

@@ -38,6 +38,8 @@
 .bots-tablewrap { margin: calc(-1 * var(--sp-3)) calc(-1 * var(--sp-4)) calc(-1 * var(--sp-4)); overflow-x: auto; }
 .bots-pick { display: flex; flex-direction: column; gap: var(--sp-3); }
 .bots-pick > .pf-note { margin: 0; }
+/* Under the running-bots table: the way to start another, separated from the list above. */
+.bots-pick--more { margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--panel-line); }
 
 .bots-pos, .bots td.pos { color: var(--pos); }
 .bots td.neg { color: var(--neg); }
@@ -142,10 +144,16 @@
 
 /* --- strategy cards ------------------------------------------------------------ */
 
-.bots-strats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-1); }
+.bots-strats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-1); }
 .bots-strats.is-compact { grid-template-columns: 1fr; margin: 4px 0 14px; }
-/* Three cards: three across while each has room for its lines, two below that (the third spans both), one on a phone. */
-@media (max-width: 1280px) { .bots-strats:not(.is-compact) { grid-template-columns: repeat(2, minmax(0, 1fr)); } .bots-strats:not(.is-compact) > :nth-child(3) { grid-column: 1 / -1; } }
+/* Two main cards across, the rest under Advanced (spans the row), one column on a phone. */
+.bots-advanced { grid-column: 1 / -1; }
+.bots-advanced > summary { display: flex; align-items: baseline; gap: 8px; padding: 2px 4px; font-size: var(--fs-xs); color: var(--muted); cursor: pointer; list-style: none; }
+.bots-advanced > summary::-webkit-details-marker { display: none; }
+.bots-advanced > summary::before { content: '▸'; }
+.bots-advanced[open] > summary::before { content: '▾'; }
+.bots-advanced[open] > .bots-strat { margin-top: 8px; }
+.bots-advanced--preset { margin-top: 8px; display: flex; align-items: center; gap: 10px; }
 button.bots-strat {
   display: flex;
   flex-direction: column;
@@ -166,15 +174,22 @@ button.bots-strat {
 }
 button.bots-strat:hover { border-color: var(--line); }
 button.bots-strat:active { transform: scale(0.995); }
+/* The volume maker: the main one, called out so a new user knows where to start. */
+button.bots-strat.is-main { border-color: color-mix(in srgb, #7aa7ff 55%, var(--panel-line)); }
 .bots-strat__top { display: flex; align-items: center; gap: 10px; }
 .bots-strat__top b { font-weight: 400; font-size: var(--fs-base); }
 .bots-tag { margin-left: auto; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-micro, 11px); color: var(--text); background: color-mix(in srgb, var(--text) 9%, transparent); }
+/* Visual only: every field on the page is already a safe one (clamped, post-only, capped) - BotForm's SafeChip. */
+.bots-safe { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-micro, 11px); color: var(--pos); background: color-mix(in srgb, var(--pos) 10%, transparent); white-space: nowrap; }
 .bots-strat__line { color: var(--muted); font-size: var(--fs-xs); line-height: 18px; }
-.bots-strat__how { margin: 0; padding: 0 0 0 16px; color: var(--muted); font-size: var(--fs-xs); line-height: 18px; display: flex; flex-direction: column; gap: 4px; }
-.bots-strat__foot { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--panel-line); font-size: var(--fs-xs); }
-.bots-strat__k { color: var(--muted); }
-.bots-strat__v { font-family: var(--font-num); text-align: right; }
-.bots-strat__best { text-align: right; color: var(--text); }
+/* The numbers a new user picks on, colored so they read at a glance: min balance green, cost red. */
+.bots-strat__stats { display: flex; align-items: center; gap: 12px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--panel-line); font-size: var(--fs-xs); color: var(--muted); }
+.bots-strat__stats b { font-family: var(--font-num); }
+.bots-stat--min { color: var(--pos); }
+.bots-stat--cost { color: var(--neg); }
+/* With a wallet connected: what the user's own bots did on the strategy (Sodextra's "traded · runs"). */
+.bots-stat--live b { color: var(--text); }
+.bots-strat__stats .bots-safe { margin-left: auto; }
 .bots-strats.is-compact button.bots-strat { padding: 12px 14px; gap: 6px; }
 
 /* --- the form: the copy dialog's frame (CopyHome.css .cpy-modal): capped, the body scrolls, the foot stays ---- */

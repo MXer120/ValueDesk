@@ -1,11 +1,12 @@
 /**
  * Copy setup (components/copy/*, copy/CopySetupSheet.tsx, copy/live.ts): the copy
  * window's two steps - the rules, then where it runs (the ValueDesk executor by
- * default, this browser, self-hosted) - and what each place needs: the executor
- * sign-in, the copy terms (with ValueDesk's own terms in front), the copy fee, the key.
+ * default, this browser, self-hosted) - and what each place needs: the copy terms
+ * (with ValueDesk's own terms in front; the one signature signs in too), the copy
+ * fee, the key.
  *
  * Against the dev web the "ValueDesk executor" is the local one (127.0.0.1:8799, via
- * Vite's /api/copy proxy), so a sign-in or terms signature stays on this machine.
+ * Vite's /api/copy proxy), so a terms signature stays on this machine.
  * The throwaway wallet has no SoDEX account: the fee and key steps stop at "deposit
  * first" before the wallet is asked anything. With --live (a funded wallet) the
  * wallet is asked for the key and fee signatures and REJECTS them: nothing is
@@ -39,13 +40,14 @@ h.test('three run places, each with its own steps', async ({ page }) => {
   await c.next();
 
   const hosted = await c.titles();
-  for (const t of ['Connect wallet', 'Sign in to the ValueDesk executor', 'Accept the copy trading terms', 'Approve the copy fee', 'Approve the copy key']) {
+  for (const t of ['Connect wallet', 'Accept the copy trading terms', 'Approve the copy fee', 'Approve the copy key']) {
     assert.ok(hosted.includes(t), `ValueDesk executor: ${t} (has ${hosted.join(' | ')})`);
   }
+  assert.ok(!hosted.includes('Sign in to the ValueDesk executor'), 'the terms signature signs in too');
   assert.ok(await has(c.step('Approve the copy key').getByText(/held by the ValueDesk executor/)), 'the executor holds the key');
 
   await c.place('This browser').check();
-  await until(page, async () => !(await c.titles()).includes('Sign in to the ValueDesk executor'), 'the browser steps');
+  await until(page, async () => JSON.stringify(await c.titles()) !== JSON.stringify(hosted), 'the browser steps');
   const browser = await c.titles();
   assert.ok(browser.includes('Approve the copy key') && browser.includes('Accept the copy trading terms'), `this browser: ${browser.join(' | ')}`);
   assert.ok(await has(c.modal.getByText('The key stays in this browser.')));
@@ -56,34 +58,24 @@ h.test('three run places, each with its own steps', async ({ page }) => {
   assert.ok(self.some((t) => /copier/i.test(t)), `self-hosted names your copier: ${self.join(' | ')}`);
 
   await c.place('ValueDesk executor').check();
-  await until(page, async () => (await c.titles()).includes('Sign in to the ValueDesk executor'), 'the executor steps again');
+  await until(page, async () => (await c.titles()).includes('Accept the copy trading terms'), 'the executor steps again');
 }, { path: '/copy' });
 
-h.test('signing in to the ValueDesk executor is one signature; a rejection in the wallet changes nothing', async ({ page, wallet }) => {
+h.test('the copy terms sign in to the executor as well: one signature, no sign-in of its own', async ({ page, wallet }) => {
   await connectWallet(page);
   const c = copy(page);
   await c.open();
   await c.next();
-  const signIn = c.step('Sign in to the ValueDesk executor').getByRole('button', { name: 'Sign in', exact: true });
-
-  // Rejected in the wallet: the step stays open, ready to try again. The user's own "no" is not an
-  // error (CopySetupSheet run(): isRejection stays silent), so nothing is said.
-  wallet.reject.add('copy-sign-in');
-  let mark = wallet.mark();
-  await signIn.click();
-  await until(page, () => wallet.since(mark).some((r) => r.kind === 'copy-sign-in' && r.outcome === 'rejected'), 'the wallet to be asked');
-  await until(page, async () => (await signIn.isVisible()) && (await signIn.isEnabled()), 'Sign in, ready again');
-  assert.equal(await c.modal.locator('.fx-note--err').count(), 0, 'no error line for a rejection');
-
-  // Signed: one CopyRequest 'session', and the step is done.
-  wallet.reject.delete('copy-sign-in');
-  mark = wallet.mark();
-  await signIn.click();
-  await until(page, async () => !(await signIn.isVisible()), 'signed in', 20_000);
-  assert.deepEqual(wallet.since(mark).map((r) => [r.kind, r.outcome]), [['copy-sign-in', 'signed']]);
+  const mark = wallet.mark();
+  await c.acceptTerms(wallet);
+  // The executor's answer carries the session: no separate 'copy-sign-in' was asked for, and the key's
+  // Approve opens - the proof the wallet is signed in.
+  assert.deepEqual(wallet.since(mark).filter((r) => r.outcome === 'signed').map((r) => r.kind), ['site-terms', 'copy-terms']);
+  const keyApprove = c.step('Approve the copy key').getByRole('button', { name: 'Approve', exact: true });
+  await until(page, async () => await keyApprove.isEnabled(), 'the key Approve, open from the merged sign-in');
 }, { path: '/copy' });
 
-h.test('the copy terms: four statements, then ValueDesk terms and the copy terms, one signature each', async ({ page, wallet }) => {
+h.test('the copy terms: one consent tick, then ValueDesk terms and the copy terms, one signature each', async ({ page, wallet }) => {
   await connectWallet(page);
   const c = copy(page);
   await c.open();
@@ -99,8 +91,6 @@ h.test('fee and key: a wallet without a SoDEX account is told to deposit first, 
   const c = copy(page);
   await c.open();
   await c.next();
-  await c.step('Sign in to the ValueDesk executor').getByRole('button', { name: 'Sign in', exact: true }).click();
-  await until(page, async () => !(await c.step('Sign in to the ValueDesk executor').getByRole('button', { name: 'Sign in' }).isVisible()), 'signed in', 20_000);
   await c.acceptTerms(wallet);
 
   const mark = wallet.mark();

@@ -541,7 +541,13 @@ export class ExecutorService {
     return owner;
   }
 
-  acceptTerms(req: unknown, ctx: RequestContext): MeResponse {
+  /**
+   * The one signature that also signs the follower in: the same wallet just proved
+   * itself, so the answer carries a session grant and the site skips the separate
+   * 'session' signature (it falls back to one with an older executor, or once the
+   * grant has expired).
+   */
+  acceptTerms(req: unknown, ctx: RequestContext): MeResponse & { session: SessionGrant } {
     const { owner, payload } = this.accept(req, 'accept-terms', ctx);
     const p = payload as Partial<AcceptTermsPayload>;
     if (p.termsVersion !== COPY_TERMS_VERSION) throw new ApiError(400, 'terms-version', `These are the copy terms of ${COPY_TERMS_VERSION}; reload the page and accept them again.`);
@@ -555,7 +561,9 @@ export class ExecutorService {
     const policy = regionPolicy(country, ctx.viewerCountry);
     this.db.setTerms(owner, { termsVersion: p.termsVersion, termsHash: p.termsHash, country, observedCountry: normaliseCountry(ctx.viewerCountry), acceptedAt: Date.now() });
     if (!policy.allowed) throw new ApiError(451, 'region', policy.reason ?? 'Copy trading is not available in your region.');
-    return this.me(owner, ctx);
+    // Its fee step is known before the first order needs it (as in session()).
+    void this.freshVolume(owner);
+    return { ...this.me(owner, ctx), session: this.secrets.issueSession(owner, SESSION_TTL_MS) };
   }
 
   /**

@@ -146,13 +146,18 @@ export class ExecutorClient {
     if (held) return held;
     const request = await signCopy(provider, owner, executorId, 'session', {});
     const g = await this.call<SessionGrant>('POST', '/session', { body: { request }, pairing });
+    this.holdSession(owner, g);
+    return g.token;
+  }
+
+  /** Keep a grant the executor handed out with another answer (the terms one), as session() would. */
+  holdSession(owner: string, g: SessionGrant): void {
     try {
       sessionStorage.setItem(sessionKey(this.base, owner), JSON.stringify(g));
     } catch {
       /* private mode: one signature per load */
     }
     this.ownerCache = owner;
-    return g.token;
   }
 
   /* ------------------------------------------------------------ reads ----- */
@@ -168,7 +173,8 @@ export class ExecutorClient {
 
   /* ----------------------------------------------------------- writes ----- */
 
-  acceptTerms = (request: SignedCopyRequest) => this.call<MeResponse>('POST', '/terms', { body: { request } });
+  /** The executor's answer carries a session grant as well (one signature opens both); an older executor leaves it out. */
+  acceptTerms = (request: SignedCopyRequest) => this.call<MeResponse & { session?: SessionGrant }>('POST', '/terms', { body: { request } });
   /** ValueDesk's own terms (legal/acceptance.ts): recorded by the hosted executor only. */
   acceptSiteTerms = (request: SignedCopyRequest) => this.call<SiteTermsRecord>('POST', '/site-terms', { body: { request } });
   createKey = (request: SignedCopyRequest) => this.call<{ address: string; name: string; maxDays: number; days: number }>('POST', '/keys', { body: { request } });

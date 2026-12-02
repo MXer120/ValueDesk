@@ -16,7 +16,8 @@
  * replay across executors is prevented by `executor`, within one by the nonce.
  *
  * Reads use a short-lived session token obtained with one signed 'session'
- * request.
+ * request - or handed out with the terms answer, so accepting the terms signs
+ * in too.
  */
 import { ZERO_ADDRESS, bytesToHex, hashTypedData, hexToBytes, recoverAddress, type TypedData } from '../../sodex-core/src/index.ts';
 import type { RegionPolicy } from './policy.ts';

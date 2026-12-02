@@ -28,15 +28,14 @@ export function copy(page: Page) {
     async titles(): Promise<string[]> {
       return (await modal.locator('.cs-step__t').allTextContents()).map((s) => s.trim());
     },
-    /** Review > the four copy statements > Sign and accept; then ValueDesk's own terms in front of them. */
+    /** Review > the one consent tick > Sign and accept; then ValueDesk's own terms in front of them. */
     async acceptTerms(wallet: TestWallet): Promise<void> {
       const mark = wallet.mark();
       await c.step('Accept the copy trading terms').getByRole('button', { name: 'Review', exact: true }).click();
       const sign = modal.getByRole('button', { name: 'Sign and accept', exact: true });
-      for (const s of [/^I am at least 18/, /^I am not a US person/, /^I chose the trader/, /^I have read the copy trading terms/]) {
-        assert.ok(await sign.isDisabled(), 'Sign and accept waits for every statement');
-        await modal.getByRole('checkbox', { name: s }).check();
-      }
+      assert.ok(await sign.isDisabled(), 'Sign and accept waits for the consent tick');
+      await modal.getByRole('checkbox', { name: /^I am 18 or older/ }).check();
+      assert.ok(await sign.isEnabled(), 'Sign and accept opens with the consent tick');
       await sign.click();
       // ValueDesk's own terms come first (legal/LegalGate.tsx): signed once per wallet.
       const site = page.getByRole('dialog', { name: 'Sign the terms to continue' });

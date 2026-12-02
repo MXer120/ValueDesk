@@ -1,7 +1,8 @@
 /**
  * The Bots page (components/bots/*): what it shows before a wallet, the executor setup it walks through
- * (sign-in, the copy terms with ValueDesk's own first), and a practice volume maker from preset to stop and
- * delete - each start, pause, edit and stop one wallet signature ('algo'), nothing else signed.
+ * (the copy terms with ValueDesk's own first - the one signature that signs in too), and a practice volume
+ * maker from preset to stop and delete - each start, pause, edit and stop one wallet signature ('algo'),
+ * nothing else signed.
  *
  * Against the dev web the ValueDesk executor is the local one (127.0.0.1:8799): every bot here is a practice
  * run against SoDEX's live book, and nothing reaches SoDEX. Screenshots of each state land in
@@ -39,7 +40,7 @@ async function setUp(page: Page, wallet: TestWallet): Promise<void> {
   const step = (t: string) => sheet.getByRole('listitem').filter({ hasText: t });
   const mark = wallet.mark();
   await step('Accept the terms').getByRole('button', { name: 'Review', exact: true }).click();
-  for (const s of [/^I am at least 18/, /^I am not a US person/, /^I chose every bot/, /^I have read the terms and risk disclosure/]) await sheet.getByRole('checkbox', { name: s }).check();
+  await sheet.getByRole('checkbox', { name: /^I am 18 or older/ }).check();
   await sheet.getByRole('button', { name: 'Sign and accept', exact: true }).click();
   const site = page.getByRole('dialog', { name: 'Sign the terms to continue' });
   await site.waitFor({ state: 'visible' });
@@ -47,7 +48,8 @@ async function setUp(page: Page, wallet: TestWallet): Promise<void> {
   await site.getByRole('button', { name: 'Only necessary', exact: true }).click();
   await toast(page, 'Terms accepted.').waitFor({ state: 'visible', timeout: 30_000 });
   await sheet.getByText('Ready to run bots').waitFor({ state: 'visible', timeout: 20_000 });
-  assert.deepEqual(wallet.since(mark).filter((r) => r.outcome === 'signed').map((r) => r.kind), ['site-terms', 'copy-terms', 'copy-sign-in']);
+  // The terms signature signs in too (the executor's answer carries the session): no 'copy-sign-in'.
+  assert.deepEqual(wallet.since(mark).filter((r) => r.outcome === 'signed').map((r) => r.kind), ['site-terms', 'copy-terms']);
   await sheet.locator('.cs-actions').getByRole('button', { name: 'Close', exact: true }).click();
   await sheet.waitFor({ state: 'hidden' });
 }
@@ -72,7 +74,7 @@ h.test('before a wallet: the two strategies (no DCA bot), what each costs, and C
   await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
   for (const name of ['Volume maker', 'Grid']) assert.ok(await page.getByRole('button', { name: new RegExp(name) }).first().isVisible(), name);
   assert.equal(await page.getByText('DCA bot').count(), 0, 'a DCA is an algo order, not a bot');
-  assert.ok(await page.getByText('$130').first().isVisible(), 'fees per $1M: 1.2 bp maker + 0.1 bp');
+  assert.ok(await page.getByText('$1.30').first().isVisible(), 'cost per $10k: 1.2 bp maker + 0.1 bp');
   assert.ok(await page.getByRole('button', { name: 'Connect wallet' }).first().isVisible());
   await shot(page, 'no-wallet');
 }, { path: '/bots' });
@@ -90,11 +92,11 @@ h.test('a practice volume maker: set up, preset, start, its window, pause, edit,
   await page.getByRole('button', { name: /Volume maker/ }).first().click();
   const form = page.getByRole('dialog', { name: 'New volume maker' });
   await form.waitFor({ state: 'visible' });
-  assert.ok(await form.getByRole('button', { name: 'Balanced', exact: true }).getAttribute('aria-pressed').then((x) => x === 'true'), 'Balanced by default');
+  assert.ok(await form.getByRole('button', { name: /^Balanced/ }).getAttribute('aria-pressed').then((x) => x === 'true'), 'Balanced by default');
   await form.getByRole('button', { name: 'Steady', exact: true }).click();
   assert.ok(await form.getByRole('switch', { name: 'Practice' }).isDisabled(), 'live bots are off for this wallet: practice only');
-  // SoDEX's 1.2 bp ($120) and the 0.1 bp bot fee ($10) per $1M, less one tick a round trip at the touch.
-  await until(page, async () => { const t = (await form.locator('.bots-cost').textContent()) ?? ''; return /\$120/.test(t) && /\$10/.test(t) && /Spread earned/.test(t); }, 'the cost per $1M');
+  // One total, per $10k: the maker fee plus the 0.1 bp bot fee, less one tick a round trip at the touch.
+  await until(page, async () => { const t = (await form.locator('.bots-cost').textContent()) ?? ''; return /Cost per \$10k/.test(t) && /\$1\.\d\d/.test(t) && /Min balance/.test(t); }, 'the cost per $10k');
   await shot(page, 'form');
   let mark = wallet.mark();
   await form.getByRole('button', { name: 'Start practice bot', exact: true }).click();
@@ -178,7 +180,10 @@ h.test('the Binance-led maker: the third strategy, its form with the two Binance
   if (await comingSoon(page)) return; // the main build: the page is on the beta only
   await connectWallet(page);
   await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
-  for (const name of ['Volume maker', 'Binance-led maker', 'Grid']) assert.ok(await page.getByRole('button', { name: new RegExp(name) }).first().isVisible(), name);
+  for (const name of ['Volume maker', 'Grid']) assert.ok(await page.getByRole('button', { name: new RegExp(name) }).first().isVisible(), name);
+  // The Binance-led maker sits under Advanced now.
+  await page.locator('.bots-advanced summary').first().click();
+  assert.ok(await page.getByRole('button', { name: /Binance-led maker/ }).first().isVisible(), 'Binance-led maker');
   await shot(page, 'strategies');
   await page.getByRole('button', { name: /Binance-led maker/ }).first().click();
   const form = page.getByRole('dialog', { name: 'New binance-led maker' });
@@ -186,7 +191,7 @@ h.test('the Binance-led maker: the third strategy, its form with the two Binance
   for (const row of ['Pull distance', 'Distance from Binance', 'Inventory cap', 'Loss limit']) assert.ok(await form.getByText(row, { exact: true }).first().isVisible(), row);
   assert.equal(await form.getByText('Distance from the mid', { exact: true }).count(), 0, 'its distance is from Binance, not the mid');
   assert.match((await form.locator('.bots-summary').textContent()) ?? '', /0\.5 bp from Binance/);
-  await until(page, async () => /\$120/.test((await form.locator('.bots-cost').textContent()) ?? ''), 'the cost per $1M');
+  await until(page, async () => /\$1\.\d\d/.test((await form.locator('.bots-cost').textContent()) ?? ''), 'the cost per $10k');
   await page.waitForTimeout(600);
   await shot(page, 'lead-form');
   await form.getByRole('button', { name: 'Cancel', exact: true }).click();

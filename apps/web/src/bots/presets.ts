@@ -43,7 +43,7 @@ export const STRATEGY_INFO: Record<Strategy, { name: string; kind: AlgoSpec['kin
       'Holds at most your inventory cap either way; what it holds is unwound first.',
     ],
     risk: 'If the price runs one way it ends up holding up to the cap and the move counts against it. The loss limit stops it.',
-    best: 'BTC: the cheapest in our live runs (about $210 per $1M).',
+    best: 'BTC: the cheapest in our live runs (about $2.10 per $10k).',
   },
   lead: {
     name: 'Binance-led maker',
@@ -219,6 +219,23 @@ export function strategyOf(s: AlgoSpec): Strategy | null {
 }
 
 /* ------------------------------------------------------------------- cost ----- */
+
+/**
+ * The leverage a bot's balance is read at when the market's own is unknown: SoDEX's default on BTC.
+ * A bot never sets leverage, so it opens at whatever the account's market leverage is - for a fresh
+ * account SoDEX's `initLeverage`.
+ */
+export const DEFAULT_BOT_LEVERAGE = 20;
+
+/**
+ * The least a bot can start on: its smallest settings, as margin at the market's leverage. SoDEX takes no
+ * order under its minimum ($10), and a bot never sets leverage, so a fresh account runs at the market's
+ * `initLeverage` - a maker keeps one order each side ($1 at 20x), a grid its smallest three levels ($1.50).
+ */
+export function minBalanceUsd(strategy: Strategy, leverage: number | null, minNotional = 10): number {
+  const work = strategy === 'grid' ? 3 * minNotional : 2 * minNotional;
+  return work / Math.max(1, leverage ?? DEFAULT_BOT_LEVERAGE);
+}
 
 export interface CostPerMillion {
   /** SoDEX's maker fee and the ValueDesk bot fee, per $1M traded (USD). */

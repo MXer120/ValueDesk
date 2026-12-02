@@ -8,27 +8,28 @@
  * this app needs:
  *
  *   This browser       connect, terms, copy fee, copy key (7 days, in this browser)
- *   ValueDesk executor connect, sign in, terms, copy fee, copy key (up to 180 days, held in Tokyo)
+ *   ValueDesk executor connect, terms (signs in as well), copy fee, copy key (up to 180 days, held in Tokyo)
  *   Self-hosted        connect, your copier (address + pairing code), terms, copy fee, copy key
  *
  * Every action is one of the follower's own signatures; nothing is signed on
- * their behalf, nothing is pre-ticked.
+ * their behalf, nothing is pre-ticked. `guided` asks the steps that need no
+ * choice (fee, key, sign-in) to follow the first press on their own, so the
+ * wallet walks through them one after another.
  */
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BOT_FEE, COPY_FEE_LADDER, COPY_FEE_MAX, EEA_MAX_LEVERAGE, feePercent, regionPolicy } from '@copy-engine';
 import { Modal } from '../components/Modal';
 import { openConnectDialog } from '../components/account/connect';
 import { notify } from '../toast';
 import { tradingConfig } from '../trading/config';
 import { WalletError } from '../wallet';
-import { BOT_HOSTED_KEY_NOTICE, BOT_RISK_SUMMARY, BOT_STATEMENT_LABEL, COPY_RISK_SUMMARY, COPY_STATEMENTS, HOSTED_KEY_NOTICE } from '../legal/copyTerms';
+import { BOT_HOSTED_KEY_NOTICE, BOT_RISK_SUMMARY, COPY_RISK_SUMMARY, COPY_STATEMENTS, HOSTED_KEY_NOTICE } from '../legal/copyTerms';
 import { countryName } from './countries';
 import { LOCATION_UNKNOWN, useViewerGeo } from '../legal/geo';
 import { DEFAULT_SELF_URL } from './executor';
 import {
   acceptTerms,
   approveFee,
-  getLiveCopy,
   approveKey,
   importKey,
   connectSelf,
@@ -114,6 +115,8 @@ export interface CopySetupSheetProps {
   startLabel?: string;
   /** A paper copy needs no fee approval and no key. */
   paper?: boolean;
+  /** The steps that need no choice follow the first press on their own (one walk through the wallet). */
+  guided?: boolean;
 }
 
 /** Everything a copy in `mode` needs is done (a paper copy needs no fee and no key), and the region allows it. */
@@ -128,15 +131,15 @@ export function copyReady(live: LiveCopy, mode: CopyModeId, paper?: boolean): bo
 
 /**
  * The steps a copy in `mode` needs, in order, and which are done (a paper copy needs no fee and no key). For
- * bots (the Bots page, always the hosted executor) the sign-in is no step of its own: the terms step signs in
- * as well, so it is done once both are.
+ * the hosted executor the sign-in is no step of its own: the terms signature signs in as well (its answer
+ * carries the session), so the terms step is done once both are. An older executor or an expired session
+ * leaves the sign-in as the terms step's "Continue" fallback.
  */
 export function setupSteps(live: LiveCopy, mode: CopyModeId, paper?: boolean, bots?: boolean): Array<{ id: string; done: boolean }> {
   const r = readiness(live, mode);
   const out = [{ id: 'wallet', done: !!live.owner && live.canSign }];
   if (mode === 'self') out.push({ id: 'copier', done: r.connected });
-  if (mode === 'hosted' && !bots) out.push({ id: 'signin', done: r.connected });
-  out.push({ id: 'terms', done: bots ? r.terms && r.connected : r.terms });
+  out.push({ id: 'terms', done: mode === 'hosted' ? r.terms && r.connected : r.terms });
   if (!paper) out.push({ id: 'fee', done: r.fee }, { id: 'key', done: r.key });
   return out;
 }
@@ -146,10 +149,12 @@ export function setupSteps(live: LiveCopy, mode: CopyModeId, paper?: boolean, bo
  * terms, copy fee, copy key. Used by the setup sheet, by the copy modal's
  * second step and, worded for bots (`bots`), by the Bots page's setup.
  */
-export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { mode: CopyModeId; live: LiveCopy; paper?: boolean; bots?: boolean; hideDone?: boolean }) {
+export function CopySetupSteps({ mode, live, paper, bots, hideDone = false, guided = false }: { mode: CopyModeId; live: LiveCopy; paper?: boolean; bots?: boolean; hideDone?: boolean; guided?: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const [termsOpen, setTermsOpen] = useState(false);
+  // Guided: after the first step the wallet is asked for, the ones that follow run on their own.
+  const [follow, setFollow] = useState(false);
   // The country the edge saw (or the executor, which reads the same header) - never picked by the follower (owner, 2026-10-28).
   const geo = useViewerGeo();
   const country = geo.country ?? live.viewerCountry ?? '';
@@ -163,6 +168,7 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
   useEffect(() => {
     setDays(mode === 'browser' ? MAX_BROWSER_KEY_DAYS : 30);
     setError(null);
+    setFollow(false);
   }, [mode]);
 
   const r = readiness(live, mode);
@@ -172,14 +178,17 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
   const allTicked = COPY_STATEMENTS.every((s) => ticks[s.id]);
   const side = mode === 'browser' ? null : live[mode];
 
-  const run = async (what: string, fn: () => Promise<void>, ok?: string) => {
+  /** Returns whether it went through: a failure (or a wallet rejection) stops the guided run. */
+  const run = async (what: string, fn: () => Promise<void>, ok?: string): Promise<boolean> => {
     setError(null);
     setWorking(what);
     try {
       await fn();
       if (ok) notify('ok', ok);
+      return true;
     } catch (e) {
       if (!isRejection(e)) setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setWorking(null);
     }
@@ -197,8 +206,36 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
   const keyDays = mode === 'browser' ? [1, 3, 7] : [7, 30, 90, 180];
   const keyHolder = mode === 'browser' ? 'only this browser' : mode === 'hosted' ? 'the ValueDesk executor in Tokyo' : 'your copier';
   const what = bots ? 'bots' : 'copies';
-  // Bots: the terms step signs in to the executor as well (no step of its own).
-  const termsDone = bots ? r.terms && r.connected : r.terms;
+  // Hosted: the terms step signs in to the executor as well (no step of its own).
+  const termsDone = mode === 'hosted' ? r.terms && r.connected : r.terms;
+
+  /** One press runs this step and asks the rest of the signatures to follow on their own. */
+  const fired = useRef<string | null>(null);
+  const act = (what: string, fn: () => Promise<void>, ok?: string): void => {
+    if (guided) {
+      fired.current = null;
+      setFollow(true);
+    }
+    void run(what, fn, ok);
+  };
+
+  // The guided run: once a step the follower asked for is done, the next one is asked for at once. A
+  // rejection or a failure ends it (the steps stay pressable one by one), and so does a step that needs
+  // a choice (the terms' review) or the end of the list. `fired` keeps a step from being asked twice
+  // while its answer is still on the way.
+  useEffect(() => {
+    if (!guided || !follow || working) return;
+    let go: (() => Promise<void>) | null = null;
+    let ok: string | undefined;
+    if (current === 'signin') go = () => signIn('hosted');
+    else if (current === 'fee') { go = approveFee; ok = bots ? 'Fee approved on SoDEX.' : 'Copy fee approved on SoDEX.'; }
+    else if (current === 'key') { go = () => approveKey(mode, days); ok = bots ? 'Trading key registered on your SoDEX account.' : 'Copy key registered on your SoDEX account.'; }
+    else if (!current) setFollow(false);
+    if (!go || fired.current === current) return;
+    fired.current = current;
+    void run(current!, go, ok).then((done) => { if (!done) setFollow(false); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [guided, follow, working, current, mode, days, bots]);
 
   return (
     <HideDone.Provider value={hideDone}>
@@ -217,27 +254,6 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
         }
         action={(!owner || !live.canSign) && <ActBtn label={owner ? 'Reconnect' : 'Connect'} primary onClick={() => void openConnectDialog()} />}
       />
-
-      {mode === 'hosted' && !bots && (
-        <Step
-          n={n('signin')}
-          done={r.connected}
-          current={current === 'signin'}
-          title="Sign in to the ValueDesk executor"
-          desc={
-            live.hosted.infoError
-              ? 'The executor is not reachable right now.'
-              : live.hosted.info
-                ? `${live.hosted.info.location}. One signature shows it this wallet’s copies.`
-                : 'Checking the executor…'
-          }
-          action={
-            !r.connected && (
-              <ActBtn label="Sign in" primary={current === 'signin'} disabled={!owner || !live.hosted.info} busy={working === 'signin'} onClick={() => void run('signin', () => signIn('hosted'))} />
-            )
-          }
-        />
-      )}
 
       {mode === 'self' && (
         <Step
@@ -291,16 +307,16 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
         title={bots ? 'Accept the terms' : 'Accept the copy trading terms'}
         desc={
           live.terms
-            ? `Accepted ${new Date(live.terms.acceptedAt).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })} · from ${countryName(live.terms.country)}.${bots && !r.connected ? ' One more signature opens your bots.' : ''}`
-            : bots
-              ? 'The risks, the fee, and what you confirm. Two signatures: the terms, then one that opens your bots.'
+            ? `Accepted ${new Date(live.terms.acceptedAt).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })} · from ${countryName(live.terms.country)}.${mode === 'hosted' && !r.connected ? (bots ? ' One more signature opens your bots.' : ' One more signature signs you in.') : ''}`
+            : mode === 'hosted'
+              ? 'The risks, the fee, and what you confirm. One signature: it accepts the terms and signs you in.'
               : 'The risks, the fee, and what you confirm. One signature.'
         }
         action={
           !r.terms
             ? !termsOpen && <ActBtn label="Review" primary={current === 'terms'} disabled={!owner} onClick={() => setTermsOpen(true)} />
-            : bots && !r.connected && (
-              <ActBtn label="Continue" primary={current === 'terms'} disabled={!owner || !live.hosted.info} busy={working === 'signin'} onClick={() => void run('signin', () => signIn('hosted'))} />
+            : mode === 'hosted' && !r.connected && (
+              <ActBtn label="Continue" primary={current === 'terms'} disabled={!owner || !live.hosted.info} busy={working === 'signin'} onClick={() => act('signin', () => signIn('hosted'))} />
             )
         }
       >
@@ -325,22 +341,24 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
               <p className="fx-note fx-note--err">{regionPolicy(country, live.viewerCountry).reason}</p>
             )}
             <div className="cs-checks">
-              {COPY_STATEMENTS.map((s) => (
-                <label key={s.id} className="oe-check cs-check">
-                  <input type="checkbox" checked={!!ticks[s.id]} onChange={(e) => setTicks({ ...ticks, [s.id]: e.target.checked })} />
-                  <span>{bots ? BOT_STATEMENT_LABEL[s.id] ?? s.label : s.label}</span>
-                </label>
-              ))}
+              <label className="oe-check cs-check cs-check--all">
+                <input
+                  type="checkbox"
+                  checked={allTicked}
+                  onChange={(e) => setTicks(Object.fromEntries(COPY_STATEMENTS.map((s) => [s.id, e.target.checked])))}
+                />
+                <span>
+                  I am 18 or older, I am not in an excluded region and I do not hide where I am; I chose every {bots ? 'bot and setting' : 'trader and rule'} myself; and I have read and accept the{' '}
+                  <a className="fx-link" href="/copy-terms" target="_blank" rel="noopener" onClick={(e) => e.stopPropagation()}>terms and conditions &amp; risk disclosure</a>.
+                </span>
+              </label>
             </div>
             <ActBtn
               label="Sign and accept"
               primary
               disabled={!country || !allTicked || !regionPolicy(country, live.viewerCountry).allowed}
               busy={working === 'terms'}
-              onClick={() => void run('terms', async () => {
-                await acceptTerms(country);
-                if (bots && !getLiveCopy().hosted.signedIn) await signIn('hosted');
-              }, bots ? 'Terms accepted.' : 'Copy trading terms accepted.')}
+              onClick={() => act('terms', () => acceptTerms(country), bots ? 'Terms accepted.' : 'Copy trading terms accepted.')}
             />
           </div>
         )}
@@ -362,7 +380,7 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
                 ? `Bot orders pay ${localize(feePercent(BOT_FEE))} (${BOT_FEE / 10} bp) of their value, instead of any other ValueDesk fee. SoDEX charges it; you approve up to ${localize(feePercent(COPY_FEE_MAX))} and can revoke it.`
                 : `Copied orders pay ${ladder} of their value (by your 14-day volume). SoDEX charges it; you approve up to ${localize(feePercent(COPY_FEE_MAX))} and can revoke it.`
           }
-          action={!r.fee && <ActBtn label="Approve" primary={current === 'fee'} disabled={!owner} busy={working === 'fee'} onClick={() => void run('fee', approveFee, bots ? 'Fee approved on SoDEX.' : 'Copy fee approved on SoDEX.')} />}
+          action={!r.fee && <ActBtn label="Approve" primary={current === 'fee'} disabled={!owner} busy={working === 'fee'} onClick={() => act('fee', approveFee, bots ? 'Fee approved on SoDEX.' : 'Copy fee approved on SoDEX.')} />}
         />
       )}
 
@@ -390,7 +408,7 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false }: { 
                 primary={current === 'key'}
                 disabled={!owner || (mode !== 'browser' && !r.connected) || !r.terms}
                 busy={working === 'key'}
-                onClick={() => void run('key', () => approveKey(mode, days), bots ? 'Trading key registered on your SoDEX account.' : 'Copy key registered on your SoDEX account.')}
+                onClick={() => act('key', () => approveKey(mode, days), bots ? 'Trading key registered on your SoDEX account.' : 'Copy key registered on your SoDEX account.')}
               />
             )
           }
@@ -469,7 +487,7 @@ export function SetupProgress({ live, mode, paper, bots }: { live: LiveCopy; mod
   );
 }
 
-export function CopySetupSheet({ open, onClose, mode, onMode, live, onStart, startLabel, paper }: CopySetupSheetProps) {
+export function CopySetupSheet({ open, onClose, mode, onMode, live, onStart, startLabel, paper, guided }: CopySetupSheetProps) {
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   useEffect(() => {
@@ -484,7 +502,7 @@ export function CopySetupSheet({ open, onClose, mode, onMode, live, onStart, sta
       <ModeCards value={mode} onChange={onMode} />
 
       <SetupProgress live={live} mode={mode} paper={paper} />
-      <CopySetupSteps mode={mode} live={live} paper={paper} />
+      <CopySetupSteps mode={mode} live={live} paper={paper} guided={guided} />
       {error && <p className="fx-note fx-note--err" role="alert">{error}</p>}
 
       <div className="cs-actions">

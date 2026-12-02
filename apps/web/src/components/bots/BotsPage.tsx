@@ -134,7 +134,8 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
   const [show, setShow] = useState<Show>('all');
   const [form, setForm] = useState<{ strategy: Strategy | null; editing: AlgoView | null } | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [setup, setSetup] = useState<{ paper: boolean } | null>(null);
+  /** The setup sheet; `armed` is a bot waiting for "Set up and start": it starts when the last step lands. */
+  const [setup, setSetup] = useState<{ paper: boolean; armed: Record<string, unknown> | null } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const { confirm, dialog } = useConfirm();
   const liveAllowed = liveBotsFor(address);
@@ -147,6 +148,19 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
   const practiceReady = botReady(live, true);
   const ready = !!address && supported && signedIn && practiceReady.ready;
   const t = useMemo(() => fleetTotals(bots), [bots]);
+  /** What the user's own bots did on each strategy: the cards' Sodextra-style "traded · runs" row. */
+  const stratStats = useMemo(() => {
+    const m = new Map<Strategy, { traded: number; runs: number }>();
+    for (const v of bots) {
+      const s = strategyOf(v.algo.spec);
+      if (!s) continue;
+      const cur = m.get(s) ?? { traded: 0, runs: 0 };
+      cur.traded += v.bot?.volume ?? 0;
+      cur.runs += 1;
+      m.set(s, cur);
+    }
+    return Object.fromEntries(m) as Partial<Record<Strategy, { traded: number; runs: number }>>;
+  }, [bots]);
 
   const run = async (id: string, what: () => Promise<void>, done?: string) => {
     setBusy(id);
@@ -157,6 +171,22 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
       notify('error', e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
+    }
+  };
+
+  /** "Set up and start": keep the spec with the sheet, open the guided setup; the bot starts when the last step lands. */
+  const armStart = (spec: Record<string, unknown>, paper: boolean) => setSetup({ paper, armed: spec });
+  const setupDone = async () => {
+    const spec = setup?.armed ?? null;
+    setSetup(null);
+    if (!spec) return;
+    try {
+      const v = await start(spec);
+      notify('ok', `${botName(v)} started${v.algo.spec.paper ? ' (practice)' : ''}.`);
+      setOpenId(v.algo.id);
+      setForm(null);
+    } catch (e) {
+      notify('error', e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -206,7 +236,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
   };
 
   const newBot = (strategy: Strategy | null = null) => setForm({ strategy, editing: null });
-  const pick = (s: Strategy) => (ready ? newBot(s) : address ? setSetup({ paper: true }) : void openConnectDialog());
+  const pick = (s: Strategy) => (ready ? newBot(s) : address ? setSetup({ paper: true, armed: null }) : void openConnectDialog());
 
   /* --- the rail card ---------------------------------------------------------- */
   let rail: ReactNode;
@@ -224,7 +254,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
       <>
         <p className="pf-note">Accept the terms to start a practice bot. Real orders add the ${botFeeWords(fee)} fee and a trading key.</p>
         <SetupProgress live={live} mode="hosted" paper bots />
-        <button type="button" className="pf-btn pf-btn--primary pf-btn--wide" onClick={() => setSetup({ paper: true })}>Set up</button>
+        <button type="button" className="pf-btn pf-btn--primary pf-btn--wide" onClick={() => setSetup({ paper: true, armed: null })}>Set up</button>
       </>
     );
   } else {
@@ -253,7 +283,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     list = (
       <div className="bots-pick">
         <p className="pf-note">{ready ? 'Pick a strategy. Each starts as a practice run against the real book, with presets you can change.' : 'Three strategies, each built for volume at the lowest cost. Every order rests on the book.'}</p>
-        <StrategyCards onPick={pick} />
+        <StrategyCards onPick={pick} stats={stratStats} />
       </div>
     );
   } else if (loading && !bots.length) {
@@ -262,6 +292,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     list = <EmptyState icon="chart" title={show === 'running' ? 'No bot running' : 'No stopped bot'} line={show === 'running' ? 'Start one with New bot.' : 'Bots you stop show here.'} compact />;
   } else {
     list = (
+      <>
       <div className="bots-tablewrap">
         <table className="datatable lb-table bots-table">
           <thead>
@@ -305,8 +336,14 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
           </tbody>
         </table>
       </div>
-    );
-  }
+      {/* Logged in with bots running: the strategies stay on the page, with what the user's own bots did on each. */}
+      <div className="bots-pick bots-pick--more">
+        <p className="pf-note">Start another bot. Each begins as a practice run against the real book.</p>
+        <StrategyCards compact stats={stratStats} onPick={newBot} />
+      </div>
+    </>
+  );
+}
 
   return (
     <div className="pf bots" aria-busy={loading}>
@@ -342,13 +379,15 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
             notify('ok', 'Changes saved.');
           }}
           setupWhy={(paper) => botReady(live, paper).why}
-          onSetup={(paper) => setSetup({ paper })}
+          onSetup={(paper) => setSetup({ paper, armed: null })}
+          onArmStart={armStart}
+          stats={stratStats}
         />
       )}
 
       {opened && <BotSheet v={opened} open onClose={() => setOpenId(null)} actions={controls(opened, false)} />}
 
-      <BotSetupSheet open={!!setup} onClose={() => setSetup(null)} live={live} paper={setup?.paper ?? true} />
+      <BotSetupSheet open={!!setup} onClose={() => setSetup(null)} live={live} paper={setup?.paper ?? true} onDone={setup?.armed ? () => void setupDone() : undefined} />
       {dialog}
     </div>
   );

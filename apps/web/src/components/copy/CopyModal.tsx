@@ -585,7 +585,7 @@ function Needs({ c }: { c: CopyContext }) {
       {left > 0 && (
         <>
           <SetupProgress live={c.live} mode={c.runOn} paper={c.setup.paper} />
-          <CopySetupSteps mode={c.runOn} live={c.live} paper={c.setup.paper} hideDone />
+          <CopySetupSteps mode={c.runOn} live={c.live} paper={c.setup.paper} hideDone guided />
         </>
       )}
     </section>

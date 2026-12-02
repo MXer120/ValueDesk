@@ -96,6 +96,7 @@ export function CopyPage(props: CopyPageProps) {
         onMode={c.setRunOn}
         live={c.live}
         paper={c.setup.paper}
+        guided
         onStart={
           c.setupStarts && settings
             ? async () => {

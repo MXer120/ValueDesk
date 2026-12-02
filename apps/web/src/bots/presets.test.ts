@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkAlgoSpec, parseAlgoSpec, type MarketInfo } from '@copy-engine';
-import { PRESETS, PRESET_VALUES, STRATEGIES, cheapestMakerMarkets, costPerMillion, draftFor, draftOfSpec, gridRange, patchOf, presetOf, specOf, strategyOf } from './presets';
+import { PRESETS, PRESET_VALUES, STRATEGIES, cheapestMakerMarkets, costPerMillion, draftFor, draftOfSpec, gridRange, minBalanceUsd, patchOf, presetOf, specOf, strategyOf } from './presets';
 
 const BTC = { tickSize: '1', makerFee: 0.00012 } as Pick<MarketInfo, 'tickSize' | 'makerFee'>;
 const MARK = 78_000;
@@ -60,6 +60,15 @@ test('cost per $1M: 1.2 bp maker + 0.1 bp bot fee = $130; the maker gets one tic
   assert.ok(Math.abs(g.net - (130 - g.edge!)) < 1e-6);
   // Unknown market: SoDEX's tier-0 maker fee.
   assert.equal(Math.round(costPerMillion(draftFor('maker'), null, null).fees), 130);
+});
+
+test('min balance: the smallest run, as margin at the market\'s leverage', () => {
+  // The smallest allowed configuration: a maker keeps two $10 orders (SoDEX's minimum) up, a grid its three
+  // smallest levels; as margin at 20x that is $1 / $1.50. Unknown leverage: the same default.
+  assert.equal(minBalanceUsd('maker', 20), 1);
+  assert.equal(minBalanceUsd('lead', 20), 1);
+  assert.equal(minBalanceUsd('grid', 20), 1.5);
+  assert.equal(minBalanceUsd('grid', null), 1.5, 'unknown leverage: the default');
 });
 
 test('the Bots page runs the two makers and the grid; a DCA is an algo order', () => {

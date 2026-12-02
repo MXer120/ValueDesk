@@ -44,9 +44,12 @@ SOL, XRP, HYPE) with a queue model put it at 3-5% less cost; live on BTC it was 
 ## The setup
 
 The Bots page has its own setup sheet (components/bots/BotSetupSheet.tsx): the copy setup's steps
-(CopySetupSteps with `bots`), worded for bots - no executor to pick, no sign-in step of its own (the terms step's
-"Sign and accept" signs in to the executor as well; a returning wallet whose terms stand gets "Continue"), the
+(CopySetupSteps with `bots`), worded for bots - no executor to pick, no sign-in step of its own (the terms
+signature signs in to the executor as well: its answer carries the session, so "Sign and accept" is the
+one signature; an older executor or an expired session gets "Continue" and signs in as before), the
 risks of a bot, the 0.5 bp fee, "the trading key". Practice: connect, terms. Real: plus the fee and the key.
+Guided: after the first press, the fee and the key follow on their own - one walk through the wallet - and
+a bot armed on "Set up and start" (BotForm) starts the moment the last step lands.
 The signed terms text is unchanged (it still names the DCA bot among the bots): changing it would make every
 wallet sign again.
 

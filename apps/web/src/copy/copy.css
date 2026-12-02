@@ -82,6 +82,8 @@
 .cs-checks { display: flex; flex-direction: column; gap: 6px; }
 .cs-check { display: flex; align-items: flex-start; gap: 8px; font-size: var(--fs-xs); line-height: 1.4; }
 .cs-check input { margin-top: 2px; flex: none; }
+/* the one tick that signs the four statements of AcceptTermsPayload at once, with the terms a tap away */
+.cs-check--all { font-weight: 600; }
 .cs-days { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 /* a key the follower made on SoDEX themselves */
 .cs-own { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }

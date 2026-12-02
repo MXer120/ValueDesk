@@ -9,7 +9,9 @@
  *   - recorded by ValueDesk's executor (its record of who accepted which terms,
  *     in every mode), and
  *   - handed to a self-hosted executor when one is used.
- * A new terms version needs a new signature.
+ * The hosted executor's answer carries the session grant, so this one signature
+ * signs in as well (an older executor leaves it out: a 'session' signature then
+ * follows, as before). A new terms version needs a new signature.
  */
 import {
   COPY_TERMS_EXECUTOR,
@@ -84,8 +86,10 @@ export async function acceptCopyTerms(o: { provider: Eip1193Provider; owner: str
   const request = await signCopy(o.provider, owner, COPY_TERMS_EXECUTOR, 'accept-terms', payload);
   const t: LocalTerms = { termsVersion: COPY_TERMS_VERSION, termsHash: COPY_TERMS_HASH, country, acceptedAt: Date.now(), recorded: false, request };
   try {
-    await hostedExecutor.acceptTerms(request);
+    const res = await hostedExecutor.acceptTerms(request);
     t.recorded = true;
+    // One signature opens the terms and the sign-in alike (an older executor leaves it out: sign-in then follows as before).
+    if (res.session) hostedExecutor.holdSession(owner, res.session);
   } catch (e) {
     // A refusal for the region is final: say it. Unreachable is not: the record is sent again later.
     if (e instanceof ExecutorError && (e.status === 451 || e.status === 400)) throw e;
@@ -100,7 +104,8 @@ export async function recordPendingTerms(owner: string): Promise<void> {
   const t = localTerms(owner);
   if (!t || t.recorded) return;
   try {
-    await hostedExecutor.acceptTerms(t.request);
+    const res = await hostedExecutor.acceptTerms(t.request);
+    if (res.session) hostedExecutor.holdSession(owner, res.session);
     save(owner, { ...t, recorded: true });
   } catch (e) {
     // Already recorded (the same signature): done.

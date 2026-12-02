@@ -264,6 +264,11 @@ export async function acceptTerms(country: string): Promise<void> {
   await requireTermsOrThrow({ owner, reason: 'start copy trading' });
   const t = await busyWith('wallet', () => acceptCopyTerms({ provider: p, owner, country }));
   set({ terms: t });
+  // The executor's answer carried a session: this wallet is signed in already, no second signature.
+  if (!state.hosted.signedIn) {
+    const token = hostedExecutor.token(owner);
+    if (token) await loadMe('hosted', token);
+  }
   if (selfClient && state.self.signedIn) await sendTermsTo(selfClient, owner).catch((e) => log.warn('copy: terms not sent to the copier', { error: String(e) }));
   if (state.hosted.signedIn) await refreshHosted();
 }
