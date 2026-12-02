@@ -1,7 +1,7 @@
 /**
  * Copy setup (components/copy/*, copy/CopySetupSheet.tsx, copy/live.ts): the copy
  * window's two steps - the rules, then where it runs (the ValueDesk executor by
- * default, this browser, self-hosted) - and what each place needs: the copy terms
+ * default, or this browser) - and what each place needs: the copy terms
  * (with ValueDesk's own terms in front; the one signature signs in too), the copy
  * fee, the key.
  *
@@ -25,7 +25,7 @@ const has = async (l: Locator) => (await l.count()) > 0;
 h.test('the copy window: the rules, then where it runs - the ValueDesk executor by default', async ({ page }) => {
   const c = copy(page);
   await c.open();
-  assert.equal(await c.modal.getByRole('switch', { name: 'Paper copy' }).isChecked(), false, 'a new copy is live until Paper is picked');
+  assert.equal(await c.modal.getByRole('switch', { name: 'Paper copy' }).count(), 0, 'no paper option: copies are live');
   await c.next();
   assert.ok(await c.place('ValueDesk executor').isChecked(), 'copies run on the ValueDesk executor by default');
   // No wallet: the first thing it needs, and nothing starts.
@@ -33,29 +33,28 @@ h.test('the copy window: the rules, then where it runs - the ValueDesk executor 
   assert.ok(await c.modal.getByRole('button', { name: 'Start copying', exact: true }).isDisabled());
 }, { path: '/copy' });
 
-h.test('three run places, each with its own steps', async ({ page }) => {
+h.test('two run places, each with its own steps', async ({ page }) => {
   await connectWallet(page);
   const c = copy(page);
   await c.open();
   await c.next();
 
   const hosted = await c.titles();
-  for (const t of ['Connect wallet', 'Accept the copy trading terms', 'Approve the copy fee', 'Approve the copy key']) {
+  for (const t of ['Accept the copy trading terms', 'Approve the copy fee', 'Approve the copy key']) {
     assert.ok(hosted.includes(t), `ValueDesk executor: ${t} (has ${hosted.join(' | ')})`);
   }
   assert.ok(!hosted.includes('Sign in to the ValueDesk executor'), 'the terms signature signs in too');
   assert.ok(await has(c.step('Approve the copy key').getByText(/held by the ValueDesk executor/)), 'the executor holds the key');
 
   await c.place('This browser').check();
-  await until(page, async () => JSON.stringify(await c.titles()) !== JSON.stringify(hosted), 'the browser steps');
+  // The browser needs the same steps (the fee is a SoDEX approval, not executor-bound); its own is the key note.
+  await until(page, async () => await has(c.modal.getByText(/At most \d+ days in a browser/)), 'the browser key note');
   const browser = await c.titles();
-  assert.ok(browser.includes('Approve the copy key') && browser.includes('Accept the copy trading terms'), `this browser: ${browser.join(' | ')}`);
+  assert.deepEqual(browser, hosted, `this browser needs the same steps: ${browser.join(' | ')}`);
   assert.ok(await has(c.modal.getByText('The key stays in this browser.')));
 
-  await c.place('Self-hosted').check();
-  await until(page, async () => JSON.stringify(await c.titles()) !== JSON.stringify(browser), 'the self-hosted steps');
-  const self = await c.titles();
-  assert.ok(self.some((t) => /copier/i.test(t)), `self-hosted names your copier: ${self.join(' | ')}`);
+  // No self-hosted pick anymore (owner 2026-11-07): a copier of your own keeps working when paired, but is not offered here.
+  assert.equal(await c.modal.getByRole('radio', { name: /^Self-hosted / }).count(), 0, 'no self-hosted pick');
 
   await c.place('ValueDesk executor').check();
   await until(page, async () => (await c.titles()).includes('Accept the copy trading terms'), 'the executor steps again');
@@ -132,43 +131,3 @@ h.test('fee and key with a funded wallet: the wallet is asked for exactly the ap
   assert.deepEqual(wallet.since(m).map((r) => [r.primaryType, r.outcome]), [['UserSignedAddAPIKeyAction', 'rejected']]);
   await until(page, async () => await keyApprove.isEnabled(), 'Approve, ready again');
 }, { path: '/copy', live: 'the fee and key signatures need a SoDEX account (VS_E2E_KEY); both are rejected in the wallet', timeout: 180_000 });
-
-h.test('a paper copy in this browser needs no fee and no key, and the test bridge sees and stops it', async ({ page, wallet }) => {
-  await connectWallet(page);
-  const c = copy(page);
-  await c.open();
-  await c.modal.getByRole('switch', { name: 'Paper copy' }).check();
-  await c.next();
-  await c.place('This browser').check();
-  await c.modal.getByRole('heading', { name: 'Paper copy: what it needs', level: 3 }).waitFor({ state: 'visible' });
-  const titles = await c.titles();
-  assert.deepEqual(titles, ['Connect wallet', 'Accept the copy trading terms'], 'a paper copy needs no fee and no key');
-  assert.ok(await has(c.modal.getByText('none (paper)')), 'no copy fee on paper');
-  const start = c.modal.getByRole('button', { name: 'Start paper copy', exact: true });
-  assert.ok(await start.isDisabled());
-  await c.acceptTerms(wallet);
-  await until(page, async () => await start.isEnabled(), 'Start paper copy');
-  const mark = wallet.mark();
-  await start.click();
-  await c.modal.waitFor({ state: 'hidden', timeout: 20_000 });
-  assert.deepEqual(wallet.since(mark), [], 'a paper copy signs nothing');
-
-  let views: Awaited<ReturnType<NonNullable<Window['__vsTest']>['copier']['list']>> = [];
-  await until(page, async () => {
-    views = await page.evaluate(() => window.__vsTest!.copier.list());
-    return views.length > 0;
-  }, 'the copy in the bridge', 20_000);
-  const sub = views[0]!.subscription;
-  assert.equal(sub.mode, 'browser');
-  assert.equal(sub.settings.paper, true);
-  assert.equal(sub.owner, wallet.address);
-  // 'standby' until this tab's Web Lock callback has started the runtime, then 'runner'.
-  await until(page, async () => (await page.evaluate(() => window.__vsTest!.copier.role())) === 'runner', 'this tab to run the copier');
-  assert.equal(await page.evaluate(() => window.__vsTest!.copier.key()), null, 'no copy key for paper');
-
-  await page.evaluate((id) => window.__vsTest!.copier.pause(id), sub.id);
-  await until(page, async () => (await page.evaluate((id) => window.__vsTest!.copier.list().then((l) => l.find((v) => v.subscription.id === id)?.subscription.status), sub.id)) === 'paused', 'paused');
-  await page.evaluate((id) => window.__vsTest!.copier.stop(id), sub.id);
-  await until(page, async () => (await page.evaluate((id) => window.__vsTest!.copier.list().then((l) => l.find((v) => v.subscription.id === id)?.subscription.status), sub.id)) !== 'paused', 'stopped');
-  assert.ok(Array.isArray(await page.evaluate((id) => window.__vsTest!.copier.events(id), sub.id)));
-}, { path: '/copy', timeout: 120_000 });

@@ -16,13 +16,25 @@ import assert from 'node:assert/strict';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from 'playwright-core';
-import { PHONE, connectWallet, uiSuite, until } from './harness';
+import { PHONE, connectWallet, dismissOnboarding, dismissSetup, uiSuite, until } from './harness';
 import { toast } from './ticket';
 import type { TestWallet } from './wallet';
 
 const h = uiSuite(import.meta.filename);
 const OUT = join(dirname(fileURLToPath(import.meta.url)), '.out');
 const shot = (page: Page, name: string) => page.screenshot({ path: join(OUT, `bots-${name}${PHONE ? '@phone' : ''}.png`), fullPage: true });
+
+/**
+ * Connect and end up on the Bots page. A first connect's "Getting started" flow can finish itself (and land on
+ * Trade) after the wallet is in: skip it and click the page's nav link instead of trusting where connect left us.
+ */
+async function connectForBots(page: Page): Promise<void> {
+  await connectWallet(page, { settle: false });
+  await dismissOnboarding(page, 10_000);
+  await dismissSetup(page);
+  await page.getByRole('link', { name: 'Bots', exact: true }).first().click();
+  await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
+}
 
 /**
  * Bots > Set up: the bot setup sheet (no executor to pick, no sign-in step of its own) - the terms, worded for
@@ -74,15 +86,14 @@ h.test('before a wallet: the two strategies (no DCA bot), what each costs, and C
   await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
   for (const name of ['Volume maker', 'Grid']) assert.ok(await page.getByRole('button', { name: new RegExp(name) }).first().isVisible(), name);
   assert.equal(await page.getByText('DCA bot').count(), 0, 'a DCA is an algo order, not a bot');
-  assert.ok(await page.getByText('$1.30').first().isVisible(), 'cost per $10k: 1.2 bp maker + 0.1 bp');
+  assert.ok(await page.getByText('$1,30').first().isVisible(), 'cost per $10k: 1.2 bp maker + 0.1 bp');
   assert.ok(await page.getByRole('button', { name: 'Connect wallet' }).first().isVisible());
   await shot(page, 'no-wallet');
 }, { path: '/bots' });
 
 h.test('a practice volume maker: set up, preset, start, its window, pause, edit, stop, delete - one signature each', async ({ page, wallet }) => {
   if (await comingSoon(page)) return; // the main build: the page is on the beta only
-  await connectWallet(page);
-  await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
+  await connectForBots(page);
   await shot(page, 'setup-needed');
   await setUp(page, wallet);
 
@@ -94,9 +105,9 @@ h.test('a practice volume maker: set up, preset, start, its window, pause, edit,
   await form.waitFor({ state: 'visible' });
   assert.ok(await form.getByRole('button', { name: /^Balanced/ }).getAttribute('aria-pressed').then((x) => x === 'true'), 'Balanced by default');
   await form.getByRole('button', { name: 'Steady', exact: true }).click();
-  assert.ok(await form.getByRole('switch', { name: 'Practice' }).isDisabled(), 'live bots are off for this wallet: practice only');
+  assert.ok(await form.getByRole('switch', { name: 'Practice' }).isChecked(), 'every bot starts as practice');
   // One total, per $10k: the maker fee plus the 0.1 bp bot fee, less one tick a round trip at the touch.
-  await until(page, async () => { const t = (await form.locator('.bots-cost').textContent()) ?? ''; return /Cost per \$10k/.test(t) && /\$1\.\d\d/.test(t) && /Min balance/.test(t); }, 'the cost per $10k');
+  await until(page, async () => { const t = (await form.locator('.bots-cost').textContent()) ?? ''; return /Cost per \$10k/.test(t) && /\$1,\d\d/.test(t) && /Min balance/.test(t); }, 'the cost per $10k');
   await shot(page, 'form');
   let mark = wallet.mark();
   await form.getByRole('button', { name: 'Start practice bot', exact: true }).click();
@@ -176,10 +187,11 @@ h.test('a practice volume maker: set up, preset, start, its window, pause, edit,
   await row.waitFor({ state: 'hidden', timeout: 20_000 });
 }, { path: '/bots', timeout: 240_000 });
 
-h.test('the Binance-led maker: the third strategy, its form with the two Binance distances and what it costs', async ({ page }) => {
+h.test('the Binance-led maker: the third strategy, its form with the two Binance distances and what it costs', async ({ page, wallet }) => {
   if (await comingSoon(page)) return; // the main build: the page is on the beta only
-  await connectWallet(page);
-  await page.getByRole('heading', { name: 'Bots', exact: true }).waitFor();
+  await connectForBots(page);
+  // Not set up yet, a card pick opens the setup sheet instead of the form: finish it (one signature), then the form opens.
+  await setUp(page, wallet);
   for (const name of ['Volume maker', 'Grid']) assert.ok(await page.getByRole('button', { name: new RegExp(name) }).first().isVisible(), name);
   // The Binance-led maker sits under Advanced now.
   await page.locator('.bots-advanced summary').first().click();
@@ -191,7 +203,7 @@ h.test('the Binance-led maker: the third strategy, its form with the two Binance
   for (const row of ['Pull distance', 'Distance from Binance', 'Inventory cap', 'Loss limit']) assert.ok(await form.getByText(row, { exact: true }).first().isVisible(), row);
   assert.equal(await form.getByText('Distance from the mid', { exact: true }).count(), 0, 'its distance is from Binance, not the mid');
   assert.match((await form.locator('.bots-summary').textContent()) ?? '', /0\.5 bp from Binance/);
-  await until(page, async () => /\$1\.\d\d/.test((await form.locator('.bots-cost').textContent()) ?? ''), 'the cost per $10k');
+  await until(page, async () => /\$1,\d\d/.test((await form.locator('.bots-cost').textContent()) ?? ''), 'the cost per $10k');
   await page.waitForTimeout(600);
   await shot(page, 'lead-form');
   await form.getByRole('button', { name: 'Cancel', exact: true }).click();

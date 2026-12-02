@@ -11,7 +11,7 @@ export function copy(page: Page) {
   const places = modal.getByRole('radiogroup', { name: 'Where the copier runs' });
   const c = {
     modal,
-    place: (name: 'ValueDesk executor' | 'This browser' | 'Self-hosted') => places.getByRole('radio', { name: new RegExp(`^${name} `) }),
+    place: (name: 'ValueDesk executor' | 'This browser') => places.getByRole('radio', { name: new RegExp(`^${name} `) }),
     step: (title: string | RegExp) => modal.getByRole('listitem').filter({ hasText: title }),
     progress: modal.getByText(/^(\d+ of \d+ steps done|Ready to copy)$/),
     /** Discover's first trader with a Copy button (a losing trader offers Counter instead). */
