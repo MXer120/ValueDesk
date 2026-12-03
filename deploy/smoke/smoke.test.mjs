@@ -77,7 +77,10 @@ test('the header table: one policy per path class, as the edge behaviours are', 
   assert.ok(CSP.scan.includes(SCAN_SCRIPT_HASH) && !CSP.site.includes('sha256-'));
   assert.equal(CSP.scan.replace(` ${SCAN_SCRIPT_HASH}`, ''), CSP.site, 'the scan policy is the site policy plus one hash');
   for (const p of [CSP.site, CSP.scan, CSP.images]) {
-    assert.ok(p.length <= 1783, 'fits a CloudFront response headers policy');
+    // Vercel serves production (CloudFront is the retired path, deploy/release/publish-web.sh): 1783 was CloudFront's
+    // response headers policy limit. Since 2026-11-28 the site policy is longer (Portfolio's on-chain sources, ~2.1k):
+    // edge.yaml would need it shortened before CloudFront could serve the site again. Kept well under any proxy's line limit.
+    assert.ok(p.length <= 4096, 'fits one response header line');
     assert.ok(!/\s{2}|\n/.test(p), 'one line, single spaces');
   }
   assert.match(CSP.site, /frame-ancestors 'none'/);
@@ -195,13 +198,16 @@ test('the edge stand-in forwards /api like CloudFront: secret, viewer address, G
 
 test('the allow-list is read from the server source and matched like the gate', () => {
   const routes = hostedRoutes();
-  assert.equal(routes.length, 91, 'apps/server/src/hosted.ts HOSTED_ROUTES: 91 routes (the fills of a tracked wallet from the index and the last-trade hint of the copy cards; activity coverage and SoDEX open interest 2; usernames 4; 37 of the index with the excluded wallets, who traded a candle and a wallet\'s fills in it, the live liquidation socket, the positions of a wallet, one history cell at a time and the history in tiles among them, the builder volume and its beta list, the status page and its feed, 8 of feedback with the wallet sign-in and the unread dot, 2 of the inbox of a signed-in wallet, client errors, the own analytics of the app, 21 of the admin suite on dev.valuedesk.so with its beta list and the board, 2 of the beta channel sign-in)');
+  assert.equal(routes.length, 128, 'apps/server/src/hosted.ts HOSTED_ROUTES: 128 routes (the Blind Box: what boxes paid, the signed-in reads, an open, a merge and a claim 5; USDC Earn\'s history and the Wealth listing 2; ValueChain NFT floors 1; Wealth: published indexes 5 with an index\'s picture, the SSI quote relay and the fund info relay 2; SoPoints: the SoDEX nonce and the signed sign-in text, the week log, the points estimate and the platform difficulty 5; referrals: a code\'s check, a wallet\'s credits and a signed join 3; bots: market costs, market conditions, VIP progress and whether bots are open to all 4; the fills of a tracked wallet from the index, the last-trade hint of the copy cards and the copy cards read ahead; activity coverage and SoDEX open interest 2; usernames 4; 37 of the index with the excluded wallets, who traded a candle and a wallet\'s fills in it, the live liquidation socket, the positions of a wallet, one history cell at a time and the history in tiles among them, the builder volume and its beta list, the status page and its feed, 8 of feedback with the wallet sign-in and the unread dot, 2 of the inbox of a signed-in wallet, client errors, the own analytics of the app, 29 of the admin suite on dev.valuedesk.so with its beta list, the board, the infrastructure page the fee programs and the VIP referral codes, 2 of the beta channel sign-in)');
   assert.ok(matchRoute(routes, 'GET', '/api/vs/live'), 'the Live Feed finds the stream a channel has on air');
   // The index is GET only; a POST only ever changes a wallet's own inbox, or sends
   // feedback, an error report or the app's own analytics - or is the owner's admin suite (every route of it a POST).
   // One path is not under /api/: the live heatmap's WebSocket, which the browser opens straight to the instance (no edge).
   const postable = (u) => u === '/api/vs/feedback' || u.startsWith('/api/vs/feedback/') || u.startsWith('/api/vs/inbox/') || u === '/api/vs/client-errors'
-    || u === '/api/vs/a' || u === '/api/vs/username' || u === '/api/vs/username/change' || u.startsWith('/api/admin/') || u === '/api/beta/session';
+    || u === '/api/vs/a' || u === '/api/vs/username' || u === '/api/vs/username/change' || u === '/api/vs/invites/join' || u.startsWith('/api/admin/') || u === '/api/beta/session'
+    || u === '/api/vs/sodex-auth/nonce' || u === '/api/vs/sodex-auth/verify' || u === '/api/vs/sopoints/log' || u === '/api/vs/sopoints/estimate'
+    || u === '/api/vs/indexes/publish' || u === '/api/vs/indexes/unpublish' || u === '/api/vs/wealth/ssi-quote'
+    || u === '/api/vs/sodex/lottery/u/box/open' || u === '/api/vs/sodex/lottery/u/box/merge' || u === '/api/vs/sodex/lottery/u/treasure/open';
   assert.ok(routes.every((r) => (r.url.startsWith('/api/') || r.url === '/ws/liq') && (r.method === 'GET' || postable(r.url))));
   assert.ok(matchRoute(routes, 'POST', '/api/vs/feedback/upload'), 'a screenshot is uploaded');
   assert.ok(matchRoute(routes, 'GET', '/api/vs/status'), 'the status page');

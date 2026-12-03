@@ -18,7 +18,23 @@ const EXEMPT = new Set([
   'theme-light.css', // main.tsx, right after styles.css: its selectors outrank :root, whatever the order
   'chart/tv/tv.css', // the optional TradingView chart loads its own sheets on demand
   'chart/tv/tv-theme.css',
+  // The landing pages (/home...): each loads its own sheets with its chunk, so the app's visitors never download them; every rule starts at the pages' own roots and classes.
+  'components/landing/home.css',
+  'components/landing/site/site.css',
+  'components/landing/site/pages.css',
+  'components/landing/v2/v2.css',
+  'components/landing/v3/v3.css',
+  'components/landing/site/appDesk.css',
+  'components/landing/v4/v4.css',
   'legal/legal.css', // loads with the legal pages; only `.legal*` selectors (see below)
+  // The other pages' versions (localhost only, merged for 5180 on 2026-11-26): each imported by a version module that
+  // its page loads behind `import.meta.env.DEV` (WealthPage, PortfolioPage, BlindBoxPage, SoPointsPage, ScanDashboard,
+  // LeaderboardPage), so a build never emits them. A version the owner keeps moves its sheet into cssOrder.ts.
+  'components/sodex/versions/versions.css',
+  'components/scan/versions/versions.css',
+  'components/leaderboard/versions/versions.css',
+  'components/leaderboard/versions/stage.css',
+  'components/leaderboard/versions/map.css',
 ]);
 
 test('legal.css only styles the legal pages, so it may load with them', () => {

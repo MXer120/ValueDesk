@@ -16,6 +16,8 @@
  * With no configuration file the feature is off: no database is opened, no
  * timer but the one that looks for the file, and the answer says so.
  */
+import { AdminStore, type FeeProduct, type FeeProgram } from '../admin/store.js';
+import { VIP_PROGRAM_FEE, botLadderFee, lowered, soonestEnd, type Lowered } from './programs.js';
 import { channelFrom } from '../beta/gate.js';
 import { NET, NETWORK } from '../config.js';
 import { sodex } from '../sodex/rest.js';
@@ -26,8 +28,9 @@ import { EXPLORER_BASE } from './explorer.js';
 import { builderDbPath, termsKeyPath, tiersPath } from './paths.js';
 import { BuilderStore, type WalletRow } from './store.js';
 import { dayOf } from './counting.js';
+import type { PerkBudget } from '../invites/service.js';
 import { KeySource, TERMS_TTL_MS, termsMessage } from './terms.js';
-import { MICRO, NO_FACTS, decide, type Decision, type Flag, type NextTier, type WalletFacts } from './tiers.js';
+import { COPY_LADDER_DAYS, MICRO, NO_FACTS, copyLadderFee, decide, type Decision, type Flag, type NextTier, type WalletFacts } from './tiers.js';
 import {
   APPROVALS_PER_MIN_DEFAULT, APPROVALS_PER_MIN_MAX, EXPLORER_PER_MIN_DEFAULT, EXPLORER_PER_MIN_MAX, ExplorerError, VERIFY_PER_MIN_DEFAULT,
   VERIFY_PER_MIN_MAX, Verifier, perMinFrom, type VerifierIo,
@@ -66,6 +69,10 @@ export interface TermsRequest {
 }
 
 export interface BuilderServiceOptions {
+  /** A wallet's running fee programs (the dev page's, admin/store.ts); default: the admin store on this server. */
+  programs?: (address: string, now: number) => FeeProgram[];
+  /** Wallets a VIP program may be running for (vipWallets asks vipProgramOf of each). */
+  vipCandidates?: (now: number) => string[];
   tiersPath: string;
   keyPath: string;
   dbPath: string;
@@ -104,6 +111,31 @@ function countedOf(cfg: TiersConfig, store: BuilderStore | null, w: WalletRow | 
   }
 }
 
+/** VIP (owner 2026-11-08, "No its $1m of 14day volume. ignore the 1% thing"): $1M of the wallet's own counted volume in 14 days. */
+export const VIP_DAYS = 14;
+/** VIP from $1M of the wallet's own 14-day volume (owner 2026-11-23; $5M from 2026-11-10). */
+export const VIP_MIN_USD = 1_000_000;
+/** VIP by the wallet's own 14-day volume (only counts while vipByVolume() is on). */
+export const isVip = (v: { volumeUsd: number } | null): boolean => !!v && v.volumeUsd >= VIP_MIN_USD;
+
+/**
+ * Owner 2026-11-13, bots opening for everyone: "no one gets vip, but the people currently being assigned vip e.g. early
+ * access still have/get it". So VIP by volume is OFF unless VALUEDESK_VIP_BY_VOLUME=1; VIP comes only from what is
+ * assigned by hand - the beta list's early-access days (admin/store.ts), the dev page's programs, the executor's
+ * EXECUTOR_VIP_WALLETS - and VALUEDESK_VIP_KEEP (comma-separated wallets that held VIP by volume when it was turned off).
+ */
+export function vipByVolume(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.VALUEDESK_VIP_BY_VOLUME?.trim() === '1';
+}
+export function vipKept(env: NodeJS.ProcessEnv = process.env): readonly string[] {
+  return (env.VALUEDESK_VIP_KEEP ?? '').split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter((x) => /^0x[0-9a-f]{40}$/.test(x));
+}
+
+/** Bots with real orders for every wallet (VALUEDESK_BOTS_OPEN=1); off: the beta list only (owner 2026-11-13: live on his word). */
+export function botsOpen(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.VALUEDESK_BOTS_OPEN?.trim() === '1';
+}
+
 export class BuilderService {
   readonly tiers: TiersSource;
   readonly keys: KeySource;
@@ -114,6 +146,79 @@ export class BuilderService {
   private noted: { builder: number; perps: number; spot: number } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
+  /** Programs from elsewhere on this server (the fee credits and the invite welcome: invites/service.ts). */
+  private extra: ((address: string, now: number) => FeeProgram[]) | null = null;
+
+  /** Add a source of programs (the invites' credits and welcome), read with the dev page's on every fee decision. */
+  setExtraPrograms(f: ((address: string, now: number) => FeeProgram[]) | null): void {
+    this.extra = f;
+  }
+
+  private gifts: ((address: string, now: number) => FeeProgram[]) | null = null;
+
+  /**
+   * VIP days a wallet was given by joining with a VIP code (invites). Since 2026-11-28 they are VIP standing for their days
+   * (owner: "users joining with a vip link actually get vip for 7days"): vipProgramOf sees them unless asked without gifts.
+   */
+  setGiftPrograms(f: ((address: string, now: number) => FeeProgram[]) | null): void {
+    this.gifts = f;
+  }
+
+  /**
+   * The least volume a wallet's fee is read at (USD; invites/service.ts: a wallet that joined through a referral starts
+   * at REFERRED_START_USD). Its site tier and its copy and bot ladder steps use the higher of this and its own volume.
+   */
+  private floor: ((address: string) => number) | null = null;
+
+  setVolumeFloor(f: ((address: string) => number) | null): void {
+    this.floor = f;
+  }
+
+  private floorUsd(address: string): number {
+    if (!this.floor) return 0;
+    try {
+      const v = this.floor(address.toLowerCase());
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Facts with the volume raised to the wallet's floor (the difference is added to perps; only the total is tiered). */
+  private floored(address: string, f: WalletFacts): WalletFacts {
+    const min = Math.round(this.floorUsd(address) * MICRO);
+    const total = f.perpsMicro + f.spotMicro;
+    return total >= min ? f : { ...f, perpsMicro: f.perpsMicro + (min - total) };
+  }
+
+  /** The volume a wallet's copy and bot ladder step is read at: its own, or its floor when that is higher (USD). */
+  ladderVolumeUsd(builder: number, address: string, days: number): number | null {
+    const v = this.volumeUsd(builder, address, days);
+    return v === null ? null : Math.max(v, this.floorUsd(address));
+  }
+
+  /** What bounds those programs' lowered fee in the executor (invites/service.ts perkBudget). */
+  private budget: ((address: string, now: number) => PerkBudget | null) | null = null;
+
+  setPerkBudget(f: ((address: string, now: number) => PerkBudget | null) | null): void {
+    this.budget = f;
+  }
+
+  /** The executor's budget for a wallet's lowered fee from credits or the welcome (null: none, or no source). */
+  /** The service's clock (tests run it on a fake one). */
+  clock(): number {
+    return this.now();
+  }
+
+  perkBudget(address: string, now = this.now()): PerkBudget | null {
+    try {
+      return this.budget ? this.budget(address.toLowerCase(), now) : null;
+    } catch (e) {
+      this.o.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'builder tiers: the credit budget could not be read');
+      // No budget known: the lowered fee is not handed to the executor at all (see routes/builder.ts).
+      return { kind: 'credits', capUsd: 0, perUsd: { copy: 1, bots: 1 }, through: now };
+    }
+  }
 
   constructor(private readonly o: BuilderServiceOptions) {
     this.tiers = new TiersSource(o.tiersPath, o.log);
@@ -180,6 +285,10 @@ export class BuilderService {
         explorerPerMin: this.o.explorerPerMin,
         lookbackMs: this.o.lookbackMs,
         onChange: (address) => this.settled(address),
+        engineFloor: (address, at) => {
+          const l = this.loweredFor(address, at);
+          return Math.min(l.fees.copy?.fee ?? Infinity, l.fees.bots?.fee ?? Infinity);
+        },
       });
       this.runtime = { store, verifier };
       this.openFailedAt = 0;
@@ -215,6 +324,19 @@ export class BuilderService {
   }
 
   /**
+   * VIP (owner 2026-11-08): over $1M of counted volume in 14 days, or over 1% of all ValueDesk's. A wallet's
+   * volume and its share, or null while the ledger is not open or no builder is set.
+   */
+  /** A wallet's own counted volume over the VIP window, or null while the ledger is not open or no builder is set. */
+  vipOf(address: string, days = VIP_DAYS): { volumeUsd: number } | null {
+    const store = this.store;
+    const cfg = this.tiers.current();
+    if (!store || !cfg?.builderId) return null;
+    const w = store.windowMicro(cfg.builderId, address, dayOf(this.now()) - (days - 1));
+    return { volumeUsd: (w.perps + w.spot) / 1e6 };
+  }
+
+  /**
    * The default fee over time, on record before any order is judged against
    * it. One comparison in memory; a write only when the first tier changed.
    */
@@ -232,7 +354,12 @@ export class BuilderService {
    * history gets no row: owing the default is what having no row means.
    */
   private settle(cfg: TiersConfig, store: BuilderStore | null, address: string, w: WalletRow | null, now: number, counted = countedOf(cfg, store, w, now)): Decision {
-    const d = decide(cfg, address, factsOf(w, counted), now);
+    const d0 = decide(cfg, address, this.floored(address, factsOf(w, counted)), now);
+    // VIP and the dev page's programs: the lower of them and the tier, per engine (programs.ts).
+    const lw = this.loweredFor(address, now);
+    const perps = Math.min(d0.fee.perps, lw.fees.perps?.fee ?? Infinity);
+    const spot = Math.min(d0.fee.spot, lw.fees.spot?.fee ?? Infinity);
+    const d: Decision = perps !== d0.fee.perps || spot !== d0.fee.spot ? { ...d0, fee: { perps, spot }, flags: d0.flags.includes('override') ? d0.flags : [...d0.flags, 'override'] } : d0;
     if (store) {
       try {
         this.noteDefault(cfg, store, now);
@@ -243,6 +370,108 @@ export class BuilderService {
       }
     }
     return d;
+  }
+
+  /**
+   * The wallets that are VIP now as the app shows it (the invites' one-time VIP credit): kept, over the volume line while
+   * VIP by volume is on, and those a VIP program runs for (the dev page's, the beta's 30 days).
+   */
+  vipWallets(now = this.now()): string[] {
+    const out = new Set<string>(vipKept());
+    const cfg = this.tiers.current();
+    const store = this.store;
+    if (vipByVolume() && cfg?.builderId && store) {
+      for (const a of store.walletsOver(cfg.builderId, dayOf(now) - (VIP_DAYS - 1), VIP_MIN_USD * MICRO)) out.add(a);
+    }
+    try {
+      for (const a of this.o.vipCandidates?.(now) ?? []) if (this.vipProgramOf(a, now)) out.add(a.toLowerCase());
+    } catch (e) {
+      this.o.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'builder tiers: the VIP programs could not be listed');
+    }
+    return [...out];
+  }
+
+  /** The wallet's running programs (never throws: an unreadable store means none; no source given, none). */
+  private programsOf(address: string, now: number, withExtra = true, withGifts = true): FeeProgram[] {
+    let out: FeeProgram[] = [];
+    try {
+      out = this.o.programs ? this.o.programs(address, now) : [];
+    } catch (e) {
+      this.o.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'builder tiers: fee programs could not be read');
+    }
+    if (withGifts && this.gifts) {
+      try {
+        out = [...out, ...this.gifts(address, now)];
+      } catch (e) {
+        this.o.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'builder tiers: gift programs could not be read');
+      }
+    }
+    if (withExtra && this.extra) {
+      try {
+        out = [...out, ...this.extra(address, now)];
+      } catch (e) {
+        this.o.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'builder tiers: credit programs could not be read');
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The builder fee a wallet would pay on a product now WITHOUT the fee credits and the invite welcome (tenths of a bp):
+   * its tier (site trading), its ladder step (copy trading, bots), lowered by VIP and the dev page's programs. What a
+   * fee paid by credits is valued at (invites/service.ts). Null while the ledger or the tiers cannot be read.
+   */
+  standardFee(address: string, product: FeeProduct, now = this.now()): number | null {
+    const cfg = this.tiers.current();
+    const rt = cfg ? this.open() : null;
+    if (!cfg || !rt) return null;
+    const a = address.toLowerCase();
+    let base: number;
+    try {
+      if (product === 'perps' || product === 'spot') {
+        const w = rt.store.wallet(cfg.builderId, a);
+        base = decide(cfg, a, this.floored(a, factsOf(w, countedOf(cfg, rt.store, w, now))), now).fee[product];
+      } else {
+        const v = this.ladderVolumeUsd(cfg.builderId, a, COPY_LADDER_DAYS) ?? 0;
+        base = product === 'copy' ? copyLadderFee(v) : botLadderFee(v);
+      }
+    } catch {
+      return null;
+    }
+    const l = lowered(this.programsOf(a, now, false), this.vipNow(a), cfg, now);
+    return Math.min(base, l.fees[product]?.fee ?? Infinity);
+  }
+
+  /** Whether a wallet is VIP now by its standing: kept (VALUEDESK_VIP_KEEP), or by volume while that is on (vipByVolume). */
+  vipNow(address: string): boolean {
+    const a = address.toLowerCase();
+    if (vipKept().includes(a)) return true;
+    return vipByVolume() && isVip(this.vipOf(a));
+  }
+
+  /**
+   * The VIP program running for this wallet now (a program whose fee is VIP_PROGRAM_FEE: the beta's 30 days from its
+   * listing, or one set on the dev page), or null. Of several, the one that lasts longest (no end counts longest).
+   * Told by its fee, never by its label (a label is free text on the dev page). With gifts (default): also a VIP code's days
+   * (invites giftsFor); withGifts false: the wallet's own standing only (what lets its own code give VIP days).
+   */
+  vipProgramOf(address: string, now = this.now(), withGifts = true): FeeProgram | null {
+    let best: FeeProgram | null = null;
+    for (const g of this.programsOf(address.toLowerCase(), now, true, withGifts)) {
+      if (g.fee !== VIP_PROGRAM_FEE || g.from > now || (g.until !== null && g.until <= now)) continue;
+      if (!best || (best.until !== null && (g.until === null || g.until > best.until))) best = g;
+    }
+    return best;
+  }
+
+  /**
+   * What VIP and the running programs lower each product to, for this wallet now (programs.ts). `skip`: program labels
+   * left out (the executor route's fallback when the invite welcome's budget cannot be counted yet).
+   */
+  loweredFor(address: string, now = this.now(), skip?: ReadonlySet<string>): Lowered {
+    const a = address.toLowerCase();
+    const programs = this.programsOf(a, now);
+    return lowered(skip ? programs.filter((g) => !skip.has(g.label)) : programs, this.vipNow(a), this.tiers.current(), now);
   }
 
   /** A wallet's volume or flags changed: put its fee on record now, not when it next asks. */
@@ -296,7 +525,11 @@ export class BuilderService {
       }
     }
     const signer = this.keys.current();
-    const fields = { chain: this.o.chainId, builderId: cfg.builderId, address: req.address, perps: d.fee.perps, spot: d.fee.spot, nonce: req.nonce, issued: now, ttl: TERMS_TTL_MS };
+    // A lowered fee that ends sooner than the terms would last: the terms end with it (the page asks again then,
+    // and gets the tier's fee), never sooner than a minute.
+    const ends = soonestEnd(this.loweredFor(req.address, now), ['perps', 'spot']);
+    const ttl = ends === null ? TERMS_TTL_MS : Math.max(60_000, Math.min(TERMS_TTL_MS, ends - now));
+    const fields = { chain: this.o.chainId, builderId: cfg.builderId, address: req.address, perps: d.fee.perps, spot: d.fee.spot, nonce: req.nonce, issued: now, ttl };
     const perps = counted.perps;
     const spot = counted.spot;
     return {
@@ -367,7 +600,15 @@ let instance: BuilderService | null = null;
 export function builderService(log: LogLike = consoleLog): BuilderService {
   if (!instance) {
     const days = Number(process.env.VALUESCAN_BUILDER_LOOKBACK_DAYS);
+    let admin: AdminStore | null = null;
     instance = new BuilderService({
+      // The dev page's fee programs, from the admin store on this server.
+      programs: (address, at) => (admin ??= new AdminStore()).activeFeePrograms(address, at),
+      // Wallets a VIP program may run for: the dev page's VIP programs and the beta list (vipWallets checks each).
+      vipCandidates: (at) => {
+        const s = (admin ??= new AdminStore());
+        return [...s.feePrograms().filter((g) => g.fee === VIP_PROGRAM_FEE && g.from <= at && (g.until === null || g.until > at)).map((g) => g.address), ...s.betaWallets().map((b) => b.address)];
+      },
       tiersPath: tiersPath(),
       keyPath: termsKeyPath(),
       dbPath: builderDbPath(),

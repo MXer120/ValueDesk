@@ -221,8 +221,8 @@ test("gate: an account's opening orders stop at 90% of SoDEX's 20/s and 600/min;
 });
 
 test('gate: what a signed write is, from its body', () => {
-  assert.deepEqual(writeShape('DELETE', '/api/v1/perps/trade/orders', '{"accountID":42,"cancels":[{"symbolID":1},{"symbolID":2}]}'), { accountId: 42, orders: 2, priority: 'protect' });
-  assert.deepEqual(writeShape('POST', '/api/v1/perps/trade/orders', '{"accountID":42,"symbolID":1,"orders":[{"reduceOnly":true},{"reduceOnly":true}]}'), { accountId: 42, orders: 2, priority: 'protect' });
+  assert.deepEqual(writeShape('DELETE', '/api/v1/perps/trade/orders', '{"accountID":42,"cancels":[{"symbolID":1},{"symbolID":2}]}'), { accountId: 42, orders: 2, priority: 'protect', symbolId: 1 });
+  assert.deepEqual(writeShape('POST', '/api/v1/perps/trade/orders', '{"accountID":42,"symbolID":1,"orders":[{"reduceOnly":true},{"reduceOnly":true}]}'), { accountId: 42, orders: 2, priority: 'protect', symbolId: 1 });
   assert.equal(writeShape('POST', '/api/v1/perps/trade/orders', '{"accountID":42,"orders":[{"reduceOnly":true},{"reduceOnly":false}]}').priority, 'open', 'a flip (close + open) is an opening');
   assert.equal(writeShape('POST', '/api/v1/perps/trade/leverage', '{"accountID":42}').priority, 'open');
   assert.equal(writeShape('POST', '/x', 'not json').accountId, 0);
@@ -301,13 +301,17 @@ test('guard: refusals sorted into classes', () => {
     ['no copy key is available', 'key'],
     ['Rate limit exceeded for address', 'account-rate'],
     ["Not sent: SoDEX's rate limit is cooling down (12 s left)", 'local'],
-    ['Not sent: account 42 is at SoDEX\'s order rate (20 a second)', 'account-rate'],
+    ['Not sent: account 42 is at SoDEX\'s order rate (20 a second)', 'local'], // never left: waited out, never a strike (research 2026-11-09)
+    ['post only order would take', 'post-only'],
+    ['nonce already used', 'nonce'],
     ['SoDEX rate limit (HTTP 429) - backing off', 'ip-rate'],
     ['position not found: 1', 'gone'],
     ['no position to reduce', 'gone'],
     ['order not found', 'gone'],
     ['order already filled', 'gone'],
     ['order already canceled', 'gone'],
+    ['internal error: cannot update margin mode with open positions', 'gone'],
+    ['SoDEX did not cancel 1 order: order rejected: OrderNotFound', 'gone'],
     ['code 77', 'unknown'],
   ];
   for (const [text, want] of cases) assert.equal(classifyRejection(text), want, text);
@@ -602,7 +606,7 @@ test('service: a live copy SoDEX refuses for margin is held (blocked, with the r
     return { status: 404, ok: false, text: async () => '{"code":404,"message":"not found"}' };
   };
   const dir = mkdtempSync(join(tmpdir(), 'vd-limits-'));
-  const cfg = loadConfig({ EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', EXECUTOR_KIND: 'hosted', EXECUTOR_BRAKE_FILE: 'none' });
+  const cfg = loadConfig({ EXECUTOR_PRACTICE_BOTS: '1', EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', EXECUTOR_KIND: 'hosted', EXECUTOR_BRAKE_FILE: 'none' });
   const db = new ExecutorDb(':memory:');
   const raised: string[] = [];
   const alerts = new Alerts({ sender: async (t) => (raised.push(t), true), label: 't' });
@@ -799,4 +803,19 @@ test('a crash inside a maintenance window for the executor is planned: maintenan
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('gate: a cancel larger than one second of the account order rate goes once the second is clear, never waits forever (live 2026-11-12)', async () => {
+  const rate = new AccountRate();
+  const q = new SendQueue(new WeightBudget(), rate);
+  // 39 cancels against 20 a second: before the fix waitMs said "1 ms" forever and the account's queue stood still.
+  const sent = await Promise.race([
+    q.submit('cancel', 9, 39, async () => 'gone'),
+    new Promise((r) => setTimeout(() => r('stuck'), 3_000)),
+  ]);
+  assert.equal(sent, 'gone');
+  // An opening write of that size is still refused outright (grids send theirs in pieces).
+  await assert.rejects(new SendQueue(new WeightBudget(), new AccountRate()).submit('open', 10, 39, async () => 'sent'), /order rate/);
+  // A second write right behind waits for the next second instead of piling on.
+  assert.ok(rate.waitMs(9, 5, 1, Date.now(), true) > 0);
 });

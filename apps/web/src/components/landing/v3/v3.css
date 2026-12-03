@@ -1,0 +1,254 @@
+/* Landing version 3 (V3.tsx): monochrome glass lit from above, the V's green as the one accent, VIP in gold.
+   Every loop pauses under [data-off] and stops for reduced motion. No one-side accent edges anywhere. */
+
+.v3 {
+  --ink: #050505;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-2: rgba(255, 255, 255, 0.14);
+  --fg: #f4f4f2;
+  --fg-2: rgba(244, 244, 242, 0.64);
+  --fg-3: rgba(244, 244, 242, 0.4);
+  --signal: #00b481;
+  --signal-hi: #4fe3b0;
+  --gold-hi: #fff1c4;
+  --gold: #f6d27a;
+  --gold-2: #e0a93b;
+  --display: 'Space Grotesk', 'Space Grotesk Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --num: 'Asap', 'Asap Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --glass: linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.018));
+  --ease: cubic-bezier(0.2, 0.75, 0.2, 1);
+  position: relative;
+  min-height: 100vh;
+  background: var(--ink);
+  color: var(--fg);
+  font-family: 'IBM Plex Sans', 'IBM Plex Sans Fallback', system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+html:has(.v3), body:has(.v3) { background: #050505; }
+.v3 *, .v3 *::before, .v3 *::after { box-sizing: border-box; }
+.v3 a { color: inherit; text-decoration: none; }
+.v3 p { margin: 0; }
+.v3 [data-off], .v3 [data-off] * { animation-play-state: paused !important; }
+
+/* ------------------------------------------------------------------------------------------- ground ----- */
+
+/* ---------------------------------------------------------------------------------------------- type ----- */
+.v3-h2 { font-family: var(--display); font-weight: 600; letter-spacing: -0.035em; margin: 0; }
+.v3-h2 { font-size: clamp(32px, 4.6vw, 58px); line-height: 1.02; }
+.v3-h2 span { background: linear-gradient(180deg, #ffffff 10%, #7d7d7b 110%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.v3-eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px 6px 10px; border-radius: 999px; border: 1px solid var(--line-2); background: var(--glass); color: var(--fg-2); font-size: 13px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+.v3-eyebrow__dot { width: 7px; height: 7px; border-radius: 2px; background: var(--signal); box-shadow: 0 0 10px var(--signal); }
+
+/* ------------------------------------------------------------------------------------------- buttons ----- */
+.v3 button:focus-visible, .v3 a:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; }
+
+/* ----------------------------------------------------------------------------------------------- nav ----- */
+
+/* ---------------------------------------------------------------------------------------------- hero ----- */
+
+/* ---------------------------------------------------------------------------------------------- desk ----- */
+.v3-chip { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 11px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line); color: var(--fg-2); font-size: 12.5px; white-space: nowrap; }
+.v3-chip.is-sm { height: 22px; padding: 0 9px; font-size: 11.5px; }
+.v3-chip.is-g { color: var(--signal-hi); border-color: rgba(0, 180, 129, 0.3); background: rgba(0, 180, 129, 0.1); }
+.v3-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-3); flex: none; }
+.v3-dot.is-on { background: var(--signal); box-shadow: 0 0 0 0 rgba(0, 180, 129, 0.6); animation: v3-ping 2.2s ease-out infinite; }
+@keyframes v3-ping { 0% { box-shadow: 0 0 0 0 rgba(0, 180, 129, 0.55); } 80%, 100% { box-shadow: 0 0 0 7px rgba(0, 180, 129, 0); } }
+
+/* ---------------------------------------------------------------------------------------- live strip ----- */
+
+/* --------------------------------------------------------------------------------------------- reveal ----- */
+.v3-rv { opacity: 0; transform: translateY(28px) scale(0.985); transition: opacity 0.9s var(--ease), transform 0.9s var(--ease); transition-delay: var(--d, 0ms); }
+.v3-rv.is-in { opacity: 1; transform: none; }
+
+/* ------------------------------------------------------------------------------------------- sections ----- */
+.v3-sec { max-width: 1152px; margin: 0 auto; padding: 130px 16px 0; }
+.v3-head { margin-bottom: 48px; }
+.v3-head.is-center { text-align: center; }
+.v3-head .v3-h2 { margin-top: 18px; }
+
+/* features */
+.v3-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 16px; }
+.v3-feat { grid-column: span 2; position: relative; display: flex; flex-direction: column; border-radius: 26px; border: 1px solid var(--line); background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.012)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07); overflow: hidden; padding-bottom: 26px; }
+.v3-feat.is-wide { grid-column: span 3; }
+.v3-feat h3 { margin: 0 26px; font-family: var(--display); font-weight: 600; font-size: 19px; letter-spacing: -0.02em; }
+.v3-feat p { margin: 8px 26px 0; color: var(--fg-2); font-size: 14.5px; }
+.v3-viz { position: relative; height: 270px; margin-bottom: 8px; overflow: hidden; perspective: 900px; }
+.v3-viz::before { content: ''; position: absolute; left: 50%; top: -60px; width: 320px; height: 200px; transform: translateX(-50%); background: radial-gradient(50% 50% at 50% 50%, rgba(255, 255, 255, 0.12), transparent 70%); pointer-events: none; }
+
+/* picker */
+.v3-picker__plate { position: absolute; left: 50%; top: 34px; width: 250px; transform: translateX(-50%) rotateX(26deg) rotateZ(-9deg); transform-style: preserve-3d; padding: 14px; border-radius: 18px; background: linear-gradient(180deg, rgba(48, 48, 50, 0.9), rgba(20, 20, 21, 0.95)); border: 1px solid rgba(255, 255, 255, 0.11); box-shadow: 0 40px 60px -20px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.v3-picker__btn { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); border: 1px solid var(--line-2); font-size: 12.5px; }
+.v3-picker__btn svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.5; }
+.v3-picker__list { position: relative; list-style: none; margin: 10px 0 0; padding: 4px; border-radius: 12px; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line); transform: translateZ(24px); }
+.v3-picker__list li { position: relative; z-index: 1; display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 10px; font-size: 13px; }
+.v3-picker__list li b { font-family: var(--display); font-weight: 600; }
+.v3-picker__list li span { margin-left: auto; color: var(--fg-3); font-family: var(--num); font-size: 12px; }
+.v3-picker__hi { position: absolute; left: 4px; right: 4px; top: 4px; height: 38px; border-radius: 9px; background: rgba(255, 255, 255, 0.09); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1); animation: v3-pick 7s var(--ease) infinite; }
+.v3-picker__cur { position: absolute; width: 24px; height: 24px; right: 26px; top: 66px; fill: #fff; stroke: #0a0a0a; stroke-width: 1.2; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.6)); transform: translateZ(50px); animation: v3-cur 7s var(--ease) infinite; }
+@keyframes v3-pick { 0%, 20% { transform: translateY(0); } 25%, 45% { transform: translateY(38px); } 50%, 70% { transform: translateY(76px); } 75%, 95% { transform: translateY(114px); } 100% { transform: translateY(0); } }
+@keyframes v3-cur { 0%, 20% { transform: translate3d(0, 0, 50px); } 25%, 45% { transform: translate3d(-8px, 38px, 50px); } 50%, 70% { transform: translate3d(4px, 76px, 50px); } 75%, 95% { transform: translate3d(-4px, 114px, 50px); } 100% { transform: translate3d(0, 0, 50px); } }
+.v3-sk-dot { width: 18px; height: 18px; border-radius: 50%; background: rgba(255, 255, 255, 0.1); flex: none; }
+.v3-sk-bar { width: 60px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.08); }
+
+/* sleep */
+.v3-sleep__ring { position: absolute; left: 50%; top: 28px; width: 176px; height: 176px; margin-left: -88px; border-radius: 50%; background: radial-gradient(circle, rgba(255, 255, 255, 0.06), transparent 65%); }
+.v3-sleep__ring > i { position: absolute; left: 50%; top: 50%; width: 3px; height: 12px; margin: -6px 0 0 -1.5px; border-radius: 2px; background: rgba(255, 255, 255, 0.14); transform: rotate(calc(var(--i) * 15deg)) translateY(-80px); animation: v3-tick 6s linear infinite; animation-delay: calc(var(--i) * 0.25s - 6s); }
+@keyframes v3-tick { 0% { background: var(--signal-hi); box-shadow: 0 0 10px var(--signal); } 30% { background: rgba(255, 255, 255, 0.35); box-shadow: none; } 100% { background: rgba(255, 255, 255, 0.14); } }
+.v3-sleep__orb { position: absolute; inset: 0; animation: v3-spin 6s linear infinite; }
+.v3-sleep__orb::after { content: ''; position: absolute; left: 50%; top: 2px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: #fff; box-shadow: 0 0 14px 3px rgba(255, 255, 255, 0.6); }
+@keyframes v3-spin { to { transform: rotate(360deg); } }
+.v3-sleep__c { position: absolute; left: 50%; top: 50%; width: 76px; height: 76px; margin: -38px 0 0 -38px; display: grid; place-items: center; border-radius: 50%; background: linear-gradient(160deg, #343436, #111112); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 20px 40px -10px rgba(0, 0, 0, 0.8); }
+.v3-sleep__c svg { width: 28px; height: 28px; fill: rgba(255, 255, 255, 0.85); }
+.v3-sleep__card { position: absolute; left: 50%; bottom: 16px; width: 252px; transform: translateX(-50%) rotateX(18deg); padding: 12px 14px; border-radius: 14px; background: linear-gradient(180deg, rgba(48, 48, 50, 0.94), rgba(20, 20, 21, 0.96)); border: 1px solid rgba(255, 255, 255, 0.11); box-shadow: 0 24px 40px -16px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12); }
+.v3-sleep__card > div:first-child { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.v3-sleep__card .v3-chip { margin-left: auto; }
+.v3-sleep__bar { position: relative; height: 4px; margin-top: 10px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.v3-sleep__bar i { position: absolute; inset: 0; width: 40%; border-radius: 4px; background: linear-gradient(90deg, transparent, #fff, transparent); animation: v3-sweep 2.6s ease-in-out infinite; }
+@keyframes v3-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+
+/* follow */
+.v3-follow { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; }
+.v3-follow__card { display: flex; align-items: center; gap: 9px; width: 260px; padding: 13px 14px; border-radius: 14px; background: linear-gradient(180deg, rgba(48, 48, 50, 0.94), rgba(20, 20, 21, 0.96)); border: 1px solid rgba(255, 255, 255, 0.11); box-shadow: 0 24px 40px -16px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12); font-size: 13.5px; }
+.v3-follow__card .v3-chip { margin-left: auto; }
+.v3-follow__card.is-lead { transform: rotateX(20deg) rotateZ(-4deg) translateX(-14px); }
+.v3-follow__card.is-mine { transform: rotateX(20deg) rotateZ(-4deg) translateX(14px); animation: v3-mirror 4s var(--ease) infinite; }
+@keyframes v3-mirror { 0%, 35% { box-shadow: 0 24px 40px -16px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12); } 50%, 80% { box-shadow: 0 24px 40px -16px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 0 1px rgba(0, 180, 129, 0.45), 0 0 30px -6px rgba(0, 180, 129, 0.5); } 100% { box-shadow: 0 24px 40px -16px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12); } }
+.v3-follow__wire { position: relative; width: 2px; height: 56px; background: linear-gradient(180deg, rgba(255, 255, 255, 0.2), rgba(0, 180, 129, 0.4)); }
+.v3-follow__wire i { position: absolute; left: -3px; top: 0; width: 8px; height: 8px; border-radius: 50%; background: #fff; box-shadow: 0 0 12px #fff; animation: v3-down 4s var(--ease) infinite; }
+@keyframes v3-down { 0%, 15% { transform: translateY(-4px); opacity: 0; } 20% { opacity: 1; } 45% { transform: translateY(50px); opacity: 1; background: var(--signal-hi); } 55%, 100% { transform: translateY(50px); opacity: 0; } }
+
+/* gauge */
+.v3-gauge { display: grid; place-items: end center; padding-bottom: 20px; }
+.v3-gauge__dial { position: relative; width: 340px; height: 180px; }
+.v3-gauge__dial > i { position: absolute; left: 50%; bottom: 0; width: 14px; height: 26px; margin-left: -7px; border-radius: 3px; background: linear-gradient(180deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0.06)); transform-origin: 50% 100%; transform: rotate(var(--a)) translateY(-136px); opacity: 0.35; animation: v3-seg 3.6s ease-in-out infinite; animation-delay: calc(var(--i) * 0.05s); }
+@keyframes v3-seg { 0%, 100% { opacity: 0.25; } 40% { opacity: 0.9; } }
+.v3-gauge__arc { position: absolute; left: 50%; bottom: 0; width: 220px; height: 110px; margin-left: -110px; border-radius: 110px 110px 0 0; border: 1px solid rgba(255, 255, 255, 0.12); border-bottom: none; background: radial-gradient(110px 110px at 50% 100%, rgba(255, 255, 255, 0.06), transparent); }
+.v3-gauge__needle { position: absolute; left: 50%; bottom: 0; width: 6px; height: 150px; margin-left: -3px; border-radius: 6px 6px 2px 2px; background: linear-gradient(0deg, rgba(255, 255, 255, 0.3), #fff); transform-origin: 50% 100%; box-shadow: 0 0 24px rgba(255, 255, 255, 0.45); animation: v3-needle 5s var(--ease) infinite; }
+.v3-gauge.is-real .v3-gauge__needle { animation: none; transform: rotate(var(--to)); transition: transform 1.4s var(--ease); }
+@keyframes v3-needle { 0% { transform: rotate(-80deg); } 40% { transform: rotate(18deg); } 50% { transform: rotate(8deg); } 58% { transform: rotate(14deg); } 85% { transform: rotate(12deg); } 100% { transform: rotate(-80deg); } }
+.v3-gauge__hub { position: absolute; left: 50%; bottom: -16px; width: 34px; height: 34px; margin-left: -17px; border-radius: 50%; background: linear-gradient(160deg, #4a4a4c, #121213); border: 1px solid rgba(255, 255, 255, 0.2); }
+.v3-gauge__tag { position: absolute; left: 50%; top: 22px; transform: translateX(-50%); padding: 7px 14px; border-radius: 999px; background: linear-gradient(180deg, rgba(60, 60, 62, 0.95), rgba(26, 26, 27, 0.95)); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18); font-size: 13px; font-weight: 500; white-space: nowrap; }
+
+/* hub */
+.v3-hub__lines { position: absolute; inset: 22px 10%; width: 80%; height: calc(100% - 44px); overflow: visible; }
+.v3-hub__base { stroke: rgba(255, 255, 255, 0.12); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 3 4; }
+.v3-hub__flow { stroke: var(--signal-hi); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-dasharray: 0.12 0.88; stroke-dashoffset: 1.12; animation: v3-flow 3s linear infinite; animation-delay: calc(var(--i) * -0.6s); opacity: 0.8; }
+@keyframes v3-flow { to { stroke-dashoffset: 0; } }
+.v3-hub__core { position: absolute; left: 50%; top: 50%; width: 96px; height: 96px; margin: -48px 0 0 -48px; }
+.v3-hub__ring { position: absolute; inset: -18px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.1); background: radial-gradient(circle, rgba(255, 255, 255, 0.05), transparent 70%); animation: v3-breathe 4s ease-in-out infinite; }
+.v3-hub__ring.is-2 { inset: -38px; border-color: rgba(255, 255, 255, 0.05); animation-delay: -2s; }
+@keyframes v3-breathe { 50% { transform: scale(1.06); opacity: 0.6; } }
+.v3-hub__mark { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; background: linear-gradient(160deg, #3c3c3e, #101011); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 0 50px -8px rgba(0, 180, 129, 0.45); }
+.v3-hub__node { position: absolute; display: grid; place-items: center; width: 50px; height: 50px; margin: -25px 0 0 -25px; border-radius: 50%; background: linear-gradient(160deg, #2e2e30, #0f0f10); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 14px 30px -10px rgba(0, 0, 0, 0.9); }
+.v3-hub .v3-hub__lines { inset: 0; width: 100%; height: 100%; }
+
+/* safety */
+
+/* signatures */
+
+/* fees */
+
+/* faq */
+
+/* final */
+
+/* footer */
+
+/* ------------------------------------------------------------------------------------------- tablet ----- */
+@media (max-width: 1000px) {
+  .v3-grid { grid-template-columns: 1fr 1fr; }
+  .v3-feat, .v3-feat.is-wide { grid-column: span 1; }
+  .v3-feat.is-wide:last-child { grid-column: span 2; }
+}
+
+/* -------------------------------------------------------------------------------------------- phone ----- */
+@media (max-width: 700px) {
+  .v3-sec { padding-top: 96px; }
+  .v3-head { margin-bottom: 32px; }
+  .v3-grid { grid-template-columns: 1fr; }
+  .v3-feat, .v3-feat.is-wide, .v3-feat.is-wide:last-child { grid-column: span 1; }
+  .v3-feat h3 { margin: 0 20px; }
+  .v3-feat p { margin: 8px 20px 0; }
+  .v3-gauge__dial { transform: scale(0.85); transform-origin: 50% 100%; }
+}
+
+/* ----------------------------------------------------------------------------------- reduced motion ----- */
+@media (prefers-reduced-motion: reduce) {
+  .v3 *, .v3 *::before, .v3 *::after { animation: none !important; transition: none !important; }
+  .v3-rv { opacity: 1; transform: none; }
+  .v3-hub__flow { display: none; }
+  .v3-gauge__needle { transform: rotate(12deg); }
+  .v3-gauge.is-real .v3-gauge__needle { transform: rotate(var(--to)); }
+}
+
+/* ------------------------------------------------------------------ feature card ground (FeatureFx) ----- */
+.v3-feat > :not(.v3-fx) { position: relative; z-index: 1; }
+.v3-fx { position: absolute; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; border-radius: inherit; }
+.v3-fx::before { content: ''; position: absolute; inset: 0; }
+.v3-fx__dots { position: absolute; inset: 0; opacity: 0; background-image: radial-gradient(rgba(255, 255, 255, 0.22) 1px, transparent 1.3px); background-size: 12px 12px; }
+.v3-fx i { position: absolute; border-radius: 50%; background: #fff; opacity: 0; animation: v3-fx-dust var(--dur) linear var(--del) infinite; }
+@keyframes v3-fx-dust { 0% { transform: translate(0, 0); opacity: 0; } 15% { opacity: var(--a); } 85% { opacity: calc(var(--a) * 0.7); } 100% { transform: translate(var(--dx, 26px), var(--dy, -40px)); opacity: 0; } }
+/* 1: a glare from the top-right corner, the dots lit inside it */
+.v3-fx.is-1::before { background: radial-gradient(60% 45% at 92% 0%, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.03) 45%, transparent 70%); }
+.v3-fx.is-1 .v3-fx__dots { opacity: 1; -webkit-mask-image: radial-gradient(45% 38% at 90% 4%, #000, transparent 75%); mask-image: radial-gradient(45% 38% at 90% 4%, #000, transparent 75%); }
+.v3-fx.is-1 i { --dx: -22px; --dy: 34px; }
+/* 2: a soft glare down the left side */
+.v3-fx.is-2::before { background: linear-gradient(90deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02) 22%, transparent 45%), radial-gradient(30% 50% at 0% 30%, rgba(255, 255, 255, 0.08), transparent 70%); }
+.v3-fx.is-2::after { content: ''; position: absolute; left: 0; top: 8%; bottom: 30%; width: 1px; background: linear-gradient(180deg, transparent, rgba(255, 255, 255, 0.45), transparent); }
+.v3-fx.is-2 i { --dx: 30px; --dy: -18px; }
+/* 3: a beam from the top, slightly to the left, dots in its pool */
+.v3-fx.is-3::before { background: conic-gradient(from 168deg at 38% -10%, transparent 0deg, rgba(255, 255, 255, 0.1) 12deg, transparent 28deg); }
+.v3-fx.is-3 .v3-fx__dots { opacity: 0.8; background-size: 10px 10px; -webkit-mask-image: radial-gradient(40% 50% at 40% 10%, #000, transparent 75%); mask-image: radial-gradient(40% 50% at 40% 10%, #000, transparent 75%); }
+.v3-fx.is-3 i { --dx: 12px; --dy: 40px; }
+/* 4: a wide card, the glare along the top edge to the right and a faint dotted band */
+.v3-fx.is-4::before { background: radial-gradient(70% 30% at 75% 0%, rgba(255, 255, 255, 0.12), transparent 70%); }
+.v3-fx.is-4::after { content: ''; position: absolute; top: 0; left: 45%; right: 8%; height: 1px; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent); }
+.v3-fx.is-4 .v3-fx__dots { opacity: 0.7; -webkit-mask-image: linear-gradient(180deg, #000, transparent 35%), linear-gradient(90deg, transparent 40%, #000 80%); -webkit-mask-composite: source-in; mask-image: linear-gradient(180deg, #000, transparent 35%), linear-gradient(90deg, transparent 40%, #000 80%); mask-composite: intersect; }
+.v3-fx.is-4 i { --dx: -34px; --dy: -12px; }
+/* 5: a wide card, the glare from the right side, dots in it */
+.v3-fx.is-5::before { background: radial-gradient(40% 70% at 100% 45%, rgba(255, 255, 255, 0.11), transparent 70%); }
+.v3-fx.is-5 .v3-fx__dots { opacity: 1; -webkit-mask-image: radial-gradient(30% 55% at 100% 45%, #000, transparent 75%); mask-image: radial-gradient(30% 55% at 100% 45%, #000, transparent 75%); }
+.v3-fx.is-5 i { --dx: -28px; --dy: 22px; }
+@media (prefers-reduced-motion: reduce) { .v3-fx i { animation: none; opacity: var(--a); } }
+
+/* gauge: the needle's colour follows where it points - green on the fast left, amber in the middle, red on the slow
+   right; the idle needle swings up, then settles in the green (owner 2026-11-23: "change state, colour, depending on the
+   needle"). Segments carry their zone's colour. */
+.v3-gauge__dial > i.is-fast { background: linear-gradient(180deg, rgba(79, 227, 179, 0.85), rgba(79, 227, 179, 0.12)); }
+.v3-gauge__dial > i.is-mid { background: linear-gradient(180deg, rgba(243, 200, 110, 0.8), rgba(243, 200, 110, 0.1)); }
+.v3-gauge__dial > i.is-slow { background: linear-gradient(180deg, rgba(255, 120, 110, 0.75), rgba(255, 120, 110, 0.1)); }
+.v3-gauge__needle { color: #4fe3b3; background: linear-gradient(0deg, rgba(255, 255, 255, 0.25), currentColor); box-shadow: 0 0 26px currentColor; animation-name: v3-needle-c; animation-duration: 7s; }
+@keyframes v3-needle-c {
+  0% { transform: rotate(-80deg); color: #4fe3b3; }
+  22% { transform: rotate(10deg); color: #f3c86e; }
+  30% { transform: rotate(34deg); color: #ff7a6e; }
+  42% { transform: rotate(-12deg); color: #f3c86e; }
+  56% { transform: rotate(-46deg); color: #4fe3b3; }
+  64% { transform: rotate(-38deg); color: #4fe3b3; }
+  86% { transform: rotate(-44deg); color: #4fe3b3; }
+  100% { transform: rotate(-80deg); color: #4fe3b3; }
+}
+.v3-gauge__dot { display: inline-block; width: 7px; height: 7px; margin-right: 8px; border-radius: 50%; vertical-align: 1px; background: #4fe3b3; box-shadow: 0 0 10px currentColor; color: #4fe3b3; animation: v3-gauge-dot 7s linear infinite; }
+@keyframes v3-gauge-dot { 0%, 18% { background: #4fe3b3; color: #4fe3b3; } 22%, 40% { background: #f3c86e; color: #f3c86e; } 30% { background: #ff7a6e; color: #ff7a6e; } 50%, 100% { background: #4fe3b3; color: #4fe3b3; } }
+.v3-gauge.is-real .v3-gauge__dot { animation: none; }
+
+/* everything connected: the mark in the brand green */
+.v3-hub__mark { background: radial-gradient(70% 70% at 50% 30%, #12614a, #073326 70%); border-color: rgba(79, 227, 179, 0.45); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 0 60px -6px rgba(0, 180, 129, 0.7); }
+.v3-hub__ring { border-color: rgba(79, 227, 179, 0.22); background: radial-gradient(circle, rgba(0, 180, 129, 0.12), transparent 70%); }
+.v3-hub__ring.is-2 { border-color: rgba(79, 227, 179, 0.1); }
+
+/* feature cards: no default top glow (each card has its own ground now); the copy card's glare softer, less of a beam */
+.v3-feat .v3-viz::before { display: none; }
+.v3-fx.is-3::before { background: radial-gradient(70% 55% at 30% 0%, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.02) 50%, transparent 75%); }
+
+/* speedometer: dim segments light up from the left as the needle rises, darker teal to bright green on the fast end */
+.v3-gauge.is-speedo .v3-gauge__dial > i { animation: none; opacity: 1; background: rgba(255, 255, 255, 0.07); transition: background 0.18s, box-shadow 0.18s; }
+.v3-gauge.is-speedo .v3-gauge__dial > i.is-on { background: linear-gradient(180deg, hsl(calc(170 - var(--k) * 20) 70% calc(38% + var(--k) * 26%)), hsl(160 60% 22% / 0.4)); box-shadow: 0 0 calc(4px + var(--k) * 12px) hsl(158 80% 55% / calc(0.15 + var(--k) * 0.45)); }
+.v3-gauge.is-speedo .v3-gauge__needle { animation: none; color: #5cf0c0; transition: none; }
+.v3-gauge.is-speedo .v3-gauge__dot { animation: none; background: #4fe3b3; }
+.v3-gauge__end { position: absolute; bottom: -17px; font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--fg-3); }
+.v3-gauge__end.is-l { left: 34px; }
+.v3-gauge__end.is-r { right: 34px; color: #4fe3b3; }

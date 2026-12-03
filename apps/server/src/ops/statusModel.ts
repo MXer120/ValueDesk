@@ -12,6 +12,25 @@ export const STATUS_SERVICES = [
 ] as const;
 export type ServiceId = (typeof STATUS_SERVICES)[number]['id'];
 
+/**
+ * Kept off the public status page (owner 2026-12-01: "hide the indexer from the public status page & remove any
+ * notifications from it being degraded etc."): no row, no freshness figures, no incident of its own, not named among a
+ * notice's parts. Still probed and recorded (status.db), shown on the dev page (report's `internal`), and the health
+ * check still alerts the owner when it is down (deploy/server/bin/healthcheck.mjs).
+ */
+export const PUBLIC_HIDDEN: ReadonlySet<ServiceId> = new Set<ServiceId>(['indexer']);
+
+/** The notices as the public sees them: those of hidden services only dropped, hidden services left out of the rest. */
+export function publicNotices(list: readonly Notice[], hidden: ReadonlySet<ServiceId> = PUBLIC_HIDDEN): Notice[] {
+  const out: Notice[] = [];
+  for (const n of list) {
+    const components = n.components.filter((c) => !hidden.has(c));
+    if (!components.length) continue;
+    out.push({ ...n, components, ...(n.parts ? { parts: n.parts.filter((p) => !hidden.has(p.id)) } : {}) });
+  }
+  return out;
+}
+
 export type ServiceState = 'up' | 'degraded' | 'down' | 'unknown';
 
 /** One UTC day of one service: [YYYY-MM-DD, up minutes, degraded minutes, down minutes]. */
@@ -37,6 +56,11 @@ export interface StatusReport {
   services: ServiceStatus[];
   /** Open and upcoming incidents and maintenance, and those closed in the last NOTICE_SHOW_DAYS days; newest first. */
   notices?: Notice[];
+  /**
+   * How current each of the indexer's datasets is, from the last probe round (FRESH_TARGETS). Absent when that round
+   * is older than a few minutes, or the prober is older than this field.
+   */
+  freshness?: Freshness;
 }
 
 export const STATUS_DAYS = 90;
@@ -66,17 +90,24 @@ export function uptimeOf(days: readonly DayTuple[]): number | null {
 export type DayTone = 'up' | 'degraded' | 'partial' | 'down' | 'nodata';
 
 /**
+ * Bad minutes a day may hold and still show green: the same counts that open an automatic incident (statusAuto.ts AUTO
+ * uses these), so a day without an incident does not turn yellow over a one- or two-minute blip (owner 2026-11-16: "0
+ * incidents yesterday and the day before ... it still shows yellow"). The hover still lists every minute.
+ */
+export const DAY_MIN = { down: 3, degraded: 10 } as const;
+
+/**
  * What one day's bar shows. `nodata`: not a minute of it was probed (the status
  * service itself was down, or did not exist yet). `down` when a tenth or more of
- * the probed minutes were down, `partial` for any down minute below that,
- * `degraded` for degraded minutes alone.
+ * the probed minutes were down, `partial` for DAY_MIN.down down minutes or more below that,
+ * `degraded` for DAY_MIN.degraded bad minutes or more. An incident on the day colours it anyway (dayToneWith).
  */
 export function dayTone([, up, deg, down]: DayTuple): DayTone {
   const all = up + deg + down;
   if (!all) return 'nodata';
   if (down / all >= 0.1) return 'down';
-  if (down > 0) return 'partial';
-  if (deg > 0) return 'degraded';
+  if (down >= DAY_MIN.down) return 'partial';
+  if (deg + down >= DAY_MIN.degraded) return 'degraded';
   return 'up';
 }
 
@@ -161,7 +192,20 @@ export interface Notice {
   holdOpen?: boolean;
   /** A maintenance completed by hand or by a release: how (NoticeOutcome). */
   outcome?: NoticeOutcome;
+  /**
+   * Whose it is: absent - ours (a release, the owner's, the probes'); `sodex` - SoDEX's own
+   * maintenance, written by the SoDEX watch (ops/sodexWatch.ts) from SoDEX's maintenance flag
+   * or one of its announcements. The app words it as SoDEX's, not ours.
+   */
+  source?: NoticeSource;
+  /** SoDEX's announcement it was read from (https://sodex.com/...), when there is one. */
+  link?: string;
 }
+
+export const NOTICE_SOURCES = ['sodex'] as const;
+export type NoticeSource = (typeof NOTICE_SOURCES)[number];
+/** A link a notice may carry: SoDEX's own pages only (it is shown as a link in the app). */
+export const isNoticeLink = (v: unknown): v is string => typeof v === 'string' && v.length <= 300 && /^https:\/\/sodex\.com\/[\w\-./?=&%#]*$/.test(v);
 
 export const NOTICE_LIMITS = { title: 120, text: 1000, updates: 50, partText: 200 } as const;
 /** How long a held-open maintenance may run past its planned end (ship.sh's maintenance window: maint.sh on 60). */
@@ -245,6 +289,8 @@ export function parseNotice(v: unknown): Notice | null {
     ...(parts ? { parts } : {}),
     ...(n.kind === 'maintenance' && n.holdOpen === true ? { holdOpen: true } : {}),
     ...(n.kind === 'maintenance' && isTime(n.closedAt) && (OUTCOMES as readonly unknown[]).includes(n.outcome) ? { outcome: n.outcome } : {}),
+    ...((NOTICE_SOURCES as readonly unknown[]).includes(n.source) ? { source: n.source as NoticeSource } : {}),
+    ...(isNoticeLink(n.link) ? { link: n.link } : {}),
   };
 }
 
@@ -341,6 +387,10 @@ export interface HealthNotice {
   outcome?: NoticeOutcome;
   /** Its latest words, once there is more than the first (what is still affected, how it ended); at most 200 characters. */
   note?: string;
+  /** Whose it is (Notice.source): absent ours, `sodex` SoDEX's own maintenance. */
+  source?: NoticeSource;
+  /** SoDEX's announcement (Notice.link). */
+  link?: string;
 }
 
 /** How soon an upcoming maintenance is announced in the app. */
@@ -397,6 +447,8 @@ export function healthNotices(notices: readonly Notice[], now: number, max = 3):
     ...(n.holdOpen ? { holdOpen: true } : {}),
     ...(n.outcome ? { outcome: n.outcome } : {}),
     ...(n.kind === 'maintenance' && n.updates.length > 1 && n.updates.at(-1)!.text ? { note: cleanText(n.updates.at(-1)!.text, 200) } : {}),
+    ...(n.source ? { source: n.source } : {}),
+    ...(n.link ? { link: n.link } : {}),
   }));
 }
 
@@ -417,4 +469,155 @@ const sameDay = (a: number, b: number): boolean => new Date(a).toISOString().sli
 /** "28 Oct 02:00 – 03:00 UTC", or both dates when it spans midnight. */
 export function fmtWindow(from: number, to: number): string {
   return `${fmtUtc(from).replace(/ UTC$/, '')} – ${sameDay(from, to) ? fmtUtc(to, { date: false }) : fmtUtc(to)}`;
+}
+
+// --- what a service's pill says: the public page and the admin suite alike ---------------------
+
+export type Overall = 'operational' | 'degraded' | 'outage' | 'unknown';
+
+/** The headline: every known service up, any degraded, or any down. */
+export function overallOf(states: readonly ServiceState[]): Overall {
+  const known = states.filter((s) => s !== 'unknown');
+  if (!known.length) return 'unknown';
+  if (known.includes('down')) return 'outage';
+  if (known.includes('degraded')) return 'degraded';
+  return 'operational';
+}
+
+/** What a service's pill says: the probe's verdict, made worse by an open incident, or maintenance. */
+export type ShownState = ServiceState | 'partial' | 'maintenance';
+
+const STATE_RANK: Record<ShownState, number> = { unknown: 0, up: 1, maintenance: 2, degraded: 3, partial: 4, down: 5 };
+const IMPACT_STATE: Record<Impact, ShownState> = { minor: 'degraded', major: 'partial', critical: 'down' };
+
+/**
+ * A service's state with the owner's notices: an open incident on it is at least its
+ * impact (minor degraded, major partial outage, critical down); maintenance in
+ * progress shows as maintenance unless an incident is open on it too.
+ *
+ * The public Status page and the admin suite (dev.valuedesk.so) both judge with this: the dev page
+ * once showed the raw probe ("Indexer: Degraded") during a release the public page called
+ * maintenance (owner 2026-11-07).
+ */
+export function shownState(probe: ServiceState, service: ServiceId, notices: readonly Notice[], now: number): ShownState {
+  let state: ShownState = probe;
+  let incident = false;
+  let maintenance = false;
+  for (const n of notices) {
+    if (!n.components.includes(service) || !noticeLive(n, now)) continue;
+    if (n.kind === 'maintenance') maintenance = true;
+    else if (n.impact) {
+      incident = true;
+      const s = IMPACT_STATE[n.impact];
+      if (STATE_RANK[s] > STATE_RANK[state]) state = s;
+    }
+  }
+  return maintenance && !incident ? 'maintenance' : state;
+}
+
+export type OverallShown = Overall | 'partial' | 'maintenance';
+
+/** The headline over the shown states: a service down outranks one partly down, then degraded, then maintenance. */
+export function overallShown(states: readonly ShownState[]): OverallShown {
+  if (states.includes('down')) return 'outage';
+  if (states.includes('partial')) return 'partial';
+  if (states.includes('degraded')) return 'degraded';
+  if (states.includes('maintenance')) return 'maintenance';
+  return overallOf(states.filter((s): s is ServiceState => s !== 'maintenance' && s !== 'partial'));
+}
+
+// --- how current the indexer's data is: targets per dataset ------------------------------------
+//
+// Production 2026-11-08: incidents fired only once the boards were over an hour old, while the write backlog
+// reached 883,699 rows and one liquidation step took 54 minutes with nothing said. Each dataset has a target
+// here; past it the indexer is degraded (ops/indexerJudge.ts `fresh:<id>`), past half of it the prober only
+// logs it and counts it in the day's tally (ops/status.ts StatusStore.freshDays), never on the public page.
+
+export const FRESH_IDS = ['liqNow', 'liqStep', 'flow', 'writes', 'cohorts', 'boards', 'hl'] as const;
+export type FreshId = (typeof FRESH_IDS)[number];
+
+export interface FreshTarget {
+  id: FreshId;
+  /** The dataset, for visitors. */
+  name: string;
+  /** What the number is, for visitors. */
+  measure: string;
+  budgetMs: number;
+}
+
+const FRESH_MIN = 60_000;
+/**
+ * The targets. What each number is (hosted.ts indexerHealth `fresh`, the judge for `hl`):
+ *   liqNow   how late the heatmap's levels are past their 2-minute write (cohortTracker.ts LIQ_NOW_MS): its age
+ *            minus 2 min. The owner's "60 s old" cannot hold with a write every 2 min by design.
+ *   liqStep  how late the liquidation history's 15-minute step is: its mark plus the 2 min until the write it
+ *            rides on (recordLiq), to now, while the step is not stored.
+ *   flow     the newest trade the trade flow recorded, to now.
+ *   writes   how long the oldest row handed to the index's writes has waited (slicedWork.ts oldestWaitMs).
+ *   cohorts  how late the cohorts' 15-minute series is: its mark to now, minus the 15 min until the next is due.
+ *   boards   the last board build, to now (over an hour stays the hard `boards` reason, ops/status.ts).
+ *   hl       how long the Hyperliquid wallet lane has had work queued and finished none (ops/indexerJudge.ts).
+ *            No held-end figure is published to judge by; `lane:hl` already calls it degraded at 15 min.
+ */
+export const FRESH_TARGETS: readonly FreshTarget[] = [
+  { id: 'liqNow', name: 'Liquidation heatmap', measure: 'late', budgetMs: FRESH_MIN },
+  { id: 'liqStep', name: 'Liquidation history', measure: 'late', budgetMs: 2 * FRESH_MIN },
+  { id: 'flow', name: 'Who traded', measure: 'behind', budgetMs: FRESH_MIN },
+  { id: 'writes', name: 'Wallet trades saved', measure: 'waiting', budgetMs: 10_000 },
+  { id: 'cohorts', name: 'Cohorts', measure: 'late', budgetMs: 5 * FRESH_MIN },
+  { id: 'boards', name: 'Leaderboards', measure: 'old', budgetMs: 15 * FRESH_MIN },
+  { id: 'hl', name: 'Hyperliquid wallet reads', measure: 'without progress', budgetMs: 30 * FRESH_MIN },
+];
+
+/** Past this share of its target a dataset is early-warned: logged and tallied, never shown or alerted. */
+export const FRESH_WARN_SHARE = 0.5;
+
+/** ok: within its target; behind: past it; unknown: no figure (an indexer that does not publish it yet, a start). */
+export type FreshState = 'ok' | 'behind' | 'unknown';
+
+export interface FreshItem {
+  id: FreshId;
+  /** The figure (ms), or null when there is none. */
+  ms: number | null;
+  budgetMs: number;
+  state: FreshState;
+}
+
+export interface Freshness {
+  /** The probe round it is from. */
+  at: number;
+  items: FreshItem[];
+}
+
+export const freshState = (ms: number | null, budgetMs: number): FreshState => (ms === null ? 'unknown' : ms > budgetMs ? 'behind' : 'ok');
+
+/** The page's items from one round's figures, in FRESH_TARGETS order. */
+export function freshItems(values: Partial<Record<FreshId, number | null>>): FreshItem[] {
+  return FRESH_TARGETS.map(({ id, budgetMs }) => {
+    const v = values[id];
+    const ms = typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : null;
+    return { id, ms, budgetMs, state: freshState(ms, budgetMs) };
+  });
+}
+
+/** Freshness as GET /api/vs/status sent it, checked field by field; null for anything else. */
+export function parseFreshness(v: unknown): Freshness | null {
+  const f = v as { at?: unknown; items?: unknown } | null;
+  if (!f || typeof f.at !== 'number' || !Array.isArray(f.items)) return null;
+  const known = new Set<string>(FRESH_IDS);
+  const items = f.items.filter((x): x is FreshItem => {
+    const i = x as FreshItem | null;
+    return !!i && known.has(i.id) && (i.ms === null || (typeof i.ms === 'number' && Number.isFinite(i.ms)))
+      && typeof i.budgetMs === 'number' && (i.state === 'ok' || i.state === 'behind' || i.state === 'unknown');
+  });
+  return items.length ? { at: f.at, items } : null;
+}
+
+/** "8 s", "2 min", "1 h 5 min": a freshness figure as the page writes it. */
+export function fmtAge(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  const m = Math.round(ms / 60_000);
+  if (m < 60) return `${m} min`;
+  return m % 60 === 0 ? `${m / 60} h` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }

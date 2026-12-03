@@ -21,7 +21,7 @@ export const LICENSES: LegalDoc = {
   page: 'licenses',
   title: 'Licences and notices',
   lang: 'en',
-  updated: '[[OWNER: date, e.g. 1 November 2026]]',
+  updated: 'Owner',
   intro: [
     { p: 'ValueDesk is built on open-source software and shows data, news and logos from others. This page says under which licences, and gives the notices they ask for.' },
   ],
@@ -39,7 +39,6 @@ export const LICENSES: LegalDoc = {
             '**Everything else** - React, ethers, viem, the noble cryptography libraries and the rest - under the MIT, Apache 2.0, BSD or ISC licences; see the file.',
           ],
         },
-        { p: 'The self-hosted copier (/copier/valuedesk-copier.mjs) is published under the MIT licence; the licences of the packages it contains are reproduced at the end of the file.' },
       ],
     },
     {

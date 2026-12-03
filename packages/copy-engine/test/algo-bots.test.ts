@@ -5,18 +5,22 @@
  * tick, refusals in a row (a 429 answer), a restart, the brake, a key that is no longer good, the kill switch.
  */
 import { test, beforeEach, afterEach } from 'node:test';
+import type { QuietWindow } from '../src/algo/types.ts';
 import assert from 'node:assert/strict';
 import {
+  copyReserveUsd,
   AlgoRuntime,
   MemoryAlgoStore,
   silentLogger,
   checkAlgoSpec,
+  FINAL_STATUSES,
   parseAlgoSpec,
   canonicalJSON,
   emptyBook,
   bookFill,
   bookNet,
   bookVolume,
+  bookInventory,
   costPerMillion,
   sampleBook,
   BOT_SERIES_MAX,
@@ -28,6 +32,19 @@ import {
   queueShare,
   pastFair,
   FairBasis,
+  PATIENT_TAKER_ACCOUNT,
+  quietWindowAt,
+  quietWords,
+  validZone,
+  checkSizes,
+  botReserveUsd,
+  newsAt,
+  pauseAhead,
+  lossMarginUsd,
+  nyseHolidays,
+  lseHolidays,
+  type NewsEvent,
+  zoneTime,
   BOT_FEE,
   type ReferenceSource,
   type RefQuote,
@@ -103,7 +120,15 @@ class FakeMarket implements AlgoMarket {
   volume() {
     return { qty: 0, usd: 0 };
   }
-  onPrint(_cb: (p: Print) => void): void {}
+  printCbs: Array<(p: Print) => void> = [];
+  onPrint(cb: (p: Print) => void): void {
+    this.printCbs.push(cb);
+  }
+  /** A public print on BTC-USD: `taker` the account that took (the buyer when it bought). */
+  print(taker: number, qty: number, price = this.mk, side: 'buy' | 'sell' = 'buy'): void {
+    const p: Print = { symbol: 'BTC-USD', price, qty, buyer: side === 'buy' ? taker : 5, seller: side === 'buy' ? 5 : taker, taker: side, at: Date.now() };
+    for (const cb of this.printCbs) cb(p);
+  }
   onOrder(cb: (u: OrderUpdate) => void): void {
     this.orderCbs.push(cb);
   }
@@ -113,6 +138,7 @@ class FakeMarket implements AlgoMarket {
   }
   forget(): void {
     this.orderCbs = [];
+    this.printCbs = [];
   }
 }
 
@@ -134,7 +160,10 @@ class Exchange implements AlgoSink {
       const q = this.m.q;
       const touch = o.side === 'buy' ? q.ask : q.bid;
       const crosses = o.side === 'buy' ? Number(o.price) >= touch : Number(o.price) <= touch;
-      if (o.tif === 'gtx' && crosses) {
+      // SoDEX judges reduce-only against the account's whole position: one that would grow it is refused.
+      if (o.reduceOnly && (o.side === 'sell' ? this.position <= 1e-12 : this.position >= -1e-12)) {
+        setImmediate(() => this.m.order({ clOrdID: o.clOrdID, status: 'REJECTED', reason: 'reduce only order would increase position' }));
+      } else if (o.tif === 'gtx' && crosses) {
         setImmediate(() => this.m.order({ clOrdID: o.clOrdID, status: 'REJECTED', reason: 'post only order would take' }));
       } else if (o.tif === 'ioc') {
         let qty = crosses ? Number(o.quantity) : 0;
@@ -205,6 +234,9 @@ interface Rig {
   store: MemoryAlgoStore;
   brake: string | null;
   problem: string | null;
+  events?: NewsEvent[] | null;
+  /** Every real fill the host was told of (the executor's budget for a lowered fee counts these). */
+  noted?: Array<{ id: string; usd: number }>;
 }
 
 function runtimeFor(r: Rig): AlgoRuntime {
@@ -224,9 +256,11 @@ function runtimeFor(r: Rig): AlgoRuntime {
     log: silentLogger,
     autoTick: false,
     builderRate: (a) => (a.spec.bot ? BOT_FEE / 100_000 : 0.00025),
+    onFill: (a, usd) => { (r.noted ??= []).push({ id: a.id, usd }); },
     ...(r.ref ? { reference: r.ref } : {}),
     brake: () => r.brake,
     problem: async () => r.problem,
+    events: () => r.events ?? null,
     lookup: async (_a, _s, history) =>
       [...r.ex.resting.values()].filter(() => !history).map((x) => ({ clOrdID: x.clOrdID, orderId: '1', status: 'NEW', executedQty: x.filled, executedValue: x.filled * Number(x.price) })),
   });
@@ -255,26 +289,26 @@ async function step(r: Rig, id: string, advanceMs = 0): Promise<AlgoRecord> {
 }
 
 const add = (r: Rig, spec: Record<string, unknown>) => r.rt.add({ owner: FOLLOWER, accountId: 42, mode: 'hosted', spec: { symbol: 'BTC-USD', ...spec }, seed: 7 });
-const MM = { kind: 'mm', orderUsd: 60, maxInventoryUsd: 180, chaseTicks: 2, minRepriceMs: 3_000, skewTicks: 4 };
+const MM = { kind: 'mm', maxLossUsd: 1_000_000, orderUsd: 60, maxInventoryUsd: 180, chaseTicks: 2, minRepriceMs: 3_000, skewTicks: 4 };
 
 /* ------------------------------------------------------------------ the spec ----- */
 
 test('spec: a volume maker parses with its defaults and is always a bot', () => {
-  const s = parseAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200 });
+  const s = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200 });
   assert.equal(s.kind, 'mm');
   assert.equal(s.bot, true);
   if (s.kind !== 'mm') return;
-  assert.deepEqual([s.offsetTicks, s.chaseTicks, s.minRepriceMs, s.skewTicks, s.onStop, s.volumeTargetUsd, s.maxLossUsd], [0, 2, 3_000, 3, 'close', null, null]);
+  assert.deepEqual([s.offsetTicks, s.chaseTicks, s.minRepriceMs, s.skewTicks, s.onStop, s.volumeTargetUsd, s.maxLossUsd], [0, 2, 3_000, 3, 'close', null, 1_000_000]);
 });
 
 test('spec: refusals name the field', () => {
-  assert.ok(checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 100, maxInventoryUsd: 50 }).errors.maxInventoryUsd);
-  assert.ok(checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 5, maxInventoryUsd: 50 }).errors.orderUsd);
-  assert.ok(checkAlgoSpec({ kind: 'grid', symbol: 'BTC-USD', low: 60_000, high: 59_000, levels: 10, orderUsd: 20 }).errors.high);
-  assert.ok(checkAlgoSpec({ kind: 'grid', symbol: 'BTC-USD', low: 50_000, high: 70_000, levels: 61, orderUsd: 20 }).errors.levels);
+  assert.ok(checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 100, maxInventoryUsd: 50 }).errors.maxInventoryUsd);
+  assert.ok(checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 5, maxInventoryUsd: 50 }).errors.orderUsd);
+  assert.ok(checkAlgoSpec({ kind: 'grid', maxLossUsd: 1_000_000, symbol: 'BTC-USD', low: 60_000, high: 59_000, levels: 10, orderUsd: 20 }).errors.high);
+  assert.ok(checkAlgoSpec({ kind: 'grid', maxLossUsd: 1_000_000, symbol: 'BTC-USD', low: 50_000, high: 70_000, levels: 61, orderUsd: 20 }).errors.levels);
   assert.ok(checkAlgoSpec({ kind: 'twap', symbol: 'BTC-USD', side: 'buy', quantity: '1', durationMs: 600_000, slices: 10, bot: true }).errors.bot);
-  assert.ok(checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, exits: { slPct: 0.1 } }).errors.exits);
-  assert.ok(checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, minRepriceMs: 200 }).errors.minRepriceMs, 'no re-price storm: at least a second');
+  assert.ok(checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, exits: { slPct: 0.1 } }).errors.exits);
+  assert.ok(checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, minRepriceMs: 200 }).errors.minRepriceMs, 'no re-price storm: at least a second');
 });
 
 test('spec: only the volume maker and the grid are bots (a DCA is an algo order); a spec from before bots keeps its signed text', () => {
@@ -357,6 +391,7 @@ test('volume maker: two post-only quotes at the touch; fills go into the book at
   assert.ok(Math.abs(v.bot!.builderFees - v.bot!.volume * 0.00001) < 1e-9, 'the bot fee, 0.1 bp');
   assert.ok(Math.abs(v.bot!.tradeFees - v.bot!.volume * 0.00012) < 1e-9, 'SoDEX\'s maker fee');
   assert.equal(v.bot!.makerShare, 1);
+  assert.deepEqual(r.noted?.map((n) => [n.id, Math.round(n.usd * 1e6)]), [[a.id, Math.round(v.bot!.volume * 1e6)]], 'the host is told of the fill and its notional (the budget of a lowered fee)');
   // The filled side goes back out next step; the other one stays where it was.
   await step(r, a.id, 500);
   assert.equal(r.ex.side('buy').length, 1);
@@ -504,7 +539,7 @@ test('volume maker: every hold that stops it re-pricing takes its quotes off, an
 
 test('grid: the brake takes its levels off; they go back when it lifts', async () => {
   const r = await rig();
-  const a = await add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 60, onStop: 'keep' });
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 60, onStop: 'keep' });
   await step(r, a.id);
   const levels = r.ex.resting.size;
   assert.ok(levels > 0);
@@ -595,7 +630,7 @@ test('volume maker: a restart keeps the book and what rests; nothing is placed t
 
 test('grid: rests on every level but the gap; a buy filled puts a sell one level up; pause and resume', async () => {
   const r = await rig();
-  const a = await add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
   await step(r, a.id);
   const prices = (side: 'buy' | 'sell') => r.ex.side(side).map((x) => Number(x.price)).sort((x, y) => x - y);
   assert.deepEqual(prices('buy'), [59_000, 59_500]);
@@ -615,10 +650,23 @@ test('grid: rests on every level but the gap; a buy filled puts a sell one level
   assert.deepEqual(prices('sell'), [60_000, 60_500, 61_000], 'back as they were');
 });
 
+test('grid: a 40-level grid goes out in batches under the account order rate (live 2026-11-12: one batch of 39 was refused every time)', async () => {
+  const r = await rig();
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 50_000, high: 70_000, levels: 40, orderUsd: 30, spacing: 'geometric' });
+  await step(r, a.id);
+  assert.ok(r.ex.resting.size > 0 && r.ex.resting.size <= 12, `first batch ${r.ex.resting.size}`);
+  for (let i = 0; i < 5; i++) await step(r, a.id, 500);
+  assert.equal(r.ex.resting.size, 39, 'every level but the gap, after a few steps');
+});
+
 test('grid: a level the price is through waits instead of being refused; sizes reach SoDEX\'s minimum', async () => {
   const r = await rig();
-  await assert.rejects(add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 10, spacing: 'linear' }), /under SoDEX's \$10 minimum/, 'no silent resizing: refused in words');
-  const a = await add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 11, spacing: 'linear' });
+  // Owner 2026-11-08: a bot thinks in USD; a level the step puts under SoDEX's minimum goes out at it, said in a note.
+  const low = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 10, spacing: 'linear' });
+  assert.ok(low.id);
+  assert.ok(checkSizes(low.spec, MKT, { price: 60_000, seed: 1, now: clock }).notes.some((n) => n.includes("SoDEX's minimum")));
+  await r.rt.cancel(low.id);
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 11, spacing: 'linear' });
   r.market.set(60_600, 60_602);
   await step(r, a.id);
   // The gap is nearest 60,601: 60,500. Buys at 59,000 / 59,500 / 60,000 rest; the sell at 61,000 rests.
@@ -627,11 +675,13 @@ test('grid: a level the price is through waits instead of being refused; sizes r
   assert.ok(r.ex.placed.every((o) => Number(o.price) % 1 === 0), 'on the tick');
 });
 
-test('grid: an update may change the size and limits, not the range', async () => {
+test('grid: an update changes the size, limits and range in place; never the market', async () => {
   const r = await rig();
-  const a = await add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
   await step(r, a.id);
-  await assert.rejects(r.rt.update(a.id, { low: 58_000 } as never), /range and levels/);
+  await assert.rejects(r.rt.update(a.id, { symbol: 'ETH-USD' } as never), /market/);
+  await r.rt.update(a.id, { low: 58_000 } as never);
+  assert.equal((r.rt.get(a.id)!.spec as { low: number }).low, 58_000);
   await r.rt.update(a.id, { orderUsd: 40, maxLossUsd: 5 });
   await settle();
   assert.equal(r.ex.resting.size, 0, 'pulled for the new size');
@@ -699,7 +749,7 @@ test('volume maker edge: quotes at least edgeBps from the mid - a round trip ear
   assert.ok(bid!.price <= 59_989 && bid!.price >= 59_988, String(bid!.price));
   assert.ok(ask!.price >= 60_013 && ask!.price <= 60_014, String(ask!.price));
   assert.equal(mmQuotes({ ...s, edgeBps: 0 }, q, MKT, 0, 60_001)[0]!.price, 60_000, 'no edge: the touch');
-  const parsed = parseAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200 });
+  const parsed = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200 });
   assert.ok(!('edgeBps' in parsed), 'no edge: not in the signed text');
 });
 
@@ -808,7 +858,7 @@ test('volume maker move guard: a mid that jumped up 2 ticks in 2 s pulls the ask
 
 test('grid: a level SoDEX refuses waits (3 s, doubling) instead of being sent every step into the refusal limit', async () => {
   const r = await rig();
-  const a = await add(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
+  const a = await add(r, { kind: 'grid', maxLossUsd: 1_000_000, low: 59_000, high: 61_000, levels: 5, orderUsd: 30, spacing: 'linear' });
   r.ex.refuse = 'insufficient margin';
   for (let i = 0; i < 40; i++) await step(r, a.id, 500);
   const x = r.rt.get(a.id)!;
@@ -822,11 +872,11 @@ test('grid: a level SoDEX refuses waits (3 s, doubling) instead of being sent ev
 /* ------------------------------------------------------- the Binance-led maker ----- */
 
 test('Binance-led maker spec: ref is binance only; its distances only with it, in range', () => {
-  const ok = parseAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'binance', refBps: 2, pullBps: 0.5 });
+  const ok = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'binance', refBps: 2, pullBps: 0.5 });
   assert.ok(ok.kind === 'mm' && ok.ref === 'binance' && ok.refBps === 2 && ok.pullBps === 0.5);
-  assert.match(JSON.stringify(checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'okx' }).errors), /binance/);
-  assert.ok(!checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'binance', refBps: 80 }).spec, 'refBps above 50');
-  const none = parseAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, refBps: 2 });
+  assert.match(JSON.stringify(checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'okx' }).errors), /binance/);
+  assert.ok(!checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, ref: 'binance', refBps: 80 }).spec, 'refBps above 50');
+  const none = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 60, maxInventoryUsd: 180, refBps: 2 });
   assert.ok(none.kind === 'mm' && none.refBps === undefined, 'refBps without ref is dropped: a plain maker keeps its signed text');
 });
 
@@ -886,10 +936,823 @@ test('Binance-led maker: holds without a reference; quotes off it; a Binance tic
   // The next step does not put the bid back while fair is under it.
   await step(r, a.id, 500);
   assert.equal(r.ex.side('buy').length, 0);
-  // A reference gone quiet for over 2 s: everything is pulled, and it holds.
-  const v = await step(r, a.id, 2_500);
+  // Quiet past 2 s but under REF_GRACE_MS since the last fair price (owner 2026-11-09, MCD): the ask keeps resting,
+  // nothing new is placed, no hold.
+  const placedBefore = r.ex.placed.length;
+  const g = await step(r, a.id, 2_200);
+  assert.equal(r.ex.side('sell').length, 1, 'a short gap keeps the resting quote');
+  assert.equal(r.ex.placed.length, placedBefore, 'and places nothing new');
+  assert.doesNotMatch(g.statusReason ?? '', /oracle feed is stale/);
+  // Quiet for longer: everything is pulled, and it holds.
+  const v = await step(r, a.id, 1_000);
   assert.equal(r.ex.side('sell').length, 0);
-  assert.match(v.statusReason ?? '', /Binance price/);
+  assert.match(v.statusReason ?? '', /oracle feed is stale/);
+});
+
+test('Binance-led maker: pickier to send than to keep - placeBps and calmBps hold new quotes back; what rests stays until pullBps', async () => {
+  const ref = new FakeRef();
+  const r = await rig(ref);
+  // Fair at the mid (60,001): both touches 0.17 bp away. placeBps 0.5: neither goes out.
+  const a = await add(r, { ...MM, ref: 'binance', placeBps: 0.5 });
+  ref.tick(60_000.5, 60_001.5);
+  await step(r, a.id);
+  assert.equal(r.ex.placed.length, 0, 'too close to fair to send');
+  // A wide book: 60,000 / 60,020, fair 60,010: 1.67 bp each way, both go out.
+  r.market.set(60_000, 60_020);
+  ref.tick(60_009.5, 60_010.5);
+  await step(r, a.id, 500);
+  assert.equal(r.ex.placed.length, 2, 'far enough: both go out');
+  const b = await add(r, { ...MM, ref: 'binance', calmBps: 1, calmMs: 500 });
+  clockTick(100);
+  // Binance falls 3 bp within the window: the bid (it would add) waits, the ask goes out.
+  ref.tick(60_009.5, 60_010.5);
+  clockTick(100);
+  ref.tick(59_991.5, 59_992.5);
+  const before = r.ex.placed.length;
+  r.market.set(59_985, 60_020);
+  await step(r, b.id, 100);
+  const sent = r.ex.placed.slice(before);
+  assert.deepEqual(sent.map((o) => o.side), ['sell'], 'the side Binance runs at waits');
+});
+
+test('Binance-led maker: stillBps sends only in a still market, restMs cancels what has rested that long', async () => {
+  const ref = new FakeRef();
+  const r = await rig(ref);
+  const a = await add(r, { ...MM, ref: 'binance', chaseTicks: 40, stillBps: 5, stillMs: 1_000, restMs: 3_000 });
+  ref.tick(60_000.5, 60_001.5);
+  await step(r, a.id);
+  assert.equal(r.ex.placed.length, 0, 'the trail does not reach back a full window yet');
+  clockTick(1_100);
+  ref.tick(60_000.5, 60_001.5);
+  await step(r, a.id);
+  assert.equal(r.ex.placed.length, 2, 'still: both sides go out');
+  const first = r.ex.placed.map((o) => o.clOrdID);
+  for (let i = 0; i < 2; i++) {
+    clockTick(1_000);
+    ref.tick(60_000.5, 60_001.5);
+    await step(r, a.id);
+    assert.equal(r.ex.cancelled.length, 0, 'younger than restMs: it rests');
+  }
+  // Binance runs 3 bp up and back over two seconds: nearly back at the same price, but the per-second path is 6 bp.
+  // (Up and back inside one second is bid/ask bounce, not a move: the path counts each second's last mid.)
+  clockTick(800);
+  ref.tick(60_018.5, 60_019.5);
+  clockTick(1_000);
+  ref.tick(60_000.5, 60_001.5);
+  clockTick(150);
+  ref.tick(60_000.5, 60_001.5);
+  const before = r.ex.placed.length;
+  await step(r, a.id);
+  assert.deepEqual(r.ex.cancelled.filter((c) => first.includes(c)).sort(), [...first].sort(), 'rested 3 s: both cancelled');
+  await step(r, a.id, 200);
+  assert.equal(r.ex.placed.length, before, 'the path is over stillBps: nothing new goes out');
+  clockTick(1_100);
+  ref.tick(60_000.5, 60_001.5);
+  await step(r, a.id);
+  assert.equal(r.ex.placed.length, before + 2, 'still again: both sides are back');
+});
+
+test('restart, take over: the old bot only pulls; the new one waits for it to end, then carries what it held at the price then', async () => {
+  const r = await rig();
+  const old = await add(r, { ...MM, onStop: 'keep' });
+  await step(r, old.id);
+  r.ex.fill(r.ex.side('buy')[0]!.clOrdID);
+  await settle();
+  const held = r.rt.view(old.id)!.bot!.inventory;
+  assert.ok(held > 0);
+  await r.rt.cancel(old.id);
+  const next = await r.rt.add({ owner: FOLLOWER, accountId: 42, mode: 'hosted', spec: { symbol: 'BTC-USD', ...MM, orderUsd: 60 }, seed: 7, takeOver: old.id });
+  await step(r, next.id);
+  await step(r, old.id, 500);
+  assert.equal(r.rt.get(old.id)!.status, 'cancelled', 'the old one ends at once: nothing to close');
+  await step(r, next.id, 500);
+  const v = r.rt.view(next.id)!;
+  assert.equal(v.algo.status, 'running');
+  assert.ok(Math.abs(v.bot!.inventory - held) < 1e-12, 'it holds what the old one held');
+  assert.equal(v.bot!.volume, 0, 'taking over is not volume');
+  assert.ok(Math.abs(v.bot!.grossPnl) < 1e-6, 'its PnL starts at zero, from the hand-over price');
+  assert.ok(Math.abs(r.ex.position - held) < 1e-12, 'nothing was traded for the hand-over');
+});
+
+test('restart, clean: the new bot waits until the old one has closed what it holds, then starts flat', async () => {
+  const r = await rig();
+  const old = await add(r, MM);
+  await step(r, old.id);
+  r.ex.fill(r.ex.side('buy')[0]!.clOrdID);
+  await settle();
+  await r.rt.cancel(old.id);
+  const next = await r.rt.add({ owner: FOLLOWER, accountId: 42, mode: 'hosted', spec: { symbol: 'BTC-USD', ...MM }, seed: 7, after: old.id });
+  await step(r, next.id, 500);
+  assert.equal(r.rt.get(next.id)!.status, 'scheduled', 'waits while the old one closes');
+  assert.equal([...r.ex.resting.values()].filter((o) => !o.reduceOnly).length, 0, 'the new one quotes nothing yet');
+  await step(r, old.id, 500);
+  await step(r, old.id, 61_000);
+  await step(r, old.id, 500);
+  await step(r, old.id, 500);
+  assert.equal(r.rt.get(old.id)!.status, 'cancelled');
+  await step(r, next.id, 500);
+  const v = r.rt.view(next.id)!;
+  assert.equal(v.algo.status, 'running');
+  assert.equal(v.bot!.inventory, 0);
+});
+
+/* ------------------------------------------- volume maker: patient-taker gate and quiet windows ----- */
+
+test('spec: flowGate and quiet parse with their defaults, with or without ref; a spec without them keeps its text', () => {
+  const s = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, flowGate: { minUsd: 25_000 }, quiet: [{ from: '09:20', to: '09:45', zone: 'new_york' }] });
+  if (s.kind !== 'mm') return assert.fail('mm');
+  assert.deepEqual(s.flowGate, { minUsd: 25_000, windowMs: 600_000, action: 'pause', shrink: 0.5 });
+  assert.deepEqual(s.quiet, [{ from: '09:20', to: '09:45', zone: 'new_york', days: 'all' as const }]);
+  const r = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, ref: 'binance', flowGate: { minUsd: 1_000, windowMs: 60_000, action: 'shrink', shrink: 0.25 }, quiet: [{ from: '23:00', to: '01:00', zone: 'london', days: 'weekdays' as const }] });
+  if (r.kind !== 'mm') return assert.fail('mm');
+  assert.deepEqual(r.flowGate, { minUsd: 1_000, windowMs: 60_000, action: 'shrink', shrink: 0.25 });
+  assert.equal(r.quiet![0]!.days, 'weekdays');
+  const plain = parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, flowGate: null, quiet: [] });
+  assert.ok(!canonicalJSON(plain).includes('flowGate') && !canonicalJSON(plain).includes('quiet'));
+});
+
+test('spec: flowGate and quiet refusals name the field', () => {
+  const e = (x: Record<string, unknown>) => checkAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, ...x }).errors;
+  assert.ok(e({ flowGate: 5 }).flowGate);
+  assert.ok(e({ flowGate: { minUsd: 500 } })['flowGate.minUsd']);
+  assert.ok(e({ flowGate: { minUsd: 200_000_000 } })['flowGate.minUsd']);
+  assert.ok(e({ flowGate: {} })['flowGate.minUsd'], 'minUsd is needed');
+  assert.ok(e({ flowGate: { minUsd: 5_000, windowMs: 30_000 } })['flowGate.windowMs']);
+  assert.ok(e({ flowGate: { minUsd: 5_000, windowMs: 4_000_000 } })['flowGate.windowMs']);
+  assert.ok(e({ flowGate: { minUsd: 5_000, windowMs: 60_000.5 } })['flowGate.windowMs']);
+  assert.ok(e({ flowGate: { minUsd: 5_000, action: 'stop' } })['flowGate.action']);
+  assert.ok(e({ flowGate: { minUsd: 5_000, action: 'shrink', shrink: 0.05 } })['flowGate.shrink']);
+  assert.ok(e({ flowGate: { minUsd: 5_000, action: 'shrink', shrink: 1.5 } })['flowGate.shrink']);
+  assert.ok(e({ quiet: 'always' }).quiet);
+  const w = { from: '09:20', to: '09:45', zone: 'utc' };
+  assert.ok(e({ quiet: Array.from({ length: 7 }, () => w) }).quiet, 'at most 6');
+  assert.deepEqual(Object.keys(e({ quiet: Array.from({ length: 6 }, () => w) })), []);
+  assert.ok(e({ quiet: [{ ...w, from: '9:20' }] })['quiet.0.from']);
+  assert.ok(e({ quiet: [w, { ...w, to: '24:00' }] })['quiet.1.to']);
+  assert.ok(e({ quiet: [{ ...w, to: '09:20' }] })['quiet.0.to'], 'start and end differ');
+  assert.ok(e({ quiet: [{ ...w, zone: 'tokyo' }] })['quiet.0.zone']);
+  assert.ok(e({ quiet: [{ ...w, days: 'weekends' }] })['quiet.0.days']);
+  assert.ok(e({ quiet: [7] })['quiet.0']);
+});
+
+test('quiet windows: New York and London local time across DST; weekdays; a window past midnight goes by the day it began', () => {
+  const ny = [{ from: '09:20', to: '09:45', zone: 'new_york', days: 'all' as const }] as const;
+  // 09:30 New York is 14:30 UTC in winter (EST), 13:30 UTC in summer (EDT).
+  assert.ok(quietWindowAt([...ny], Date.UTC(2026, 0, 15, 14, 30)));
+  assert.equal(quietWindowAt([...ny], Date.UTC(2026, 0, 15, 13, 30)), null);
+  assert.ok(quietWindowAt([...ny], Date.UTC(2026, 6, 15, 13, 30)));
+  assert.equal(quietWindowAt([...ny], Date.UTC(2026, 6, 15, 14, 30)), null);
+  // The weeks between the US (8 March 2026) and the UK (29 March) clock change: New York on EDT, London still on GMT.
+  assert.ok(quietWindowAt([...ny], Date.UTC(2026, 2, 16, 13, 30)));
+  assert.equal(zoneTime(Date.UTC(2026, 2, 16, 13, 30), 'london').minutes, 13 * 60 + 30);
+  assert.equal(zoneTime(Date.UTC(2026, 6, 16, 13, 30), 'london').minutes, 14 * 60 + 30);
+  // The end is not inside; the start is.
+  assert.ok(quietWindowAt([...ny], Date.UTC(2026, 0, 15, 14, 20)));
+  assert.equal(quietWindowAt([...ny], Date.UTC(2026, 0, 15, 14, 45)), null);
+  // Weekdays: Saturday 17 January 2026 is not one.
+  const wk = [{ from: '09:20', to: '09:45', zone: 'new_york', days: 'weekdays' as const }] as const;
+  assert.ok(quietWindowAt([...wk], Date.UTC(2026, 0, 16, 14, 30)));
+  assert.equal(quietWindowAt([...wk], Date.UTC(2026, 0, 17, 14, 30)), null);
+  // 23:00-01:00 UTC on weekdays: Saturday 00:30 is Friday's window; Monday 00:30 would be Sunday's.
+  const night = [{ from: '23:00', to: '01:00', zone: 'utc', days: 'weekdays' as const }] as const;
+  assert.ok(quietWindowAt([...night], Date.UTC(2026, 0, 17, 0, 30)));
+  assert.equal(quietWindowAt([...night], Date.UTC(2026, 0, 19, 0, 30)), null);
+  assert.ok(quietWindowAt([...night], Date.UTC(2026, 0, 19, 23, 30)));
+  assert.equal(quietWindowAt([...night], Date.UTC(2026, 0, 19, 1, 0)), null);
+});
+
+test('trading days: NYSE and London holidays by rule; a trading-days window skips them', () => {
+  // NYSE 2026: Good Friday 3 April, Independence Day observed Friday 3 July, Thanksgiving 26 November.
+  const ny26 = nyseHolidays(2026);
+  for (const d of ['2026-01-01', '2026-01-19', '2026-02-16', '2026-04-03', '2026-05-25', '2026-06-19', '2026-07-03', '2026-09-07', '2026-11-26', '2026-12-25']) assert.ok(ny26.has(d), d);
+  assert.equal(ny26.size, 10);
+  // 2027: Juneteenth on a Saturday is Friday 18 June; Christmas on a Saturday is Friday 24 December; New Year on a Friday.
+  for (const d of ['2027-01-01', '2027-03-26', '2027-06-18', '2027-07-05', '2027-12-24']) assert.ok(nyseHolidays(2027).has(d), d);
+  // 2028 starts on a Saturday: NYSE takes no day for it.
+  assert.ok(!nyseHolidays(2028).has('2027-12-31') && !nyseHolidays(2028).has('2028-01-03'));
+  // London 2026: Easter Monday 6 April, bank holidays 4 May, 25 May, 31 August; Boxing Day on a Saturday is Monday 28 December.
+  for (const d of ['2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28']) assert.ok(lseHolidays(2026).has(d), d);
+  const open = [{ from: '09:25', to: '09:50', zone: 'new_york', days: 'trading' as const }] as const;
+  // Thursday 26 November 2026 (Thanksgiving) is skipped; Wednesday the 25th is not. 09:30 EST = 14:30 UTC.
+  assert.equal(quietWindowAt([...open], Date.UTC(2026, 10, 26, 14, 30)), null);
+  assert.ok(quietWindowAt([...open], Date.UTC(2026, 10, 25, 14, 30)));
+  // A Saturday is no trading day either.
+  assert.equal(quietWindowAt([...open], Date.UTC(2026, 10, 28, 14, 30)), null);
+});
+
+test('news gate: held from before to after a timed release of its level; low and all-day ones are skipped', () => {
+  const t = Date.UTC(2026, 10, 13, 13, 30);
+  const evs: NewsEvent[] = [{ time: t, short: 'CPI', importance: 'high' }, { time: t + 3_600_000, short: 'Claims', importance: 'low' }, { time: t + 7_200_000, short: 'PPI', importance: 'medium' }, { time: t + 9_000_000, short: 'GDP', importance: 'high', allDay: true }];
+  const g = { beforeMin: 5, afterMin: 15, level: 'high' } as const;
+  assert.equal(newsAt(g, evs, t - 5 * 60_000)?.short, 'CPI');
+  assert.equal(newsAt(g, evs, t - 6 * 60_000), null);
+  assert.equal(newsAt(g, evs, t + 14 * 60_000)?.short, 'CPI');
+  assert.equal(newsAt(g, evs, t + 15 * 60_000), null);
+  assert.equal(newsAt(g, evs, t + 3_600_000), null, 'a low one never');
+  assert.equal(newsAt(g, evs, t + 7_200_000), null, 'medium is not high');
+  assert.equal(newsAt({ ...g, level: 'medium' }, evs, t + 7_200_000)?.short, 'PPI');
+  assert.equal(newsAt(g, evs, t + 9_000_000), null, 'no time: skipped');
+  assert.ok(parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, news: g }).kind === 'mm');
+  assert.throws(() => parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, news: { beforeMin: 0, afterMin: 0 } }));
+  assert.throws(() => parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, quietOnly: true }), 'trading hours need a window');
+});
+
+test('volume maker trading hours (quietOnly): quotes only inside its windows; the news gate holds around a release', async () => {
+  const r = await rig();
+  // T0 is 08:00 UTC: it trades 08:05-08:30 only.
+  const a = await add(r, { ...MM, quiet: [{ from: '08:05', to: '08:30', zone: 'utc' }], quietOnly: true });
+  const out = await step(r, a.id);
+  assert.equal(r.ex.resting.size, 0, 'outside its hours nothing rests');
+  assert.match(out.statusReason ?? '', /outside your trading hours/);
+  await step(r, a.id, 5 * 60_000);
+  await step(r, a.id, 500);
+  assert.equal(r.ex.resting.size, 2, 'inside them it quotes');
+  // News: a CPI release one minute on, held 2 minutes before to 10 after.
+  r.events = [{ time: clock + 60_000, short: 'CPI', importance: 'high' }];
+  const b = await add(r, { ...MM, news: { beforeMin: 2, afterMin: 10, level: 'high' } });
+  const held = await step(r, b.id);
+  assert.match(held.statusReason ?? '', /CPI .* \(news gate\)/);
+  const back = await step(r, b.id, 12 * 60_000);
+  assert.equal(back.status, 'running');
+});
+
+test('a planned pause: reduce-only over the five minutes before it, only what it holds is quoted; then off the book (owner 2026-11-24)', async () => {
+  const r = await rig();
+  const a = await add(r, { ...MM, quiet: [{ from: '08:07', to: '08:30', zone: 'utc' }] });
+  await step(r, a.id);
+  assert.equal(r.ex.resting.size, 2, 'seven minutes before: both sides');
+  r.ex.fill(r.ex.side('buy')[0]!.clOrdID);
+  await settle();
+  await step(r, a.id, 3 * 60_000);
+  await step(r, a.id, 500);
+  assert.equal(r.ex.side('buy').length, 0, 'nothing that adds');
+  assert.equal(r.ex.side('sell').length, 1, 'what takes the holding off stays');
+  assert.match(r.rt.view(a.id)!.working ?? '', /Reduce only: it pauses at 08:07 UTC \(quiet window\)/);
+  r.ex.fill(r.ex.side('sell')[0]!.clOrdID);
+  await settle();
+  await step(r, a.id, 30_000);
+  assert.equal(r.ex.resting.size, 0, 'flat: nothing is quoted until it pauses');
+  const held = await step(r, a.id, 4 * 60_000);
+  assert.equal(held.statusReason, 'Paused: quiet window 08:07–08:30 UTC.');
+  // News, and the hours it trades in, the same way.
+  const ev = { time: T0 + 10 * 60_000, short: 'CPI', importance: 'high' } as const;
+  const news = { beforeMin: 2, afterMin: 10, level: 'high' } as const;
+  assert.deepEqual(pauseAhead({ news }, [ev], T0 + 3 * 60_000), { at: T0 + 8 * 60_000, why: 'CPI' });
+  assert.equal(pauseAhead({ news }, [ev], T0 + 2 * 60_000 + 30_000), null, 'never more than five minutes ahead');
+  assert.equal(pauseAhead({ quiet: [{ from: '07:00', to: '08:04', zone: 'utc', days: 'all' } as QuietWindow], quietOnly: true }, null, T0)?.why, 'trading hours end');
+});
+
+test('a pause nobody saw coming (spread, flow): reduce-only while it holds, at most five minutes, then off the book', async () => {
+  const r = await rig();
+  const a = await add(r, { ...MM, maxSpreadBps: 2 });
+  await step(r, a.id);
+  r.ex.fill(r.ex.side('buy')[0]!.clOrdID);
+  await settle();
+  r.market.set(60_000, 60_030);
+  await step(r, a.id, 500);
+  await step(r, a.id, 500);
+  assert.equal(r.ex.side('buy').length, 0);
+  assert.equal(r.ex.side('sell').length, 1, 'the holding is still offered');
+  const held = await step(r, a.id, 5 * 60_000);
+  assert.equal(r.ex.resting.size, 0, 'five minutes on: off the book');
+  assert.match(held.statusReason ?? '', /^Held: the spread/);
+  r.market.set(60_000, 60_002);
+  await step(r, a.id, 500);
+  await step(r, a.id, 3_000);
+  assert.ok(r.ex.resting.size > 0, 'quotes again once the spread is back');
+});
+
+test('loss limit margin: what closing the holding costs, never over 5%, nothing when flat or however long it ran', () => {
+  const fee = 0.0004;
+  const small = lossMarginUsd({ limitUsd: 10, heldUsd: 50, feeRate: fee, spreadBps: 1, minuteBps: 2 });
+  assert.ok(Math.abs(small - 50 * 0.00065) < 1e-12, `${small}: 3 cents of a $10 limit`);
+  assert.equal(lossMarginUsd({ limitUsd: 10, heldUsd: 5_000, feeRate: fee, spreadBps: 1, minuteBps: 200 }), 0.5, 'capped at 5%');
+  assert.equal(lossMarginUsd({ limitUsd: 10, heldUsd: 0, feeRate: fee, spreadBps: 50, minuteBps: 200 }), 0, 'flat: the limit itself');
+});
+
+test('volume maker quiet window: pulls its quotes and holds inside it; quotes again when it ends', async () => {
+  const r = await rig();
+  // T0 is 08:00 UTC: the window starts six minutes on (five: reduce-only).
+  const a = await add(r, { ...MM, quiet: [{ from: '08:06', to: '08:30', zone: 'utc' }] });
+  await step(r, a.id);
+  assert.equal(r.ex.resting.size, 2);
+  const held = await step(r, a.id, 6 * 60_000);
+  assert.equal(r.ex.resting.size, 0, 'nothing rests inside the window');
+  assert.equal(held.status, 'waiting');
+  assert.equal(held.statusReason, 'Paused: quiet window 08:06–08:30 UTC.');
+  const placed = r.ex.placed.length;
+  await step(r, a.id, 10 * 60_000);
+  assert.equal(r.ex.placed.length, placed, 'nothing new inside the window');
+  const back = await step(r, a.id, 16 * 60_000);
+  await step(r, a.id, 500);
+  assert.equal(back.status, 'running');
+  assert.equal(r.ex.resting.size, 2, 'quotes again after it');
+});
+
+test('volume maker patient-taker gate: open while it has less than its window of history; pauses while the patient taker is quiet, quotes when it trades', async () => {
+  const r = await rig();
+  const a = await add(r, { ...MM, onStop: 'keep', flowGate: { minUsd: 10_000, windowMs: 60_000, action: 'pause' } });
+  await step(r, a.id);
+  assert.equal(r.ex.resting.size, 2, 'a fresh bot is not paused for lack of history');
+  assert.ok(r.rt.view(a.id)!.working?.includes('Patient-taker gate open'));
+  assert.equal((await r.rt.events(a.id, { limit: 500 })).filter((x) => x.text.startsWith('Patient-taker gate: watching')).length, 1);
+  // Others trade, and the patient taker makes (it was not the taker): neither counts.
+  r.market.print(77, 1);
+  r.market.print(PATIENT_TAKER_ACCOUNT, 1, 60_000, 'sell');
+  (r.market.printCbs[0]!)({ symbol: 'BTC-USD', price: 60_000, qty: 1, buyer: PATIENT_TAKER_ACCOUNT, seller: 9, taker: 'sell', at: Date.now() });
+  const held = await step(r, a.id, 61_000);
+  assert.equal(held.status, 'waiting');
+  assert.equal(r.ex.resting.size, 0, 'its quotes are pulled');
+  assert.match(held.statusReason!, /^Paused: the patient taker traded \$0 here in the last 1 min \(under your \$10k\)\.$/);
+  // It takes $6k: still under; the line follows with no new event.
+  const events = (await r.rt.events(a.id, { limit: 500 })).length;
+  r.market.print(PATIENT_TAKER_ACCOUNT, 0.1);
+  const still = await step(r, a.id, 500);
+  assert.equal(still.statusReason, 'Paused: the patient taker traded $6k here in the last 1 min (under your $10k).');
+  assert.equal(r.ex.resting.size, 0);
+  assert.equal((await r.rt.events(a.id, { limit: 500 })).length, events, 'no event per figure');
+  // Another $6k: $12k over the minute, the gate opens and it quotes again.
+  r.market.print(PATIENT_TAKER_ACCOUNT, 0.1);
+  const open = await step(r, a.id, 500);
+  await step(r, a.id, 500);
+  assert.equal(open.status, 'running');
+  assert.equal(r.ex.resting.size, 2);
+  // A minute on the prints are out of the window: paused again.
+  await step(r, a.id, 61_000);
+  assert.equal(r.ex.resting.size, 0);
+  assert.equal(r.rt.get(a.id)!.status, 'waiting');
+});
+
+test('volume maker patient-taker gate, shrink: quotes half the size while it is quiet, never under SoDEX\'s minimum, full size once it trades', async () => {
+  const r = await rig();
+  const a = await add(r, { ...MM, flowGate: { minUsd: 10_000, windowMs: 60_000, action: 'shrink', shrink: 0.5 } });
+  await step(r, a.id);
+  const full = Number(r.ex.side('buy')[0]!.quantity);
+  assert.equal(full, 0.001);
+  await step(r, a.id, 61_000);
+  await step(r, a.id, 500);
+  assert.equal(r.rt.get(a.id)!.status, 'running', 'shrink keeps quoting');
+  assert.equal(r.ex.resting.size, 2);
+  assert.ok(r.ex.side('buy').every((o) => Number(o.quantity) === full / 2), 'half the size');
+  // The ask at 60,002: $30 floors to 0.00049 there (the step), as the full $60 floored to 0.00099.
+  assert.ok(r.ex.side('sell').every((o) => Number(o.quantity) === 0.00049));
+  assert.match(r.rt.view(a.id)!.working!, /Quoting smaller, \$30 a side: the patient taker traded \$0 here in the last 1 min \(under your \$10k\)/);
+  assert.equal((r.rt.get(a.id)!.spec as { orderUsd: number }).orderUsd, 60, 'the spec stays as signed');
+  r.market.print(PATIENT_TAKER_ACCOUNT, 0.2);
+  await step(r, a.id, 500);
+  await step(r, a.id, 500);
+  assert.ok(r.ex.side('buy').every((o) => Number(o.quantity) === full), 'full size again');
+  assert.ok(!r.rt.view(a.id)!.working?.includes('smaller'));
+
+  const r2 = await rig();
+  const b = await add(r2, { ...MM, flowGate: { minUsd: 10_000, windowMs: 60_000, action: 'shrink', shrink: 0.1 } });
+  await step(r2, b.id);
+  await step(r2, b.id, 61_000);
+  await step(r2, b.id, 500);
+  // $6 is under SoDEX's $10 minimum: the minimum goes out.
+  assert.ok(r2.ex.side('buy').length && r2.ex.side('buy').every((o) => Number(o.quantity) === 0.00017));
+});
+
+test('volume maker update: flowGate and quiet change on a running bot, checked like at the start; null turns them off', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  await r.rt.update(a.id, { quiet: [{ from: '08:00', to: '09:00', zone: 'utc', days: 'all' as const }] });
+  const held = await step(r, a.id, 500);
+  assert.equal(held.status, 'waiting');
+  assert.equal(r.ex.resting.size, 0);
+  await assert.rejects(r.rt.update(a.id, { flowGate: { minUsd: 10, windowMs: 60_000, action: 'pause', shrink: 0.5 } }));
+  await assert.rejects(r.rt.update(a.id, { quiet: [{ from: '08:00', to: '08:00', zone: 'utc', days: 'all' as const }] }));
+  await r.rt.update(a.id, { quiet: null, flowGate: { minUsd: 5_000, windowMs: 120_000, action: 'shrink', shrink: 0.5 } });
+  const s = r.rt.get(a.id)!.spec as { quiet?: unknown; flowGate?: unknown };
+  assert.equal(s.quiet, undefined);
+  assert.deepEqual(s.flowGate, { minUsd: 5_000, windowMs: 120_000, action: 'shrink', shrink: 0.5 });
+  await step(r, a.id, 61_000);
+  await step(r, a.id, 500);
+  assert.equal(r.ex.resting.size, 2, 'quotes again');
+});
+
+test('bot takers: each print a bot made names who took it - the uninformed (1002), the informed (23342), others; its own takes are not counted', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const cb = r.market.printCbs[0]!;
+  cb({ symbol: 'BTC-USD', price: 60_000, qty: 0.001, buyer: 42, seller: PATIENT_TAKER_ACCOUNT, taker: 'sell', at: Date.now() });
+  cb({ symbol: 'BTC-USD', price: 60_002, qty: 0.002, buyer: 23342, seller: 42, taker: 'buy', at: Date.now() });
+  cb({ symbol: 'BTC-USD', price: 60_002, qty: 0.001, buyer: 77, seller: 42, taker: 'buy', at: Date.now() });
+  cb({ symbol: 'BTC-USD', price: 60_002, qty: 0.5, buyer: 42, seller: 9, taker: 'buy', at: Date.now() });
+  cb({ symbol: 'ETH-USD', price: 3_000, qty: 1, buyer: 42, seller: 1002, taker: 'sell', at: Date.now() });
+  const t = r.rt.view(a.id)!.bot!.takers!;
+  assert.ok(Math.abs(t.t1002 - 60) < 1e-6, String(t.t1002));
+  assert.ok(Math.abs(t.t23342 - 120.004) < 1e-6, String(t.t23342));
+  assert.ok(Math.abs(t.other - 60.002) < 1e-6, 'its own take (42 the taker) is not counted');
+});
+
+test('smart margining: what a bot sets aside - a maker its max holding and a quote each side per level, a grid an order per level', () => {
+  assert.equal(botReserveUsd(parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 150 })), 250);
+  assert.equal(botReserveUsd(parseAlgoSpec({ kind: 'mm', maxLossUsd: 1_000_000, symbol: 'BTC-USD', orderUsd: 20, maxInventoryUsd: 100, levels: 3 })), 220);
+  assert.equal(botReserveUsd(parseAlgoSpec({ kind: 'grid', maxLossUsd: 1_000_000, symbol: 'BTC-USD', low: 50_000, high: 70_000, levels: 10, orderUsd: 12 })), 120);
+});
+
+test('smart margining: a copy sets aside its allocation while it can hold positions, nothing stopped or on paper (owner 2026-11-08)', () => {
+  const c = (status: string, allocationUsd: number, paper = false) => ({ status, settings: { allocationUsd, paper } });
+  assert.equal(copyReserveUsd(c('active', 250)), 250);
+  assert.equal(copyReserveUsd(c('paused', 150)), 150, 'paused still holds');
+  assert.equal(copyReserveUsd(c('halted', 90)), 90);
+  assert.equal(copyReserveUsd(c('stopped', 250)), 0);
+  assert.equal(copyReserveUsd(c('active', 250, true)), 0, 'paper');
+  assert.equal(copyReserveUsd(c('active', -5)), 0, 'never negative');
+  // A maker with $60 holding and $20 a side sets aside $100: on a $500 account it fits beside a $400 copy, not a $450 one.
+  const maker = { kind: 'mm', maxLossUsd: 1_000_000, maxInventoryUsd: 60, orderUsd: 20 } as Parameters<typeof botReserveUsd>[0];
+  assert.equal(botReserveUsd(maker), 100);
+  assert.ok(copyReserveUsd(c('active', 400)) + botReserveUsd(maker) <= 500);
+  assert.ok(copyReserveUsd(c('active', 450)) + botReserveUsd(maker) > 500);
+});
+
+/* ------------------------------------------- several bots on one market (owner 2026-11-08) ----- */
+
+const addSeed = (r: Rig, spec: Record<string, unknown>, seed: number) => r.rt.add({ owner: FOLLOWER, accountId: 42, mode: 'hosted', spec: { symbol: 'BTC-USD', ...spec }, seed });
+const ofBot = (r: Rig, id: string, side: 'buy' | 'sell') => r.ex.side(side).filter((x) => x.clOrdID.includes(id.slice(1, 13)));
+
+test('two bots of one wallet on one market: each unwinds only what it bought itself, without the SoDEX flag; a stopping one never takes into the other', async () => {
+  const r = await rig();
+  const a = await addSeed(r, MM, 11);
+  const b = await addSeed(r, MM, 12);
+  assert.notEqual(a.id, b.id);
+  await step(r, a.id);
+  await step(r, b.id);
+  // A buys once; B holds nothing.
+  r.ex.fill(ofBot(r, a.id, 'buy')[0]!.clOrdID);
+  await settle();
+  await step(r, a.id, 4_000);
+  await step(r, b.id);
+  const held = bookInventory(r.rt.get(a.id)!.book!);
+  assert.ok(held > 0);
+  assert.equal(bookInventory(r.rt.get(b.id)!.book!), 0, 'the fill of A is not in the book of B');
+  const asks = ofBot(r, a.id, 'sell');
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0]!.reduceOnly, false, 'sharing its market, it unwinds without the SoDEX reduce-only flag');
+  assert.ok(Number(asks[0]!.quantity) <= held + 1e-12, 'never more than it holds itself');
+  // A stops: after a minute its taker stops one tick short of B's bid (never trading with the wallet's own bot).
+  const bBid = ofBot(r, b.id, 'buy')[0]!;
+  assert.equal(Number(bBid.price), 60_000);
+  await r.rt.cancel(a.id);
+  await settle();
+  await step(r, a.id, 500);
+  await step(r, a.id, 61_000);
+  await step(r, a.id, 500);
+  await step(r, a.id, 500);
+  const takes = r.ex.placed.filter((o) => o.clOrdID.includes(a.id.slice(1, 13)) && o.tif === 'ioc');
+  assert.ok(takes.every((o) => Number(o.price) > 60_000), 'no taker priced into its own other bot');
+  assert.ok(r.ex.resting.has(bBid.clOrdID), 'the bid of B untouched');
+  assert.equal(r.rt.otherBotWall(r.rt.get(a.id)!, 'BTC-USD', 'sell'), 60_000);
+});
+
+test('a position the wallet opened by hand is left alone: SoDEX refusing the reduce-only close makes the bot close only its own holding', async () => {
+  const r = await rig();
+  r.ex.position = -0.01; // the wallet's own short, opened by hand
+  const a = await addSeed(r, MM, 21);
+  await step(r, a.id);
+  r.ex.fill(ofBot(r, a.id, 'buy')[0]!.clOrdID);
+  await settle();
+  const held = bookInventory(r.rt.get(a.id)!.book!);
+  assert.ok(held > 0);
+  const before = r.ex.placed.length;
+  await r.rt.cancel(a.id);
+  await settle();
+  // Its close goes out reduce-only (alone on the market); SoDEX refuses it: the account is short.
+  for (let i = 0; i < 6 && !ofBot(r, a.id, 'sell').length; i++) await step(r, a.id, 1_500);
+  const sent = r.ex.placed.slice(before).filter((o) => o.clOrdID.includes(a.id.slice(1, 13)));
+  assert.ok(sent[0]?.reduceOnly, 'first try with the flag');
+  assert.equal(r.rt.get(a.id)!.k.plainReduce, true, 'a position is there that is not only the holding of the bot');
+  const close = ofBot(r, a.id, 'sell')[0]!;
+  assert.equal(close.reduceOnly, false);
+  assert.ok(Math.abs(Number(close.quantity) - held) < 1e-12, 'exactly what it bought');
+  r.ex.fill(close.clOrdID);
+  await settle();
+  await step(r, a.id, 500);
+  assert.ok(Math.abs(r.ex.position - -0.01) < 1e-12, 'the own short of the wallet is as it was');
+  assert.equal(r.rt.get(a.id)!.status, 'cancelled');
+  const log = (await r.rt.events(a.id, { limit: 500 })).map((e) => e.text).join(' | ');
+  assert.match(log, /unwinds only what it bought or sold itself and leaves the rest of the position alone/);
+});
+
+test('a bot alone on its market whose holding was closed by hand: the reduce-only close is refused, the account reads flat, and it ends instead of opening the other way', async () => {
+  const r = await rig();
+  const a = await addSeed(r, MM, 31);
+  await step(r, a.id);
+  r.ex.fill(ofBot(r, a.id, 'buy')[0]!.clOrdID);
+  await settle();
+  r.ex.position = 0; // closed on SoDEX by hand
+  const before = r.ex.placed.length;
+  await r.rt.cancel(a.id);
+  await settle();
+  for (let i = 0; i < 12 && r.rt.get(a.id)!.status === 'running'; i++) await step(r, a.id, 5_000);
+  const end = r.rt.get(a.id)!;
+  assert.equal(end.status, 'cancelled');
+  assert.match(end.statusReason ?? '', /not there any more/);
+  assert.equal(end.k.plainReduce, undefined, 'never switched to unwinding without the flag');
+  assert.ok(Math.abs(r.ex.position) < 1e-12, 'nothing opened the other way');
+  const closes = r.ex.placed.slice(before).filter((o) => o.clOrdID.includes(a.id.slice(1, 13)));
+  assert.ok(closes.length >= 1 && closes.every((o) => o.reduceOnly && o.side === 'sell'), 'every close went with the flag');
+});
+
+test('trading hours in any time zone (owner 2026-11-08): the own clock of the owner with its daylight saving, half-hour zones exact; unknown zones refused', () => {
+  // 09:00-10:00 Berlin: 08:00 UTC in winter (CET), 07:00 UTC in summer (CEST).
+  const ber: QuietWindow[] = [{ from: '09:00', to: '10:00', zone: 'Europe/Berlin', days: 'all' }];
+  assert.ok(quietWindowAt(ber, Date.UTC(2026, 0, 15, 8, 30)));
+  assert.equal(quietWindowAt(ber, Date.UTC(2026, 0, 15, 7, 30)), null);
+  assert.ok(quietWindowAt(ber, Date.UTC(2026, 6, 15, 7, 30)));
+  assert.equal(quietWindowAt(ber, Date.UTC(2026, 6, 15, 8, 30)), null);
+  // Kolkata is UTC+5:30 all year: 18:00-19:00 there is 12:30-13:30 UTC.
+  const kol: QuietWindow[] = [{ from: '18:00', to: '19:00', zone: 'Asia/Kolkata', days: 'weekdays' }];
+  assert.ok(quietWindowAt(kol, Date.UTC(2026, 0, 15, 12, 45)));
+  assert.equal(quietWindowAt(kol, Date.UTC(2026, 0, 15, 12, 15)), null);
+  assert.equal(quietWindowAt(kol, Date.UTC(2026, 0, 17, 12, 45)), null, 'Saturday there');
+  assert.equal(quietWords(ber[0]!), '09:00–10:00 Berlin');
+  assert.equal(validZone('Europe/Berlin'), true);
+  assert.equal(validZone('new_york'), true);
+  assert.equal(validZone('Mars/Olympus'), false);
+  assert.equal(validZone('../etc'), false);
+  const e = (quiet: unknown) => checkAlgoSpec({ kind: 'mm', symbol: 'BTC-USD', orderUsd: 50, maxInventoryUsd: 200, maxLossUsd: 10, quiet }).errors;
+  assert.equal(e([{ from: '09:00', to: '10:00', zone: 'Asia/Tokyo', days: 'all' as const }])['quiet.0.zone'], undefined);
+  assert.match(e([{ from: '09:00', to: '10:00', zone: 'Mars/Olympus', days: 'all' as const }])['quiet.0.zone'] ?? '', /time zone name such as Europe\/Berlin/);
+});
+
+test('volume maker near the cap (owner 2026-11-08): the adding quote shrinks to what is left to the cap, never past it; under one minimum order it waits', () => {
+  const q = { bid: 60_000, ask: 60_002, at: 0 };
+  const s = { orderUsd: 60, maxInventoryUsd: 180, offsetTicks: 0, skewTicks: 0 };
+  // Long $150 of $180 at 60,000: $30 is left, so the bid is 0.0005 BTC ($30), not a full $60 order.
+  const near = mmQuotes(s, q, MKT, 0.0025, 60_000).find((x) => x.side === 'buy')!;
+  assert.ok(near, 'still quoted');
+  assert.ok(Math.abs(near.quantity - 0.0005) < 1e-12, String(near.quantity));
+  assert.ok(0.0025 * 60_000 + near.quantity * near.price <= 180 + 1e-6, 'never past the cap');
+  // $5 left is under SoDEX's minimum order ($10 here): no bid.
+  assert.equal(mmQuotes(s, q, MKT, (180 - 5) / 60_000, 60_000).some((x) => x.side === 'buy'), false);
+});
+
+test('every setting saves in place (owner 2026-11-08): post-only, the oracle, leverage and a grid range change on a running bot, no restart', async () => {
+  const r = await rig();
+  const a = await addSeed(r, MM, 41);
+  await step(r, a.id);
+  await r.rt.update(a.id, { postOnly: false, leverage: 4 } as never);
+  await settle();
+  await step(r, a.id, 4_000);
+  const b = r.rt.get(a.id)!;
+  assert.equal((b.spec as { postOnly?: false }).postOnly, false);
+  assert.equal(b.spec.leverage, 4);
+  assert.ok(r.ex.placed.slice(-2).every((o) => o.tif === 'gtc'), 'quotes now plain limits');
+  await r.rt.update(a.id, { postOnly: true } as never);
+  assert.equal((r.rt.get(a.id)!.spec as { postOnly?: false }).postOnly, undefined, 'back on: left out of the spec');
+  const g = await addSeed(r, { kind: 'grid', low: 59_000, high: 61_000, levels: 6, orderUsd: 20, maxLossUsd: 100 }, 42);
+  await step(r, g.id);
+  await r.rt.update(g.id, { low: 59_500, high: 60_500, levels: 4 } as never);
+  await settle();
+  await step(r, g.id, 4_000);
+  const gs = r.rt.get(g.id)!;
+  assert.equal((gs.spec as { levels: number }).levels, 4);
+  assert.equal((gs.k.gp as number[]).length, 4);
+  assert.equal(gs.status, 'running');
+});
+
+/* ------------------------------------------- inventory = SoDEX (owner 2026-11-09, KORU) ----- */
+
+test('cancel-vs-fill race: a print naming the bot as maker books the fill at once; the cancel SoDEX answers OrderNotFound is no failure; the late update adds nothing; inventory = SoDEX throughout', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const bid = r.ex.side('buy')[0]!;
+  const q = Number(bid.quantity);
+  // SoDEX fills the bid; its order update is late (a wallet read by REST). Only the public print arrives now.
+  r.ex.resting.delete(bid.clOrdID);
+  r.ex.position += q;
+  // The public print: account 77 sold into our bid, the bot (account 42) bought as the maker.
+  for (const cb of r.market.printCbs) cb({ symbol: 'BTC-USD', price: Number(bid.price), qty: q, buyer: 42, seller: 77, taker: 'sell', at: Date.now() });
+  await settle();
+  const v1 = r.rt.view(a.id)!;
+  assert.ok(Math.abs((v1.bot?.inventory ?? 0) - r.ex.position) < 1e-12, `inventory ${v1.bot?.inventory} = SoDEX ${r.ex.position} right after the print`);
+  // The bot re-prices; a cancel of the filled bid would come back "OrderNotFound" - it is not asked to (filled in full).
+  const cancel = r.ex.cancel.bind(r.ex);
+  let notFound = 0;
+  r.ex.cancel = async (aa, mm, ids) => {
+    if (ids.includes(bid.clOrdID)) { notFound++; throw new Error('SoDEX did not cancel 1 order: order rejected: OrderNotFound'); }
+    return cancel(aa, mm, ids);
+  };
+  await r.rt.pause(a.id); // pulls every quote it thinks rests
+  await settle();
+  assert.equal(notFound, 0, 'a quote the prints filled in full is never cancelled');
+  // The late update: the same cumulative size, booked once.
+  r.market.order({ clOrdID: bid.clOrdID, status: 'FILLED', filledQty: q, filledValue: q * Number(bid.price), maker: true });
+  await settle();
+  const v2 = r.rt.view(a.id)!;
+  assert.ok(Math.abs((v2.bot?.inventory ?? 0) - r.ex.position) < 1e-12, 'no double count from the late update');
+  const errors = (await r.rt.events(a.id, { limit: 500 })).filter((x) => x.kind === 'error');
+  assert.equal(errors.length, 0, errors.map((x) => x.text).join(' | '));
+});
+
+test('update first, print later: the print of a fill the order update booked is not booked again on a new quote at the same price (VIP live 2026-11-10: 7 of 63 fills twice)', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const bid = r.ex.side('buy')[0]!;
+  const q = Number(bid.quantity);
+  const px = Number(bid.price);
+  const filledAt = Date.now() - 100;
+  // SoDEX fills the bid and its order update comes first.
+  r.ex.resting.delete(bid.clOrdID);
+  r.ex.position += q;
+  r.market.order({ clOrdID: bid.clOrdID, status: 'FILLED', filledQty: q, filledValue: q * px, maker: true, at: filledAt });
+  await settle();
+  // The price moves up; the bot quotes again and its new bid is at the filled bid's price.
+  for (let i = 1; i <= 6 && !r.ex.side('buy').some((o) => Number(o.price) === px); i++) {
+    r.market.set(60_000 + i, 60_002 + i);
+    await step(r, a.id, 4_000);
+  }
+  const again = r.ex.side('buy').find((o) => Number(o.price) === px);
+  // The public print of the first fill arrives now (its time: the fill's, before the new quote was placed).
+  for (const cb of r.market.printCbs) cb({ symbol: 'BTC-USD', price: px, qty: q, buyer: 42, seller: 77, taker: 'sell', at: filledAt });
+  await settle();
+  const v = r.rt.view(a.id)!;
+  assert.ok(Math.abs((v.bot?.inventory ?? 0) - r.ex.position) < 1e-12, `inventory ${v.bot?.inventory} = SoDEX ${r.ex.position}`);
+  assert.ok(Math.abs(v.algo.filled - q) < 1e-12, `filled once: ${v.algo.filled} vs ${q}`);
+  assert.ok(again, 'the setup: a new bid at the filled price');
+  assert.equal(r.rt.view(a.id)!.algo.children.find((c) => c.clOrdID === again.clOrdID)?.filled ?? 0, 0, 'the new quote filled nothing');
+  // Even with the print stamped after the new quote (clocks apart): the booked fill claims it.
+  const r2 = await rig();
+  const b = await add(r2, MM);
+  await step(r2, b.id);
+  const bid2 = r2.ex.side('buy')[0]!;
+  r2.ex.resting.delete(bid2.clOrdID);
+  r2.ex.position += q;
+  r2.market.order({ clOrdID: bid2.clOrdID, status: 'FILLED', filledQty: q, filledValue: q * Number(bid2.price), maker: true });
+  await settle();
+  for (let i = 1; i <= 6 && !r2.ex.side('buy').some((o) => o.price === bid2.price); i++) {
+    r2.market.set(60_000 + i, 60_002 + i);
+    await step(r2, b.id, 4_000);
+  }
+  assert.ok(r2.ex.side('buy').some((o) => o.price === bid2.price), 'the setup: a new bid at the filled price');
+  for (const cb of r2.market.printCbs) cb({ symbol: 'BTC-USD', price: Number(bid2.price), qty: q, buyer: 42, seller: 77, taker: 'sell', at: Date.now() + 5_000 });
+  await settle();
+  assert.ok(Math.abs((r2.rt.view(b.id)!.bot?.inventory ?? 0) - r2.ex.position) < 1e-12, 'inventory = SoDEX with the print stamped late');
+});
+
+test('a cancel SoDEX answers "OrderNotFound" is gone, not failed: no error, no retry, settled from SoDEX\'s record', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const ask = r.ex.side('sell')[0]!;
+  const cancel = r.ex.cancel.bind(r.ex);
+  let asked = 0;
+  r.ex.cancel = async (aa, mm, ids) => {
+    if (ids.includes(ask.clOrdID)) { asked++; r.ex.resting.delete(ask.clOrdID); throw new Error('SoDEX did not cancel 1 order: order rejected: OrderNotFound'); }
+    return cancel(aa, mm, ids);
+  };
+  await r.rt.pause(a.id); // pulls every quote: the ask's cancel is answered OrderNotFound
+  await settle();
+  await step(r, a.id, 4_000);
+  await step(r, a.id, 4_000);
+  await step(r, a.id, 4_000);
+  assert.equal(asked, 1, 'asked once, never retried');
+  const events = await r.rt.events(a.id, { limit: 500 });
+  assert.equal(events.filter((x) => x.kind === 'error').length, 0, 'no "Cancel failed"');
+  assert.ok(events.some((x) => x.kind === 'info' && /already filled or cancelled/.test(x.text)), 'said, not hidden');
+  assert.ok(Math.abs((r.rt.view(a.id)!.bot?.inventory ?? 0) - r.ex.position) < 1e-12);
+});
+
+/* ------------------------------------------------ zero errors of ours, and the Watchdog (owner 2026-11-09) ----- */
+
+test('refusals a bot handles itself are not errors in its activity; the Watchdog counts them; a margin refusal is info', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const [bid, ask] = [r.ex.side('buy')[0]!, r.ex.side('sell')[0]!];
+  // The price moved under a post-only quote (842 of these were "errors" on production), and a rate limit.
+  r.ex.resting.delete(bid.clOrdID);
+  r.market.order({ clOrdID: bid.clOrdID, status: 'REJECTED', reason: 'PostOnly' });
+  r.ex.resting.delete(ask.clOrdID);
+  r.market.order({ clOrdID: ask.clOrdID, status: 'REJECTED', reason: 'too many requests (429)' });
+  await settle();
+  let events = await r.rt.events(a.id, { limit: 500 });
+  assert.equal(events.filter((x) => x.kind === 'error').length, 0, events.filter((x) => x.kind === 'error').map((x) => x.text).join(' | '));
+  // Not hidden either (owner 2026-11-09): each is an info line saying what happened and what the bot did.
+  assert.ok(events.some((x) => x.kind === 'info' && /post-only/.test(x.text)), 'the post-only refusal is said');
+  assert.ok(events.some((x) => x.kind === 'info' && /slow down/.test(x.text)), 'the rate limit is said');
+  const h = r.rt.view(a.id)!.bot!.health!;
+  const ref = h.checks.find((c) => c.id === 'refusals')!;
+  assert.equal(ref.state, 'ok');
+  assert.match(ref.value, /^2 handled$/);
+  // Not enough margin: the user can act on it - an info line, not an error.
+  await step(r, a.id, 4_000);
+  const b2 = r.ex.side('buy')[0];
+  if (b2) {
+    r.ex.resting.delete(b2.clOrdID);
+    r.market.order({ clOrdID: b2.clOrdID, status: 'REJECTED', reason: 'insufficient margin' });
+    await settle();
+    events = await r.rt.events(a.id, { limit: 500 });
+    assert.equal(events.filter((x) => x.kind === 'error').length, 0);
+    assert.ok(events.some((x) => x.kind === 'info' && /not enough free margin/.test(x.text)));
+  }
+});
+
+test('Watchdog: a running bot reports its loop, the service, the SoDEX price, the oracle (off for a book maker), orders, holding, key, refusals and quoting', async () => {
+  const r = await rig();
+  const a = await add(r, MM);
+  await step(r, a.id);
+  const h = r.rt.view(a.id)!.bot!.health!;
+  const by = Object.fromEntries(h.checks.map((c) => [c.id, c]));
+  for (const id of ['loop', 'service', 'book', 'oracle', 'orders', 'position', 'key', 'refusals', 'hold']) assert.ok(by[id], `check ${id}`);
+  assert.equal(by.loop!.state, 'ok');
+  assert.equal(by.oracle!.state, 'off', 'a book maker uses no oracle');
+  assert.equal(by.book!.state, 'ok');
+  assert.equal(by.service!.state, 'ok');
+  // The brake: said as it is.
+  r.brake = 'Updating the executor';
+  assert.equal(r.rt.view(a.id)!.bot!.health!.checks.find((c) => c.id === 'service')!.state, 'warn');
+  r.brake = null;
+  // Stopped: nothing to watch.
+  await r.rt.cancel(a.id, { now: true });
+  await settle();
+  const hs = r.rt.view(a.id)!.bot!.health!;
+  assert.deepEqual(hs.checks.map((c) => c.state), ['off']);
+});
+
+test('calm gate on a lively market (owner 2026-11-09, HYPE: no order in an hour): the limit rises to the market\'s usual minute, so it quotes in its calmer minutes; the wait is said and shown', async () => {
+  const ref = new FakeRef();
+  const r = await rig(ref);
+  const a = await add(r, { ...MM, ref: 'binance', chaseTicks: 40, stillBps: 5, stillMs: 60_000 });
+  // Seven minutes of a market that moves ~3 bp every second (a 60 s path of ~180 bp, far over 5 bp).
+  let px = 60_000.5;
+  let placedEarly = 0;
+  for (let i = 0; i < 420; i++) {
+    px += (i % 2 ? 18 : -18);
+    ref.tick(px, px + 1);
+    clockTick(1_000);
+    await step(r, a.id);
+    if (i === 100) placedEarly = r.ex.placed.length;
+  }
+  assert.equal(placedEarly, 0, 'under the bot\'s own 5 bp it waits while the market\'s usual minute is not known yet');
+  const ev = await r.rt.events(a.id, { limit: 500 });
+  assert.ok(ev.some((x) => x.kind === 'info' && /Waiting for a calm market/.test(x.text)), 'the wait is said, not silent');
+  // Then the market calms below its own usual minute: it quotes.
+  for (let i = 0; i < 70; i++) {
+    px += (i % 2 ? 6 : -6);
+    ref.tick(px, px + 1);
+    clockTick(1_000);
+    await step(r, a.id);
+  }
+  assert.ok(r.ex.placed.length > 0, 'quotes once the market is calmer than its usual minute');
+});
+
+test('a stop that leaves less than SoDEX\'s minimum (owner 2026-11-09, 1.51 USDC): the rest is said and kept on the bot; "Close the rest" tops it up and closes it all', async () => {
+  const r = await rig();
+  const a = await add(r, { ...MM, onStop: 'close' });
+  await step(r, a.id);
+  const bid = r.ex.side('buy')[0]!;
+  r.ex.fill(bid.clOrdID, 0.00005); // $3 held: under the $10 minimum order
+  await settle();
+  await r.rt.cancel(a.id, { now: true, close: true });
+  await settle();
+  for (let i = 0; i < 3; i++) await step(r, a.id, 1_000);
+  const ended = r.rt.view(a.id)!;
+  assert.ok(FINAL_STATUSES.has(ended.algo.status), 'ended');
+  const lo = ended.bot!.leftover!;
+  assert.ok(lo, 'the leftover is kept on the bot');
+  assert.equal(lo.side, 'long');
+  assert.ok(Math.abs(lo.qty - 0.00005) < 1e-12);
+  assert.ok(lo.usd < lo.minUsd);
+  const ev = await r.rt.events(a.id, { limit: 500 });
+  assert.ok(ev.some((x) => /is left on SoDEX: under its minimum order/.test(x.text)), 'said in its log');
+  assert.ok(Math.abs(r.ex.position - 0.00005) < 1e-12, 'SoDEX still holds it');
+  // Close the rest: a top-up on the same side, then all of it.
+  await r.rt.closeRest(a.id);
+  for (let i = 0; i < 6; i++) await step(r, a.id, 1_000);
+  assert.ok(Math.abs(r.ex.position) < 1e-12, `flat on SoDEX (${r.ex.position})`);
+  const done = r.rt.view(a.id)!;
+  assert.ok(FINAL_STATUSES.has(done.algo.status), 'ended again');
+  assert.equal(done.bot!.leftover, undefined);
+  const last = r.ex.placed.slice(-2);
+  assert.deepEqual(last.map((o) => [o.side, o.tif, !!o.reduceOnly]), [['buy', 'ioc', false], ['sell', 'ioc', true]], 'a top-up on the same side, then one reduce-only close of all');
+  assert.ok(Math.abs(Number(last[1]!.quantity) - (0.00005 + Number(last[0]!.quantity))) < 1e-9, 'the close is the whole position');
+});
+
+test('grid direction: a long grid starts with buys only and never sells what it does not hold; a short grid the mirror', () => {
+  const prices = [90, 95, 100, 105, 110];
+  assert.deepEqual(gridStart(prices, 100), ['buy', 'buy', null, 'sell', 'sell']);
+  assert.deepEqual(gridStart(prices, 100, 'long'), ['buy', 'buy', null, null, null]);
+  assert.deepEqual(gridStart(prices, 100, 'short'), [null, null, null, 'sell', 'sell']);
+  // a long grid's buy at 95 puts a sell at 100; that sell filling puts the buy back at 95
+  const afterBuy = gridAfterFill(gridStart(prices, 100, 'long'), 1, 'buy');
+  assert.deepEqual(afterBuy, ['buy', null, 'sell', null, null]);
+  assert.deepEqual(gridAfterFill(afterBuy, 2, 'sell'), ['buy', 'buy', null, null, null]);
+  // the spec keeps a neutral grid as it was (no field) and validates the others
+  const base = { kind: 'grid', symbol: 'BTC-USD', paper: true, low: 90, high: 110, levels: 5, orderUsd: 20 };
+  const n = parseAlgoSpec(base) as { direction?: string };
+  assert.equal(n.direction, undefined);
+  assert.equal((parseAlgoSpec({ ...base, direction: 'long' }) as { direction?: string }).direction, 'long');
+  assert.throws(() => parseAlgoSpec({ ...base, direction: 'sideways' }));
+  // take-profit: optional, positive, absent when unset
+  assert.equal((parseAlgoSpec(base) as { takeProfitUsd?: number }).takeProfitUsd, undefined);
+  assert.equal((parseAlgoSpec({ ...base, takeProfitUsd: 25 }) as { takeProfitUsd?: number }).takeProfitUsd, 25);
 });
 
 test('Binance-led maker: pickier to send than to keep - placeBps and calmBps hold new quotes back; what rests stays until pullBps', async () => {

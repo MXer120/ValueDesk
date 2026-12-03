@@ -15,14 +15,17 @@ import { VenueLogo } from '../components/VenueLogo';
 import { LB_VENUES } from '../components/leaderboard/lbState';
 import { LS_WATCHLIST, readList, readTraderRefs, traderKey, writeList, type TraderRef } from '../components/palette/model';
 import { DASH, fmtUsd, shortAddr } from '../format';
-import { useAsync } from '../hooks';
+import { useAsync, useMediaQuery } from '../hooks';
 import { setTheme, useTheme, type Theme } from '../theme';
 import { VENUE_LABEL, vsApi, type TraderRow, type Venue } from '../vsApi';
 import { USERNAME_MAX } from '@sign/profiles/claim';
+import { track } from '../analytics/usage';
 import { WATCHLIST_EVENT, stepsOf, writeProgress, type Step } from './model';
 import { NameHint, useNameCheck } from './ProfileAccount';
 import { ProfileError, setFirstUsername, useUsername } from './profile';
-import { REFERRAL_CODE, REFERRAL_URL, useReferral } from './referral';
+import { referralUrl, useReferral } from './referral';
+import { useSodexCode } from '../invites/invites';
+import { markOffered } from './referralRules';
 
 /* ------------------------------------------------------------------ the frame ----- */
 
@@ -38,6 +41,20 @@ export function Onboarding({ startAt, offerReferral, address, onEnd }: {
   const [index, setIndex] = useState(() => Math.max(0, startAt ? steps.indexOf(startAt) : 0));
   const step = steps[index]!;
   const root = useRef<HTMLDivElement>(null);
+
+  /*
+   * How many first signups get through it (admin Analytics, "The welcome flow"). Opened from the Dev panel
+   * (startAt null) is not a signup and is not counted. Like every event, only sent after analytics consent.
+   */
+  const counted = startAt !== null;
+  useEffect(() => {
+    if (counted) track('onboarding.open', { step: steps[index]!, steps: steps.length, resumed: index > 0 });
+    // Once per opening.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (counted) track('onboarding.step', { step, n: index + 1 });
+  }, [counted, step, index]);
 
   useEffect(() => {
     writeProgress(address, { step, closed: false });
@@ -58,9 +75,16 @@ export function Onboarding({ startAt, offerReferral, address, onEnd }: {
   }, []);
 
   const next = useCallback(() => {
-    if (index >= steps.length - 1) onEnd(true);
-    else setIndex(index + 1);
-  }, [index, steps.length, onEnd]);
+    if (index >= steps.length - 1) {
+      if (counted) track('onboarding.done', { steps: steps.length });
+      onEnd(true);
+    } else setIndex(index + 1);
+  }, [index, steps.length, onEnd, counted]);
+  /* Every step here is optional (the terms are signed before the flow opens): Skip ends it from any step. */
+  const skip = () => {
+    if (counted) track('onboarding.skip', { step, n: index + 1 });
+    onEnd(false);
+  };
   const back = index > 0 ? () => setIndex(index - 1) : null;
 
   /* The next feature's pictures are in by the time it is asked for. */
@@ -79,9 +103,7 @@ export function Onboarding({ startAt, offerReferral, address, onEnd }: {
             {steps.map((s, i) => <li key={s} className={i < index ? 'is-done' : i === index ? 'is-on' : ''} />)}
           </ol>
         )}
-        <div className="onb__trail">
-          <button type="button" className="onb__skip" onClick={() => onEnd(false)}>Skip</button>
-        </div>
+        <div className="onb__trail" />
       </header>
       <main className="onb__main">
         <div key={step} className="onb__view">
@@ -93,6 +115,7 @@ export function Onboarding({ startAt, offerReferral, address, onEnd }: {
           {step === 'theme' && <ThemeStep onNext={next} />}
         </div>
       </main>
+      <button type="button" className="onb__skip" onClick={skip}>Skip</button>
     </div>
   );
 }
@@ -175,23 +198,27 @@ function UsernameStep({ address, onDone }: { address: string; onDone: () => void
 /* --------------------------------------------------------- the SoDEX referral code ----- */
 
 function ReferralStep({ address, onNext }: { address: string; onNext: () => void }) {
-  const state = useReferral(address);
+  // The code of the referral link this wallet came with, else ours (invites.ts useSodexCode).
+  const { code, theirs } = useSodexCode(address);
+  const state = useReferral(address, code);
+  // The first signup's step is the offer: the popup rests for this wallet after it (referralOffer.ts).
+  useEffect(() => { markOffered(address); }, [address]);
   const [opened, setOpened] = useState(false);
   const joined = state === 'bound' || state === 'pending';
   return (
     <div className="onb-narrow">
-      <Head title={joined ? 'Code applied' : 'Use our SoDEX code'} line={joined ? `Your wallet is on ${REFERRAL_CODE}.` : 'ValueDesk\'s referral code on SoDEX, for wallets without one.'} />
+      <Head title={joined ? 'Code applied' : theirs ? "Use your inviter's SoDEX code" : 'Use our SoDEX code'} line={joined ? `Your wallet is on ${code}.` : theirs ? 'The code of the link you came with, on SoDEX.' : 'ValueDesk\'s referral code on SoDEX, for wallets without one.'} />
       <div className={`onb-code${joined ? ' is-on' : ''}`}>
         <i aria-hidden="true">{joined && <CheckIcon />}</i>
-        <b>{REFERRAL_CODE}</b>
+        <b>{code}</b>
       </div>
       {joined ? (
         <button type="button" className="fx-cta fx-cta--lg" onClick={onNext} data-onb-first>Continue</button>
       ) : (
         <>
-          <a className="fx-cta fx-cta--lg onb-code__go" href={REFERRAL_URL} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)} data-onb-first>{opened ? 'Open SoDEX again' : 'Apply on SoDEX'}</a>
+          <a className="fx-cta fx-cta--lg onb-code__go" href={referralUrl(code)} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)} data-onb-first>{opened ? 'Open SoDEX again' : 'Apply on SoDEX'}</a>
           <button type="button" className="onb-later" onClick={onNext}>{opened ? 'Continue' : 'Not now'}</button>
-          <p className="onb-foot">{opened ? 'Confirm with your wallet in the SoDEX tab. This page updates when you come back.' : 'SoDEX opens in a new tab and you confirm with your wallet. SoDEX rewards ValueDesk for wallets that use it. No funds move.'}</p>
+          <p className="onb-foot">{opened ? 'Confirm with your wallet in the SoDEX tab. This page updates when you come back.' : `SoDEX opens in a new tab and you confirm with your wallet. SoDEX rewards ${theirs ? 'your inviter' : 'ValueDesk'} for wallets that use it. No funds move.`}</p>
         </>
       )}
     </div>
@@ -332,18 +359,36 @@ const FEATURES: Record<FeatureId, { title: string; line: string; alt: { main: st
 
 const picture = (id: string, part: 'main' | 'back' | 'front', theme: Theme): string => `/onboarding/${id}-${part}-${theme}.webp`;
 
-/* Each picture is fetched once, the first time the flow comes near it. */
+/*
+ * THE MAIN PICTURE AT THE WIDTH IT IS DRAWN (phone pass, 2026-11-18). It is 74% of a stage of at most 1440 px, and on
+ * a phone 170% of the stage (onboarding.css): a 1200 px copy (tools/capture-onboarding.mjs) covers a desktop at 1x
+ * and a phone at 2x, the 1680 px file the rest. `sizes` says those widths, so the browser takes the copy only where
+ * it has at least one image pixel per screen pixel - nothing drawn gets softer.
+ */
+const MAIN_SIZES = '(max-width: 760px) calc(170vw - 54px), min(1066px, 74vw)';
+const mainSrcSet = (id: string, theme: Theme): string =>
+  `/onboarding/${id}-main-${theme}-1200.webp 1200w, ${picture(id, 'main', theme)} 1680w`;
+/** The phone layout (onboarding.css @media max-width 760px) hides the back picture: it is neither drawn nor fetched there. */
+const PHONE_STAGE = '(max-width: 760px)';
+const phoneStage = (): boolean => typeof window.matchMedia === 'function' && window.matchMedia(PHONE_STAGE).matches;
+
+/* Each picture is fetched once, the first time the flow comes near it - the main one at the width this screen takes. */
 const preloaded = new Set<string>();
 function preloadAround(step: Step): void {
   const order: FeatureId[] = ['copy', 'heatmap', 'flow'];
   const want = step === 'traders' ? order.slice(0, 1) : step === 'copy' ? order.slice(1, 2) : step === 'heatmap' ? order.slice(2) : [];
   const theme: Theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  const parts = phoneStage() ? (['main', 'front'] as const) : (['main', 'back', 'front'] as const);
   for (const id of want) {
-    for (const part of ['main', 'back', 'front'] as const) {
+    for (const part of parts) {
       const src = picture(id, part, theme);
       if (preloaded.has(src)) continue;
       preloaded.add(src);
       const img = new Image();
+      if (part === 'main') {
+        img.sizes = MAIN_SIZES;
+        img.srcset = mainSrcSet(id, theme);
+      }
       img.src = src;
     }
   }
@@ -352,13 +397,14 @@ function preloadAround(step: Step): void {
 function FeatureStep({ feature, onNext }: { feature: FeatureId; onNext: () => void }) {
   const f = FEATURES[feature];
   const theme = useTheme();
+  const phone = useMediaQuery(PHONE_STAGE);
   return (
     <div className="onb-feature">
       <Head title={f.title} line={f.line} />
       <button type="button" className="onb-go" onClick={onNext}>Continue</button>
       <div className={`onb-stage onb-stage--${feature}`}>
-        <img className="onb-stage__back" src={picture(feature, 'back', theme)} alt={f.alt.back} />
-        <img className="onb-stage__main" src={picture(feature, 'main', theme)} alt={f.alt.main} />
+        {!phone && <img className="onb-stage__back" src={picture(feature, 'back', theme)} alt={f.alt.back} />}
+        <img className="onb-stage__main" src={picture(feature, 'main', theme)} srcSet={mainSrcSet(feature, theme)} sizes={MAIN_SIZES} alt={f.alt.main} />
         <img className="onb-stage__front" src={picture(feature, 'front', theme)} alt={f.alt.front} />
       </div>
     </div>

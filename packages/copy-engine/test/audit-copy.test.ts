@@ -195,12 +195,16 @@ test('coverage policy: US, its territories and sanctioned countries are blocked,
   assert.equal(regionPolicy('DE', 'US').allowed, false);
   assert.equal(regionPolicy('US', 'DE').allowed, false);
   assert.equal(regionPolicy(null).allowed, false);
-  assert.equal(regionPolicy('SG', 'DE').maxLeverage, 2);
-  assert.equal(effectiveLeverage(20, regionPolicy('FR'), 50), 2);
+  // No regional leverage cap since 2026-11-10: the follower's own cap (and the market's) only.
+  assert.equal(regionPolicy('SG', 'DE').maxLeverage, null);
+  assert.equal(effectiveLeverage(20, regionPolicy('FR'), 50), 20);
 });
 
-test('BUG policy: the EU outermost regions (Reunion, Guadeloupe, Martinique, French Guiana, Mayotte, Saint-Martin) and Aland are EU territory but get no 2x cap', () => {
-  for (const c of ['RE', 'GP', 'MQ', 'GF', 'YT', 'MF', 'AX']) assert.equal(regionPolicy(c).maxLeverage, 2, `${c} is in the EU`);
+test('policy: the EU outermost regions (Reunion, Guadeloupe, Martinique, French Guiana, Mayotte, Saint-Martin) and Aland are EU territory (eea), with no leverage cap since 2026-11-10', () => {
+  for (const c of ['RE', 'GP', 'MQ', 'GF', 'YT', 'MF', 'AX']) {
+    assert.equal(regionPolicy(c).region, 'eea', `${c} is in the EU`);
+    assert.equal(regionPolicy(c).maxLeverage, null, c);
+  }
 });
 
 test('coverage policy: the copy fee ladder steps at its thresholds; unknown volume pays the highest', () => {
@@ -337,7 +341,7 @@ async function ready(): Promise<void> {
 }
 
 /** A live sink that records what it is asked to do. */
-function recordingSink(o: { rejectReduce?: boolean; leverageFailsOnce?: boolean } = {}) {
+function recordingSink(o: { rejectReduce?: boolean; leverageFailsOnce?: boolean; modeLocked?: boolean } = {}) {
   const placed: Intent[][] = [];
   const stops: string[] = [];
   const cancels: string[] = [];
@@ -351,6 +355,7 @@ function recordingSink(o: { rejectReduce?: boolean; leverageFailsOnce?: boolean 
     async setLeverage() {
       leverageCalls++;
       if (o.leverageFailsOnce && leverageCalls === 1) throw new Error('SoDEX did not answer');
+      if (o.modeLocked) throw new Error('internal error: cannot update margin mode with open positions');
     },
     async placeStop(_a, _m, st) {
       stops.push(st.clOrdID);
@@ -601,6 +606,22 @@ test('BUG runtime (live): a failed leverage change is remembered as done and nev
     leaderBuys('1');
     assert.ok(await until(() => rec.placed.length === 2));
     assert.ok(rec.leverage() >= 2, `setLeverage was tried ${rec.leverage()} time(s); the first failed and the copy kept opening at the account's leverage`);
+  } finally {
+    await rt.stop();
+  }
+});
+
+test('BUG live 2026-11-09 04:46: a follower holding the market in another margin mode - the copy opens in that mode instead of skipping it', async () => {
+  const w = world();
+  const rec = recordingSink({ modeLocked: true });
+  const { rt } = runtime(w, () => rec.sink);
+  await rt.start();
+  try {
+    await rt.add(sub({}, { id: 'mode' }));
+    await ready();
+    leaderBuys('1');
+    assert.ok(await until(() => rec.placed.length === 1), 'the order went out in the mode SoDEX kept');
+    assert.equal(rec.leverage(), 1, 'asked once, not retried against a refusal that cannot change');
   } finally {
     await rt.stop();
   }

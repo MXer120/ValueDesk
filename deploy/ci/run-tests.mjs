@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 // Every type check and every offline test suite of the repository, one after another.
-// The one gate in front of a deploy: GitHub Actions runs it on every push and pull
-// request (.github/workflows/ci.yml), Vercel runs it before it builds production
-// (deploy/vercel/build.sh), and deploy/release/release-server.sh runs it (or checks
-// that CI passed for the tag) before a server release.
+// The one gate in front of a deploy: deploy/release/test-gate.sh runs it on the tag, on the machine that ships
+// (no GitHub Actions since 2026-11-24).
 //
 //   node deploy/ci/run-tests.mjs                 everything; exit 0 only when all passed
 //   node deploy/ci/run-tests.mjs --list          the suites it found, run none
@@ -52,7 +50,7 @@ for (const a of argv) {
   }
 }
 if (opt('help')) {
-  console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 15).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 13).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   process.exit(0);
 }
 const words = (v) => (typeof v === 'string' ? v.split(',').map((w) => w.trim()).filter(Boolean) : []);
@@ -205,6 +203,7 @@ async function runSuite(s) {
     } else {
       const args = [
         ...(s.tsx ? ['--import', 'tsx'] : []),
+        ...(process.platform === 'win32' ? ['--import', new URL('./windows-rm.mjs', import.meta.url).href] : []),
         '--disable-warning=ExperimentalWarning',
         '--test',
         '--test-reporter=spec',
@@ -254,10 +253,14 @@ if (isMain) {
   console.log(`run-tests: ${suites.length} suites, ${JOBS} at a time; logs in deploy/.out/ci/`);
   const t0 = Date.now();
   const results = new Array(suites.length);
+  // The deploy suite drives real shell scripts (fake ssh, openssl, temporary homes): beside another suite on the laptop
+  // 20 of its 149 failed (the test gate's --jobs=2, 2026-11-09), alone all passed. It runs last, by itself.
+  const alone = new Set(suites.map((s, i) => (s.id.startsWith('deploy') ? i : -1)).filter((i) => i >= 0));
+  const order = [...suites.keys()].filter((i) => !alone.has(i));
   let next = 0;
   const worker = async () => {
-    while (next < suites.length) {
-      const i = next++;
+    while (next < order.length) {
+      const i = order[next++];
       const r = await runSuite(suites[i]);
       results[i] = r;
       console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.id.padEnd(24)} ${fmt(r.ms).padStart(10)}  ${r.detail}`);
@@ -270,7 +273,11 @@ if (isMain) {
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(JOBS, suites.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(JOBS, Math.max(1, order.length)) }, worker));
+  order.length = 0;
+  order.push(...alone);
+  next = 0;
+  await worker();
   const failed = results.filter((r) => !r.ok);
   const total = Date.now() - t0;
   console.log(`run-tests: ${failed.length ? 'FAILED' : 'all passed'} - ${results.length - failed.length} of ${results.length} suites passed in ${fmt(total)}${failed.length ? `; failed: ${failed.map((r) => r.id).join(', ')}` : ''}`);

@@ -17,16 +17,9 @@
  * never yours, and the order and transfer controls key off exactly that flag.
  * There is no path from this page to a signed request.
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Dashboard } from './Dashboard';
-import { PORTFOLIO_DASHBOARD } from './layout';
-import {
-  PORTFOLIO_PANELS, usePortfolioContext, type PortfolioContext, type PortfolioProps,
-} from '../components/Portfolio';
-import { SCAN_ACCOUNT_PANEL, SCAN_PANELS } from '../components/ScanPanels';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { usePortfolioContext, type PortfolioContext, type PortfolioProps } from '../components/Portfolio';
 import { SCAN_VENUES, type Venue } from '../vsApi';
-import { ScanHeader } from '../components/scan/ScanHeader';
-import { HL_SCAN_PANELS, type HlScanContext } from '../components/scan/HlPanels';
 import { useHlState } from '../components/scan/HlCards';
 import { analyticsSuspectNote, chartValueIsPnl } from '../components/scan/hlModel';
 import { useVsTrader, type Presence } from '../components/scan/useVs';
@@ -38,6 +31,21 @@ import { ScanVenueCard } from '../components/scan/ScanVenueCard';
 import { VenueLogo } from '../components/VenueLogo';
 import '../components/scan/scan.css';
 import { resolveTarget } from './scanAliases';
+import { PortfolioWallet } from '../components/portfolio/wallet/Wallet';
+import { VenueWallet } from '../components/scan/VenueWallet';
+import { ScanStart, ScanWho } from '../components/scan/ScanTop';
+import { ScanSearch } from '../components/scan/versions/parts';
+import { bestVenue } from '../components/scan/versions/model';
+import { absent, cardFromProfile, unknownCard } from '../components/scan/addressVenues';
+import { pushRecent } from '../components/scan/tracked';
+import { scanShare } from '../components/share/shareData';
+import type { VsRead } from '../components/scan/useVs';
+import type { TraderProfile } from '../vsApi';
+import { Button } from '../components/bots/kit/kit';
+import { VENUE_LABEL } from '../vsApi';
+import { openPath } from '../nav';
+import { pathForTab, type Tab } from '../router';
+import type { Eip1193Provider } from '../wallet';
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
@@ -74,8 +82,75 @@ export interface ScanContext extends PortfolioContext {
   scanError: string | null;
 }
 
-export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address: string | null }) {
+/*
+ * VERSIONS, LOCALHOST ONLY (owner 2026-11-26: "localhost only with multiple versions and the switch ... completely
+ * redesign the scan page ... Do not delete the original keep it in the switch"). A pill at the foot of the page picks
+ * the version (kept in this browser); the new ones are components/scan/versions/, loaded only on localhost. A build
+ * has neither the pill nor their code (`DEV` is false there, so the import below is dropped) and shows the original.
+ */
+const DEV = import.meta.env.DEV;
+const VERSION_KEY = 'vs.dev.scan.version';
+const ScanVersions = DEV ? lazy(() => import('../components/scan/versions/ScanVersions')) : null;
+// The pill's own look, also while the original is on screen (the versions' stylesheet comes with their chunk).
+if (DEV) void import('../components/scan/versions/switch.css');
+// 'Scan' is the page in the Portfolio's layout (owner 2026-11-27); the others are the earlier localhost drafts.
+const VERSION_NAMES = ['Scan', 'Profile', 'Venues', 'Desk'] as const;
+
+function storedVersion(): number {
+  if (!DEV) return 0;
+  try {
+    const n = Number(localStorage.getItem(VERSION_KEY));
+    return Number.isInteger(n) && n >= 0 && n < VERSION_NAMES.length ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Where Scan's links go (App passes the app's own; the Copy page's window falls back to plain navigation). */
+export interface ScanLinks {
+  provider?: Eip1193Provider | null;
+  onOpenMarket?: (symbol: string, engine: 'spot' | 'perps') => void;
+  onOpenTab?: (tab: Tab) => void;
+}
+
+export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address: string | null } & ScanLinks) {
+  const [version, setVersion] = useState(storedVersion);
+  if (!DEV || !ScanVersions) return <ScanOriginal {...props} />;
+  const choose = (n: number) => {
+    setVersion(n);
+    try { localStorage.setItem(VERSION_KEY, String(n)); } catch { /* this tab only */ }
+  };
+  return (
+    <>
+      {version === 0 ? <ScanOriginal {...props} /> : (
+        <Suspense fallback={null}><ScanVersions version={version} props={props} /></Suspense>
+      )}
+      <nav className="rf-switch sx-switch" aria-label="Scan page versions" data-no-i18n="">
+        {VERSION_NAMES.map((name, i) => (
+          <button key={name} type="button" aria-pressed={version === i} className={version === i ? 'is-on' : ''} onClick={() => choose(i)}>
+            <b>{i === 0 ? 'S' : i}</b><span>{name}</span>
+          </button>
+        ))}
+      </nav>
+    </>
+  );
+}
+
+/** Scan inside another page (the Copy page's trader popup, owner 2026-11-27): this wallet and venue to start with, and
+ * the browser's address bar left alone (no pushState, no popstate, no `?find=`). */
+export interface ScanEmbedTarget { address: string; venue: Venue }
+
+/** The Scan page for one wallet, inside another page (copy/TraderPeek.tsx). */
+export function ScanEmbed(props: Omit<PortfolioProps, 'address'> & { address: string | null; embed: ScanEmbedTarget } & ScanLinks) {
+  return <ScanOriginal {...props} key={`${props.embed.venue}:${props.embed.address}`} />;
+}
+
+function ScanOriginal(props: Omit<PortfolioProps, 'address'> & { address: string | null; embed?: ScanEmbedTarget } & ScanLinks) {
   const connected = props.address;
+  const embed = props.embed ?? null;
+  // Embedded, the page keeps its state to itself: the host page owns the URL.
+  const push = (url: string) => { if (!embed) window.history.pushState(null, '', url); };
+  const replace = (url: string) => { if (!embed) window.history.replaceState(null, '', url); };
 
   /*
    * The scanned address lives in the URL, so a scan is a link you can send.
@@ -83,6 +158,7 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
    * anyone already saved working.
    */
   const [scanned, setScanned] = useState<string | null>(() => {
+    if (embed) return ADDRESS_RE.test(embed.address) ? embed.address : null;
     const q = new URLSearchParams(window.location.search).get('address');
     return q && ADDRESS_RE.test(q) ? q : null;
   });
@@ -91,7 +167,7 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
   /* Set when the address is on more than one venue (or a venue couldn't be
      checked). Nothing is pushed until a row is picked. */
   const [choice, setChoice] = useState<{ address: string; cards: VenueCard[] } | null>(null);
-  const [venue, setVenue] = useState<Venue>(venueFromUrl);
+  const [venue, setVenue] = useState<Venue>(() => (embed ? embed.venue : venueFromUrl()));
   /* Read by the callbacks below without re-creating them on every switch. */
   const venueRef = useRef(venue);
   venueRef.current = venue;
@@ -100,6 +176,7 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
   const scanSeq = useRef(0);
 
   useEffect(() => {
+    if (embed) return;
     const onPop = () => {
       const q = new URLSearchParams(window.location.search).get('address');
       setScanned(q && ADDRESS_RE.test(q) ? q : null);
@@ -110,7 +187,7 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, []);
+  }, [embed]);
 
   const commitScan = useCallback((addr: string, v: Venue) => {
     setChoice(null);
@@ -118,22 +195,22 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
     setScanError(null);
     setScanned(addr);
     setVenue(v);
-    window.history.pushState(null, '', scanUrl(addr, v));
-  }, []);
+    push(scanUrl(addr, v));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onScan = useCallback((input: string) => {
     const t = input.trim();
     const seq = ++scanSeq.current;
     if (ADDRESS_RE.test(t) || resolveTarget(t)) {
       // The overview is a link too (`?find=`): the leaderboard opens it, reload keeps it.
-      window.history.replaceState(null, '', `/scan?find=${encodeURIComponent(resolveTarget(t) ?? t)}`);
+      replace(`/scan?find=${encodeURIComponent(resolveTarget(t) ?? t)}`);
     }
     if (!t) {
       setScanned(null);
       setScanError(null);
       setChoice(null);
       setChecking(false);
-      window.history.replaceState(null, '', scanUrl(null, venueRef.current));
+      replace(scanUrl(null, venueRef.current));
       return;
     }
     const addr = resolveTarget(t);
@@ -153,8 +230,10 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
       })),
     });
     setChecking(true);
+    const got: VenueCard[] = [];
     const land = (card: VenueCard) => {
       if (scanSeq.current !== seq) return;
+      got.push(card);
       setChoice((cur) => {
         if (!cur || cur.address !== addr) return cur;
         const cards = cur.cards.filter((c) => c.venue !== card.venue).concat(card);
@@ -162,17 +241,23 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
       });
     };
     void Promise.all(SCAN_VENUES.map((v) => readVenue(v, addr).then(land))).then(() => {
-      if (scanSeq.current === seq) setChecking(false);
+      if (scanSeq.current !== seq) return;
+      setChecking(false);
+      // As the Profile version: a search opens the largest active account at once; the platform switch has the rest.
+      // A wallet with no account anywhere stays here, its venues listed.
+      const best = bestVenue(got);
+      if (best) commitScan(addr, best);
     }).catch(() => {
       if (scanSeq.current !== seq) return;
       setChecking(false);
       setScanError(VENUE_FAIL);
     });
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* `/scan?find=<address>` - the overview for that address (the leaderboard's
      links). On load, and when back/forward lands on one. */
   useEffect(() => {
+    if (embed) return;
     const run = () => {
       const f = new URLSearchParams(window.location.search).get('find');
       if (f && !new URLSearchParams(window.location.search).get('address')) onScan(f);
@@ -180,15 +265,15 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
     run();
     window.addEventListener('popstate', run);
     return () => window.removeEventListener('popstate', run);
-  }, [onScan]);
+  }, [onScan, embed]);
 
   /* The venue switch is a history stop, like a new address: back returns to
      the venue you were reading. */
   const onVenue = useCallback((v: Venue) => {
     if (v === venueRef.current) return;
     setVenue(v);
-    window.history.pushState(null, '', scanUrl(scannedRef.current, v));
-  }, []);
+    push(scanUrl(scannedRef.current, v));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /*
    * The portfolio's own context, built for the SCANNED address. `unlocked:false`
@@ -213,10 +298,6 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
   const xyzProfile = useVsTrader('tradexyz', scanned);
   const lighterProfile = useVsTrader('lighter', scanned);
   const arcusProfile = useVsTrader('arcus', scanned);
-  const sodexFallback: Presence | null = venue === 'sodex' && base.model.account
-    ? accountStanding(base.model.account, base.model.positions.length)
-    : null;
-  const sodexPresence = switchStanding(sodexProfile);
   // SoDEX's own history for this account is unusable (server flag): the charts give way to one sentence.
   // Until the profile answers (slow for a big account), the same first check on
   // the chart this page already holds - never headline the false value meanwhile.
@@ -226,162 +307,61 @@ export function ScanDashboard(props: Omit<PortfolioProps, 'address'> & { address
     context.historyNote = historyNote;
     context.liveEquity = sodexProfile.data?.summary.accountValue ?? base.model.account?.accountValue ?? null;
   }
-  /* The profile of the venue on screen a copy can follow: the header says which of its positions a copy could not. */
-  const copyProfile = venue === 'sodex' ? sodexProfile.data : venue === 'hyperliquid' ? hlProfile.data : null;
-  const presence: Partial<Record<Venue, Presence>> = {
-    sodex: sodexPresence === 'unknown' && sodexFallback ? sodexFallback : sodexPresence,
-    hyperliquid: switchStanding(hlProfile),
-    tradexyz: switchStanding(xyzProfile),
-    lighter: switchStanding(lighterProfile),
-    arcus: switchStanding(arcusProfile),
-  };
 
   /* The Hyperliquid view's data, read only while it is the venue on screen. */
   // Every venue but SoDEX is drawn by the Hyperliquid cards over its own profile + fills.
   const hl = useHlState(venue !== 'sodex' ? scanned : null, venue === 'sodex' ? 'hyperliquid' : venue);
-  const hlContext: HlScanContext = { scanned, connected, onScan, scanError, hl };
 
-  /*
-   * The portfolio's panels, with the ACCOUNT card swapped for the scan variant
-   * that carries the address input. Swapped rather than appended: two panels
-   * with the same id would both render, and the layout only has one slot for it.
-   */
-  const panels = [
-    ...PORTFOLIO_PANELS.map((p) => (p.id === 'account' ? SCAN_ACCOUNT_PANEL : p)),
-    ...SCAN_PANELS,
-  ];
+  // Every wallet opened on the Scan page (a search, a link, a venue switch) is a recent search; the window is not.
+  useEffect(() => { if (!embed && scanned) pushRecent(scanned, venue); }, [embed, scanned, venue]);
 
-  /*
-   * WITH NOTHING SCANNED, EVERY OTHER PANEL IS A GRID OF EM-DASHES.
-   *
-   * They used to render at full contrast, which made an idle page look like a
-   * page reporting that this wallet holds nothing. Dimming and softening them
-   * says "waiting for an address" without removing them - you can still see the
-   * shape of what you are about to get - and the account card stays sharp
-   * because it is the one you are meant to be looking at.
-   *
-   * `pointer-events: none` goes with it: a period toggle you can click but whose
-   * result you cannot read is a control that appears broken.
-   */
-  /*
-   * THE HEADER IS ADDED ABOVE THE GRID, NOT INTO IT. The SoDEX dashboard below
-   * is the element it always was - same config, same panels, same context - so
-   * the venue switch cannot change a pixel of what SoDEX shows. The Hyperliquid
-   * view is a second Dashboard over the SAME config and panel ids (see
-   * HlPanels.tsx), keyed apart so switching remounts it cleanly.
-   */
   const backToSearch = () => {
     setChoice(null);
     setChecking(false);
     setScanError(null);
     setScanned(null);
-    window.history.pushState(null, '', scanUrl(null, venueRef.current));
+    push(scanUrl(null, venueRef.current));
   };
 
   if (!scanned) {
     const cards = sortOverview(SCAN_VENUES.map((v) => choice?.cards.find((c) => c.venue === v)).filter((c): c is VenueCard => !!c));
+    const done = !checking && cards.length > 0 && cards.every((c) => !c.pending);
     return (
-      <ScanFind
-        seed={choice?.address ?? ''}
-        busy={checking && cards.length === 0}
-        error={scanError}
-        connected={connected}
-        onScan={onScan}
-      >
-        {cards.map((card) => (
-          <ScanVenueCard key={card.venue} card={card} onPick={(v) => commitScan(choice!.address, v)} />
-        ))}
-      </ScanFind>
+      <ScanStart seed={choice?.address ?? ''} busy={checking} error={scanError} connected={connected} onSearch={onScan}>
+        {done ? cards.map((card) => <ScanVenueCard key={card.venue} card={card} onPick={(v) => commitScan(choice!.address, v)} />) : null}
+      </ScanStart>
     );
   }
 
+  /*
+   * THE PORTFOLIO'S LAYOUT (owner 2026-11-27: "Scan page, i want the same layout as portfolio page, just without the
+   * earn & angepasste componenents for scan. Use for copy trading pop up AND actual scan page."). SoDEX: the Portfolio
+   * page itself in its scan mode, over the same context the grid had (read-only). The other venues: the same layout
+   * over the venue's profile and fills (VenueWallet.tsx). The header keeps the venue switch and the note on what a copy
+   * could not follow; Copy and Counter-trade are the page's keys now.
+   */
+  const openTab = props.onOpenTab ?? ((t: Tab) => openPath(pathForTab(t)));
+  const openMarket = props.onOpenMarket ?? (() => openPath(pathForTab('trade')));
+  // The platform switch (the Profile version's): each venue's card from the same five profile reads as the presence.
+  const reads: Record<Venue, VsRead<TraderProfile | null>> = { sodex: sodexProfile, hyperliquid: hlProfile, tradexyz: xyzProfile, lighter: lighterProfile, arcus: arcusProfile };
+  const venueCards = SCAN_VENUES.map((v): VenueCard => {
+    const r = reads[v];
+    if (!r.settled) return { ...absent(v), pending: true };
+    return r.error ? unknownCard(v) : cardFromProfile(v, r.data);
+  });
+  const shareAs = scanShare(scanned, venue, VENUE_LABEL[venue]);
   return (
-    <div className="scanv">
-      <ScanHeader
-        venue={venue} onVenue={onVenue} presence={presence} scanned={scanned} onNewSearch={backToSearch}
-        positions={copyProfile?.positions ?? null} positionsAt={copyProfile?.updatedAt ?? null}
-      />
-      {venue === 'sodex' ? (
-        <Dashboard
-          key="sodex"
-          config={PORTFOLIO_DASHBOARD}
-          panels={panels as never[]}
-          context={context as never}
-          className={`pf scan ${scanned ? '' : 'scan--idle'}`}
-        />
-      ) : (
-        <Dashboard
-          key={venue}
-          config={PORTFOLIO_DASHBOARD}
-          panels={HL_SCAN_PANELS}
-          context={hlContext}
-          className={`pf scan scan--hl ${scanned ? '' : 'scan--idle'}`}
-        />
-      )}
-    </div>
-  );
-}
-
-function ScanFind({
-  seed, busy, error, connected, onScan, children,
-}: {
-  /** The address the overview below is for, shown in the field. */
-  seed: string;
-  busy: boolean;
-  error: string | null;
-  connected: string | null;
-  onScan: (input: string) => void;
-  children?: ReactNode;
-}) {
-  const [draft, setDraft] = useState(seed);
-  useEffect(() => { if (seed) setDraft(seed); }, [seed]);
-  /* An emptied field (or just "0x") folds the venues away without dropping
-     them: typing the address back brings them back, a new search replaces them. */
-  const folded = /^(0x)?$/i.test(draft.trim());
-  return (
-    <form
-      className="scan-find"
-      onSubmit={(e) => {
-        e.preventDefault();
-        onScan(draft);
-      }}
-    >
-      <div className="scan-find__hero">
-        <span className="scan-find__marks" aria-hidden="true">
-          {SCAN_VENUES.map((v) => (
-            <span key={v} className="scan-find__mark"><VenueLogo venue={v} size={44} /></span>
-          ))}
-        </span>
-        <h1>Search any wallet</h1>
-      </div>
-      <div className="scan-find__row">
-        <input
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="0x… address or saved alias"
-          aria-label="Wallet address"
-          spellCheck={false}
-          autoComplete="off"
-          autoFocus
-        />
-        {connected && (
-          <button
-            type="button"
-            className="scan-find__me"
-            title="Scan the connected wallet"
-            onClick={() => { setDraft(connected); onScan(connected); }}
-          >
-            Me
-          </button>
-        )}
-        <button type="submit" className="scan-find__go" disabled={busy || !draft.trim()}>{busy ? 'Looking up…' : 'Search'}</button>
-      </div>
-      {error && <p className="scan-find__err">{error}</p>}
-      {children && (
-        <div className={`scan-find__fold${folded ? ' is-folded' : ''}`} aria-hidden={folded || undefined}>
-          <div className="scan-find__cards">{children}</div>
+    <div className="scanv scanv--pf">
+      {!embed && (
+        <div className="sxh-bar">
+          <Button variant="quiet" icon="arrowLeft" onClick={backToSearch}>New search</Button>
+          <ScanSearch seed={scanned} connected={connected} onSearch={onScan} error={scanError} className="sxh-bar__find" />
         </div>
       )}
-    </form>
+      <ScanWho address={scanned} venue={venue} profile={reads[venue].data} cards={venueCards} onVenue={onVenue} settled={venueCards.every((c) => !c.pending)} />
+      {venue === 'sodex'
+        ? <PortfolioWallet key={`sodex:${scanned}`} c={context} provider={props.provider ?? null} onOpenMarket={openMarket} onOpenTab={openTab} scan={{ shareAs }} />
+        : <VenueWallet key={`${venue}:${scanned}`} hl={hl} venue={venue} address={scanned} shareAs={shareAs} />}
+    </div>
   );
 }

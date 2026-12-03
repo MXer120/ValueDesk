@@ -34,18 +34,35 @@
  */
 import type { AlgoRecord, AlgoSink, ChildRequest, ChildResult, MarginChoice, MarketInfo, OrderSink, SendResult, StopOrder, StopRequest, WeightBudget } from '../../../packages/copy-engine/src/index.ts';
 import type { BuilderParams } from '../../../packages/sodex-core/src/index.ts';
+import { MAINTENANCE_TEXT } from '../../../packages/copy-engine/src/algo/refusals.ts';
 
-export type RejectClass = 'key' | 'margin' | 'limit' | 'account-rate' | 'size' | 'gone' | 'unknown' | 'ip-rate' | 'local';
+/** The most cancels in one signed write: 90% of SoDEX's 20 orders a second per account (sodex.ts AccountRate). */
+export const CANCEL_PIECE = 18;
+
+export type RejectClass = 'key' | 'margin' | 'limit' | 'account-rate' | 'size' | 'gone' | 'unknown' | 'ip-rate' | 'local' | 'maintenance' | 'post-only' | 'nonce';
 
 /** Sort one refusal text (SoDEX's words, or the local gate's "Not sent: ..."). SoDEX does not document them, so this reads loosely. */
 export function classifyRejection(error: string | null | undefined): RejectClass {
   const e = String(error ?? '');
-  if (/^Not sent:/i.test(e)) return /order rate/i.test(e) ? 'account-rate' : 'local';
+  // A local refusal of any kind - the order rate included - never left: waited out, never a strike (research 2026-11-09).
+  if (/^Not sent:/i.test(e)) return 'local';
+  // SoDEX's maintenance (copy-engine refusals.ts MAINTENANCE_TEXT): not the order's fault, not ours - never a strike, never an
+  // "unknown refusal" alert. The maintenance watch (venue.ts) holds every copy and algo and tells the operator once.
+  if (MAINTENANCE_TEXT.test(e)) return 'maintenance';
+  // The touch moved under a post-only quote: re-priced on the next step; a market maker sees many (research 2026-11-09).
+  if (/post[- _]?only|would (immediately )?(take|cross|match|trade)|immediately (match|execute)|maker only/i.test(e)) return 'post-only';
+  // A nonce out of order: nothing executed, the next write is fine.
+  if (/nonce/i.test(e)) return 'nonce';
   if (/HTTP 429|error code:?\s*1015/i.test(e)) return 'ip-rate';
   // What the order was for is already gone: a close of a position SoDEX closed meanwhile (its stop, a liquidation:
   // "position not found: 1", the only refusal on ValueDesk's executor on 2026-10-29/30, alerted as unknown) or a cancel
   // of an order that filled or was cancelled. The engines book it themselves (refusedNoPosition, the cancel's next read).
-  if (/position not found|no (open )?position|order (not found|never placed)|already (filled|canceled|cancelled|closed)|unknown order/i.test(e)) return 'gone';
+  // SoDEX also writes it as one word: "order rejected: OrderNotFound" (2026-11-09 15:29, an algo's cancel: an ops FAILURE alert for nothing).
+  if (/position not found|no (open )?position|order ?(not ?found|never placed)|already (filled|canceled|cancelled|closed)|unknown order/i.test(e)) return 'gone';
+  // A margin-mode change on a market where the wallet already holds a position: SoDEX keeps that position's mode and the
+  // copy goes on in it (copy-engine runtime.ts ensureLeverage). Nothing for the operator: two "Order refused" alerts on
+  // 2026-11-09 04:46 were this, a follower's own BTC position when the copy started.
+  if (/cannot (update|change) margin mode|margin mode[^.]*open position/i.test(e)) return 'gone';
   if (/api[\s_-]?key[^.]*(not found|invalid|expired|revoked|unknown)|key not found|unknown api key|no (copy|trading) key|signature (rejected|invalid|mismatch|verification)|invalid signature|unauthori[sz]ed|trading key has expired/i.test(e)) return 'key';
   if (/insufficient|not enough (margin|balance|collateral|funds)|margin (is )?(insufficient|not enough)|available (balance|margin)/i.test(e)) return 'margin';
   if (/open[\s_-]?interest|\boi\b[^.]*\b(cap|limit|exceed)|max(imum)?[\s_-]?position|position[^.]*\b(limit|exceed|too (large|big))|risk[\s_-]?limit|too many (open )?orders|open[\s_-]?orders?[^.]*\b(limit|exceed|max)/i.test(e)) return 'limit';
@@ -91,6 +108,9 @@ const COPY_POLICY: Record<RejectClass, Policy> = {
   unknown: { strikes: 5, holdMs: 15 * 60_000, words: 'SoDEX refused several orders' },
   'ip-rate': { strikes: 0, holdMs: 0, words: '' },
   local: { strikes: 0, holdMs: 0, words: '' },
+  maintenance: { strikes: 0, holdMs: 0, words: '' },
+  'post-only': { strikes: 0, holdMs: 0, words: '' },
+  nonce: { strikes: 0, holdMs: 0, words: '' },
 };
 
 /** Algos hold themselves on limits and end after 25 refusals in a row; only these hold here. */
@@ -267,7 +287,8 @@ export function guardedAlgoSink(inner: AlgoSink, guard: ErrorGuard, budget: Pick
     },
     async cancel(a: AlgoRecord, market: MarketInfo, clOrdIDs: string[]): Promise<void> {
       try {
-        await inner.cancel(a, market, clOrdIDs);
+        // In pieces under SoDEX's 20 orders a second per account (a 40-level grid's stop is 39 cancels).
+        for (let i = 0; i < clOrdIDs.length; i += CANCEL_PIECE) await inner.cancel(a, market, clOrdIDs.slice(i, i + CANCEL_PIECE));
       } catch (e) {
         guard.recordError(target(a), e);
         throw e;

@@ -41,16 +41,16 @@ test('placeholdersIn: every marker, nested, in any case, and a half-edited one',
   assert.deepEqual(placeholdersIn('[[OWNERSHIP]] is a different word'), [], 'only the OWNER marker counts');
 });
 
-test('the drafts as shipped: every page is a draft, and the build check refuses them', () => {
-  for (const page of LEGAL_PAGES) assert.ok(isDraft(LEGAL_DOCS[page]), `${page} has placeholders for the owner`);
-  const left = legalPlaceholders();
-  assert.ok(left.length > 0);
-  assert.deepEqual([...new Set(left.map((l) => l.page))].sort(), [...LEGAL_PAGES].sort());
-  assert.throws(() => assertLegalPagesComplete(), (e: unknown) => {
-    const msg = e instanceof Error ? e.message : '';
-    // One line per placeholder, saying where it is.
-    return /placeholder/.test(msg) && /impressum \/ Angaben gemäß § 5 DDG: \[\[OWNER:/.test(msg) && msg.split('\n').length === left.length + 2;
-  });
+test('as shipped every placeholder is filled in ("Owner", owner 2026-11-10: "every placeholder"): no page is a draft, the build check passes', () => {
+  for (const page of LEGAL_PAGES) assert.equal(isDraft(LEGAL_DOCS[page]), false, `${page} has no placeholder left`);
+  assert.deepEqual(legalPlaceholders(), []);
+  assert.doesNotThrow(() => assertLegalPagesComplete());
+});
+
+test('a placeholder put back makes its page a draft, and the build check refuses it, saying where', () => {
+  const docs = { ...LEGAL_DOCS, impressum: { ...LEGAL_DOCS.impressum, updated: '[[OWNER: Datum]]' } };
+  assert.equal(isDraft(docs.impressum), true);
+  assert.throws(() => assertLegalPagesComplete(docs), (e: unknown) => /placeholder/.test(e instanceof Error ? e.message : ''));
 });
 
 test('once every placeholder is filled in, nothing is a draft and the build check passes', () => {
@@ -150,7 +150,7 @@ test('COPY_STATEMENTS are exactly the four statements of AcceptTermsPayload, eac
   for (const s of COPY_STATEMENTS) assert.ok(s.label.trim().length > 20, `${s.id} has a label`);
 });
 
-test('the copy terms disclose the fee ladder, the EEA cap and the excluded countries of policy.ts', () => {
+test('the copy terms disclose the fee ladder, no regional leverage cap, and the excluded countries of policy.ts', () => {
   const doc = text(COPY_TERMS);
   for (const step of COPY_FEE_LADDER) {
     const rate = feePercent(step.fee);
@@ -163,9 +163,10 @@ test('the copy terms disclose the fee ladder, the EEA cap and the excluded count
   assert.ok(doc.includes(`ceiling of ${feePercent(COPY_FEE_MAX)}`), 'the approval ceiling');
   assert.ok(text(COPY_RISK_SUMMARY).includes(`up to ${feePercent(COPY_FEE_MAX)}`), 'the setup sheet names the highest fee');
 
-  assert.ok(doc.includes(`at most ${EEA_MAX_LEVERAGE}x leverage`), 'the EEA cap');
+  // No regional leverage cap since 2026-11-10 (owner: "remove everywhere"): the terms say so and name none.
+  assert.ok(!doc.includes(`at most ${EEA_MAX_LEVERAGE}x leverage`), 'no EEA cap');
+  assert.ok(doc.includes('No regional leverage limit'), 'the terms say there is none');
   assert.equal(EEA_COUNTRIES.length, 37, 'the EEA: the 27 EU member states, Iceland, Liechtenstein and Norway, and the 7 EU territories with a country code of their own');
-  assert.ok(doc.includes('the 27 EU member states, Iceland, Liechtenstein and Norway'));
 
   const NAMES: Record<string, string> = {
     US: 'United States', PR: 'Puerto Rico', VI: 'US Virgin Islands', GU: 'Guam', AS: 'American Samoa',

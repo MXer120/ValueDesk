@@ -269,7 +269,9 @@ export class SelfTarget extends ExecutorClient implements ExecutorTarget {
 /* ------------------------------------------------------------------- hosted ----- */
 
 /** ValueDesk's executor, as the site reaches it: Vercel's function adds the origin secret and the viewer's country. */
-export const HOSTED_BASE = process.env.LIVE_HOSTED_BASE || 'https://www.valuedesk.so/api/copy/v1';
+export const HOSTED_BASE = 'https://www.valuedesk.so/api/copy/v1';
+/** ValueDesk's VIP executor (AWS Tokyo), behind the same site: server 1's Caddy sends /api/copy-vip/* there. */
+export const HOSTED_VIP_BASE = 'https://www.valuedesk.so/api/copy-vip/v1';
 
 /**
  * Spaces requests so that no minute holds more than `perMinute` of them: one
@@ -345,9 +347,77 @@ export class HostedTarget extends ExecutorClient implements ExecutorTarget {
   constructor(
     wallet: CopyWallet,
     mode: Mode,
-    readonly base: string = HOSTED_BASE,
+    public base: string = HOSTED_BASE,
   ) {
     super({ base }, wallet, '', mode, hostedOptions());
+  }
+
+  /**
+   * The wallet's bots move to the VIP executor with its one signed 'vip-move' (the Savings page's move, owner
+   * 2026-11-09: "runner has no production VIP move - add this then"); the job is followed until it ends. Done: this
+   * target talks to the VIP executor from now on (its views, cancels and the cleanup go there). Returns the job and
+   * the standard side's movedTo after it.
+   */
+  async moveToVip(vipBase = HOSTED_VIP_BASE): Promise<{ job: Record<string, unknown>; ms: number }> {
+    const t0 = Date.now();
+    let job = ((await this.post<{ job: Record<string, unknown> | null }>('/vip/move', 'vip-move', {})).job ?? {}) as Record<string, unknown>;
+    while ((!job.state || job.state === 'running') && Date.now() - t0 < 120_000) {
+      await new Promise((r) => setTimeout(r, 1_000));
+      job = ((await this.call<{ job: Record<string, unknown> | null }>('GET', '/vip/move', undefined, true)).job ?? {}) as Record<string, unknown>;
+    }
+    if (job.state !== 'done') throw new Error(`the VIP move ended ${String(job.state ?? 'unanswered')}: ${String(job.error ?? '')}`);
+    this.base = vipBase;
+    this.rebase(vipBase);
+    const i = await this.info();
+    if ((i as { vip?: { tier?: string } }).vip?.tier !== 'vip') throw new Error(`${vipBase} does not answer as the VIP executor`);
+    return { job, ms: Date.now() - t0 };
+  }
+
+  /**
+   * Talk to the VIP executor from now on without a move: for a wallet with nothing running on standard, which signs
+   * its terms and key there itself (hedge-pair's second leg, 2026-11-27: server 2 could not check VIP, so no move up).
+   */
+  async useVip(vipBase = HOSTED_VIP_BASE): Promise<void> {
+    if (this.base === vipBase) return;
+    this.base = vipBase;
+    this.rebase(vipBase);
+    const i = await this.info();
+    if ((i as { vip?: { tier?: string } }).vip?.tier !== 'vip') throw new Error(`${vipBase} does not answer as the VIP executor`);
+  }
+
+  /**
+   * A wallet whose bots already moved to VIP (an earlier run's move) is sent there by the standard executor (409 moved):
+   * this target follows it, so the bot scenarios start, read and stop on VIP. Whether it moved now.
+   */
+  async followVip(vipBase = HOSTED_VIP_BASE): Promise<boolean> {
+    if (this.base === vipBase) return false;
+    const me = (await this.me()) as { movedTo?: string | null };
+    if (me.movedTo !== 'vip') return false;
+    this.base = vipBase;
+    this.rebase(vipBase);
+    const i = await this.info();
+    if ((i as { vip?: { tier?: string } }).vip?.tier !== 'vip') throw new Error(`${vipBase} does not answer as the VIP executor`);
+    return true;
+  }
+
+  /**
+   * The kill switch on the VIP executor as well (--stop). 2026-11-09 19:47 UTC: a relaunched run's start-up cleanup
+   * flattened the wallet while the previous run's bots, moved to VIP, kept quoting; every close of the cleanup
+   * ("lt-close-...") read on the bots as "closed outside it" for 3 minutes. Null: the VIP executor did not answer.
+   */
+  async cancelAllOnVip(vipBase = HOSTED_VIP_BASE): Promise<AlgoView[] | null> {
+    if (this.base === vipBase) return [];
+    const home = this.base;
+    this.base = vipBase;
+    this.rebase(vipBase);
+    try {
+      return await this.algoAct('cancel-all');
+    } catch {
+      return null;
+    } finally {
+      this.base = home;
+      this.rebase(home);
+    }
   }
 
   get where(): string {

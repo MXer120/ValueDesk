@@ -11,7 +11,7 @@ import { VENUES } from '../valuedesk/types.js';
 import { mergeBoards } from './boards.js';
 import { closeReader, reader } from './reader.js';
 import type { CohortBookRow, CohortMemberRow, NetRow } from './store.js';
-import { IndexStore, type BoardRow, type HistoryKind } from './store.js';
+import { IndexStore, type BoardMeta, type BoardRow, type HistoryKind } from './store.js';
 import { BOARD_SIZE, MIN_TRADES, windowStart, type BoardFilter, type Side } from './windows.js';
 import {
   Aggregator, MARGIN_SIBLING, TAIL_EQUITY, cohortsOf, filterKey, holdsPosition, longShare, netWallet, perpEquity, scopeKey, scopeWalletSteps, walletRow,
@@ -27,6 +27,7 @@ import { sampledVenue, COHORT_RANGES, type BooksOverOi, type CohortWalletRow as 
 import { EXCLUDED_FROM, EXCLUDED_WALLETS, isExcluded, outOfCohorts, type ExcludedFrom, type ExcludedWallet } from '../valuedesk/internalWallets.js';
 import { liqCoin } from '../valuedesk/liquidations/levels.js';
 import { activityCoverage } from '../flow/read.js';
+import { mark } from './busy.js';
 
 export interface IndexState {
   /** Every board behind this page is final (no unchecked wallet outranks a pick). */
@@ -116,11 +117,132 @@ function toRow(r: BoardRow, window: BoardWindow, rank: number): TraderRow {
     winRateFrom: r.winFrom ?? null,
     trades: r.trades,
     tradesCapped: r.tradesCapped,
-    assets: r.assets,
+    // A copy: the board's rows are kept between reads (boardOf), and a row sent on may be decorated.
+    assets: [...r.assets],
     rank,
     // Movement on THIS board; a merged multi-venue page has no single previous board.
     rankChange: r.rankChange ?? null,
   };
+}
+
+// --- boards and netted pools kept between reads -------------------------------------------------
+//
+// A leaderboard read used to read its boards again (100 rows each, a JSON.parse per row) and, for the netted view, every
+// candidate of the venues' pools (a join over trader_win and accounts, a JSON.parse per row) on this thread, per request.
+// Both are kept now, each against the version of what it was read from, and read again only once that moved:
+//   - a board against its meta row (writeBoard replaces rows and meta in one transaction, with a new updated_at);
+//   - a netted pool against its venues' trader_win versions (store.ts traderWinVersion: writeTraderWin moves it).
+// The version is read before and after the rows, and the rows are kept only when it did not move in between: what is kept
+// is always exactly what a read of that version returns. Nothing else of a page is kept: the sodex trade note, the
+// boards' meta rows and the SoDEX account ids on screen are read per request as before. Kept per connection: a file
+// opened again (another file, a restored one) starts with nothing kept.
+
+/**
+ * Bounds, least recently used first out: every board there is (5 venues x 6 windows x 2 sides x 2 filters = 120, ~100
+ * rows each), and the netted pools of the venue sets and windows asked lately (each up to a few thousand rows, ~1 MB).
+ */
+const BOARDS_KEPT = 128;
+const NETS_KEPT = 24;
+interface NetKept {
+  version: string;
+  /** Every candidate, ranked (best first for top, worst first for worst). */
+  rows: NetRow[];
+  /** The board-sized pick per trade filter, worked out on first use. */
+  picks: Map<BoardFilter, { picked: NetRow[]; pending: number }>;
+}
+const keptBy = new WeakMap<IndexStore, { boards: Map<string, { meta: string; rows: BoardRow[] }>; nets: Map<string, NetKept> }>();
+function keptOf(s: IndexStore): { boards: Map<string, { meta: string; rows: BoardRow[] }>; nets: Map<string, NetKept> } {
+  let k = keptBy.get(s);
+  if (!k) keptBy.set(s, (k = { boards: new Map(), nets: new Map() }));
+  return k;
+}
+/** Reads served from what was kept, and read again (for /api/vs/index/status and the tests). */
+export const keptStats = { boardHit: 0, boardRead: 0, netHit: 0, netRead: 0 };
+
+function keep<V>(m: Map<string, V>, key: string, v: V, max: number): void {
+  m.delete(key);
+  m.set(key, v);
+  while (m.size > max) m.delete(m.keys().next().value!);
+}
+
+/** A hit moves to the back: the least recently used go first. */
+function touch<V>(m: Map<string, V>, key: string, v: V): void {
+  m.delete(key);
+  m.set(key, v);
+}
+
+const metaKey = (m: { updatedAt: number; sourceAt: number; complete: boolean; pending: number; scanned: number; note: string | null; rankSince?: number | null }): string =>
+  `${m.updatedAt}|${m.sourceAt}|${m.complete ? 1 : 0}|${m.pending}|${m.scanned}|${m.note ?? ''}|${m.rankSince ?? ''}`;
+
+/** store.readBoard, its rows kept while the board's meta row is the one they were read with. */
+function boardOf(s: IndexStore, venue: Venue, window: BoardWindow, side: Side, filter: BoardFilter): { meta: BoardMeta; rows: BoardRow[] } | null {
+  const meta = s.readBoardMeta(venue, window, side, filter);
+  if (!meta) return null;
+  const k = `${venue}|${window}|${side}|${filter}`;
+  const mk = metaKey(meta);
+  const kept = keptOf(s).boards;
+  const hit = kept.get(k);
+  if (hit && hit.meta === mk) {
+    keptStats.boardHit++;
+    touch(kept, k, hit);
+    return { meta, rows: hit.rows };
+  }
+  const b = s.readBoard(venue, window, side, filter);
+  if (!b) return null;
+  keptStats.boardRead++;
+  // Kept only when no build landed between the two reads of its meta row.
+  if (metaKey(b.meta) === mk) keep(kept, k, { meta: mk, rows: b.rows }, BOARDS_KEPT);
+  return b;
+}
+
+/** store.netCandidates ranked, kept while the venues' trader_win versions stand. `seen.memo` says which it was. */
+function netPoolOf(s: IndexStore, set: readonly Venue[], window: BoardWindow, side: Side, seen?: { memo?: string }): NetKept {
+  const k = `${set.join(',')}|${window}|${side}`;
+  const v0 = s.traderWinVersion(set, window);
+  const netKept = keptOf(s).nets;
+  const hit = v0 === null ? undefined : netKept.get(k);
+  if (hit && hit.version === v0) {
+    keptStats.netHit++;
+    if (seen) seen.memo = 'hit';
+    touch(netKept, k, hit);
+    return hit;
+  }
+  const rows = s.netCandidates(set, window, side);
+  rows.sort((a, b) => (side === 'worst' ? a.pnl - b.pnl : b.pnl - a.pnl));
+  keptStats.netRead++;
+  if (seen) seen.memo = v0 === null ? 'off' : 'miss';
+  const pool: NetKept = { version: v0 ?? '', rows, picks: new Map() };
+  if (v0 !== null && rows.length && s.traderWinVersion(set, window) === v0) keep(netKept, k, pool, NETS_KEPT);
+  return pool;
+}
+
+/** The board-sized pick of a ranked pool under a trade filter (netPage's rule), worked out once per pool and filter. */
+function pickOf(pool: NetKept, side: Side, filter: BoardFilter): { picked: NetRow[]; pending: number } {
+  const hit = pool.picks.get(filter);
+  if (hit) return hit;
+  const picked: NetRow[] = [];
+  let pending = 0;
+  for (const r of pool.rows) {
+    if (picked.length >= BOARD_SIZE) break;
+    if (side === 'top' ? r.pnl <= 0 : r.pnl >= 0) break;
+    if (filter === 'active') {
+      if ((r.trades ?? 0) < MIN_TRADES) {
+        if (!r.exact) pending++;
+        continue;
+      }
+    }
+    picked.push(r);
+  }
+  const out = { picked, pending };
+  pool.picks.set(filter, out);
+  return out;
+}
+
+/** Tests: forget every kept board and pool of the reader in use. */
+export function clearKeptBoards(): void {
+  const s = reader();
+  if (s) keptBy.delete(s);
+  keptStats.boardHit = keptStats.boardRead = keptStats.netHit = keptStats.netRead = 0;
 }
 
 const WINDOW_WORD: Record<BoardWindow, string> = {
@@ -140,7 +262,7 @@ export function boardPage(
   const venues: readonly Venue[] = venue === 'all' ? VENUES : typeof venue === 'string' ? [venue] : venue;
   let boards;
   try {
-    boards = venues.map((v) => s.readBoard(v, window, side, filter)).filter((b) => b !== null);
+    boards = venues.map((v) => boardOf(s, v, window, side, filter)).filter((b) => b !== null);
   } catch {
     return null;
   }
@@ -171,14 +293,15 @@ export function boardPage(
 
 const VENUE_WORD: Record<Venue, string> = { sodex: 'SoDEX', hyperliquid: 'Hyperliquid', tradexyz: 'trade.xyz', lighter: 'Lighter', arcus: 'Arcus' };
 
-function netToRow(r: NetRow, window: BoardWindow, rank: number): TraderRow {
+function netToRow(r: NetRow, window: BoardWindow, rank: number, accountId: number | null | undefined = r.accountId): TraderRow {
   const wr = winRateOf(r.wins, r.closes, r.winExact);
   return {
     venue: r.venues[0]!,
-    venues: r.venues,
+    // A copy: the netted pool is kept between reads (netPoolOf).
+    venues: [...r.venues],
     address: r.address,
     label: shownLabel(r.address, r.label),
-    accountId: r.accountId ?? undefined,
+    accountId: accountId ?? undefined,
     accountValue: r.accountValue,
     pnl: { [window]: r.pnl },
     roi: {},
@@ -206,38 +329,32 @@ export function netPage(
   side: Side,
   filter: BoardFilter,
   o: { limit: number; offset: number; q?: string },
+  seen?: { memo?: string },
 ): BoardPage | null {
   const s = reader();
   if (!s) return null;
-  let rows: NetRow[];
+  let pool: NetKept;
   // Hyperliquid's own figures already include its xyz dex: netting both would count xyz twice.
   const set = venues.includes('hyperliquid') ? venues.filter((v) => v !== 'tradexyz') : venues;
   try {
-    rows = s.netCandidates(set, window, side);
+    pool = netPoolOf(s, set, window, side, seen);
   } catch {
     return null;
   }
-  if (!rows.length) return null;
-  rows.sort((a, b) => (side === 'worst' ? a.pnl - b.pnl : b.pnl - a.pnl));
-  const picked: NetRow[] = [];
-  let pending = 0;
-  for (const r of rows) {
-    if (picked.length >= BOARD_SIZE) break;
-    if (side === 'top' ? r.pnl <= 0 : r.pnl >= 0) break;
-    if (filter === 'active') {
-      if ((r.trades ?? 0) < MIN_TRADES) {
-        if (!r.exact) pending++;
-        continue;
-      }
-    }
-    picked.push(r);
-  }
+  if (!pool.rows.length) return null;
+  const { picked, pending } = pickOf(pool, side, filter);
   const q = o.q?.trim().toLowerCase();
   const shown = q ? picked.filter((r) => r.address.includes(q) || labelMatches(r.address, r.label, q)) : picked;
-  const metas = venues.map((v) => s.readBoard(v, window, side, filter)?.meta).filter((m) => !!m);
+  // The meta rows alone: the boards' own rows were read here only for these (100 rows and a JSON.parse each, per venue).
+  const metas = venues.map((v) => s.readBoardMeta(v, window, side, filter)).filter((m) => !!m);
   const which = side === 'worst' ? 'Lowest' : 'Highest';
   const who = filter === 'active' ? ', among traders with more than one trade in that window' : '';
-  const shownRows = shown.slice(o.offset, o.offset + o.limit).map((r, i) => netToRow(r, window, o.offset + i + 1));
+  // The SoDEX account id of each row on screen, read now (the pool is kept by its trader_win version, which an id learned
+  // later does not move): what the pool's join with accounts would give on this read.
+  const shownRows = shown.slice(o.offset, o.offset + o.limit).map((r, i) => netToRow(
+    r, window, o.offset + i + 1,
+    r.venues.includes('sodex') ? s.account('sodex', r.address)?.accountId ?? undefined : undefined,
+  ));
   const sodexTrades = markSodexTrades(shownRows, window);
   return {
     ...(sodexTrades ? { sodexTrades } : {}),
@@ -312,7 +429,7 @@ export function indexPool(venue: Venue): { rows: TraderRow[]; updatedAt: number 
   try {
     for (const window of ['1d', '7d', '30d', 'all'] as const) {
       for (const side of ['top', 'worst'] as const) {
-        const b = s.readBoard(venue, window, side, 'any');
+        const b = boardOf(s, venue, window, side, 'any');
         if (!b) continue;
         updatedAt = Math.max(updatedAt, b.meta.sourceAt || b.meta.updatedAt);
         for (const r of b.rows) {
@@ -379,9 +496,11 @@ const SLICE_MS = 8;
 /**
  * Sets and filters asked for are summed ahead for this long after their last read. The default
  * page (warmCohorts' scope) is rebuilt always: until 2026-10-31 every rebuild stopped after 5 min
- * without a read, and the next visitor waited 11-16 s for a load 25 min old.
+ * without a read, and the next visitor waited 11-16 s for a load 25 min old. An hour since the cohorts run on their own
+ * thread (cohortThread.ts, 2026-11-08): the netting no longer holds the API, and a scope asked five minutes ago was
+ * cold again - 8.8-9.8 s for one venue's page, 18 s for an asset's focus.
  */
-export const KEEP_WARM_MS = 5 * 60_000;
+export const KEEP_WARM_MS = 60 * 60_000;
 /** A rebuild starts at least this long before the load in use expires (longer once the last one's time is known). */
 const REBUILD_LEAD_MS = 15_000;
 /** Sets of venues, and filters per set, that are rebuilt ahead. */
@@ -438,6 +557,54 @@ let rebuildFailedAt = 0;
 /** Counters for tests and diagnostics: loads built inside a read, and from behind. */
 const built = { inPlace: 0, behind: 0 };
 
+// --- how long a cohort answer stays what it is ---------------------------------------------------
+//
+// The API thread keeps the cohort answers it was sent (cohortThread.ts) and hands one out again only while this side
+// would build the very same text. An answer is the load in use plus the few kept reads beside it, so a read says:
+//   - which load it came from (answersIdentity: a load swapped in, or a kept read thrown away, moves it - answersMoved);
+//   - until when the kept reads it used stand (answerWithin): the load's own minute (after it a read starts a rebuild),
+//     the series kept a minute per start minute (history), the open interest check kept 30 s (booksOverOi).
+
+let answerUntil = Infinity;
+let answersEpoch = 0;
+const answersListeners = new Set<() => void>();
+
+function validFor(until: number): void {
+  if (until < answerUntil) answerUntil = until;
+}
+
+function answersMoved(): void {
+  answersEpoch++;
+  for (const l of answersListeners) {
+    try { l(); } catch { /* a listener's own trouble */ }
+  }
+}
+
+/** Called whenever an answer read now could differ from one read before for reasons no time bound covers. */
+export function onAnswersMoved(l: () => void): () => void {
+  answersListeners.add(l);
+  return () => { answersListeners.delete(l); };
+}
+
+/** What the cohort answers are read from now (null: no load yet - nothing is kept then). */
+export function answersIdentity(): string | null {
+  return cohortLoad ? `${answersEpoch}|${cohortLoad.gen}|${cohortLoad.at}` : null;
+}
+
+/**
+ * A synchronous cohort read, with the time until which the same read gives the same answer (`until`, ms) and what it was
+ * read from (`ident`). Nothing may be awaited inside `read`.
+ */
+export function answerWithin<T>(read: () => T): { value: T; until: number; ident: string | null } {
+  answerUntil = Infinity;
+  try {
+    const value = read();
+    return { value, until: answerUntil, ident: answersIdentity() };
+  } finally {
+    answerUntil = Infinity;
+  }
+}
+
 /** Run steps to the end, here and now. */
 function runNow<T>(steps: Generator<void, T>): T {
   for (;;) {
@@ -446,18 +613,27 @@ function runNow<T>(steps: Generator<void, T>): T {
   }
 }
 
-/** Run steps to the end, giving the thread back whenever SLICE_MS of work is done. */
-async function runBehind<T>(steps: Generator<void, T>): Promise<T> {
+/**
+ * Run steps to the end, giving the thread back whenever SLICE_MS of work is done. The steps yield often (every few hundred
+ * wallets): a yield costs next to nothing, and the time between two is what a request waits. Until 2026-11-07 some steps
+ * ran a whole venue or a whole list between yields - production profile 15:41: relaid 1.6 s, renet's list copy 0.5 s,
+ * replace 0.36 s, 1-2 s holds every minute with the health check waiting behind them.
+ */
+async function runBehind<T>(steps: Generator<void, T>, label = 'coh:rebuild'): Promise<T> {
   let since = performance.now();
   for (;;) {
     const r = steps.next();
     if (r.done) return r.value;
     if (performance.now() - since >= SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
+      mark(label);
       since = performance.now();
     }
   }
 }
+
+/** Yield every this many items in the load's loops (runBehind decides whether to give the thread back). */
+const STEP = 256;
 
 // --- keeping the load current ------------------------------------------------------
 //
@@ -633,12 +809,12 @@ function* readAll(s: IndexStore): Generator<void, Map<Venue, VenueRows>> {
     let n = 0;
     for (const address of r.memberOrder) {
       setWallet(r, address, walletVenue(venue, r, sib, address));
-      if (++n % 2_000 === 0) yield;
+      if (++n % STEP === 0) yield;
     }
     for (const address of r.bookOrder) {
       if (r.members.has(address)) continue;
       setWallet(r, address, walletVenue(venue, r, sib, address));
-      if (++n % 2_000 === 0) yield;
+      if (++n % STEP === 0) yield;
     }
   }
   return venues;
@@ -660,28 +836,33 @@ function* readChanges(
   for (const venue of VENUES) {
     const r = st.venues.get(venue)!;
     type Ev = { rev: number; address: string; member?: CohortMemberRow; book?: CohortBookRow; tomb?: 'm' | 'b' };
-    const evs: Ev[] = [];
+    // Each kind comes in write order (the pages are read by rev): merged, not sorted - after the indexer's restart every
+    // row is new (546k on 2026-11-07 15:10-15:12) and one sort of them all held the thread.
+    const mEv: Ev[] = [];
+    const bEv: Ev[] = [];
     for (let after = st.rev; ;) {
       const page = s.cohortMembersSince(venue, after, upTo, LOAD_PAGE);
-      for (const x of page) evs.push({ rev: x.rev, address: x.row.address, member: x.row });
+      for (const x of page) mEv.push({ rev: x.rev, address: x.row.address, member: x.row });
       yield;
       if (page.length < LOAD_PAGE) break;
       after = page[page.length - 1]!.rev;
     }
     for (let after = st.rev; ;) {
       const page = s.cohortBooksSince(venue, after, upTo, LOAD_PAGE);
-      for (const x of page) evs.push({ rev: x.rev, address: x.address, book: x.row });
+      for (const x of page) bEv.push({ rev: x.rev, address: x.address, book: x.row });
       yield;
       if (page.length < LOAD_PAGE) break;
       after = page[page.length - 1]!.rev;
     }
-    for (const t of s.cohortTombsSince(venue, st.rev, upTo)) evs.push({ rev: t.rev, address: t.address, tomb: t.kind });
-    if (!evs.length) continue;
-    evs.sort((a, b) => a.rev - b.rev);
+    const tEv: Ev[] = s.cohortTombsSince(venue, st.rev, upTo).map((t) => ({ rev: t.rev, address: t.address, tomb: t.kind }));
+    if (!mEv.length && !bEv.length && !tEv.length) continue;
+    const evs = yield* mergeByRev([mEv, bEv, tEv]);
     // Each address as it was before (its presence and its share of the tail), then the writes.
     const was = new Map<string, { member: boolean; book: boolean }>();
     const books = new Set<string>();
+    let k = 0;
     for (const e of evs) {
+      if (++k % STEP === 0) yield;
       if (!was.has(e.address)) {
         was.set(e.address, { member: r.members.has(e.address), book: r.books.has(e.address) });
         const [n, read] = tailPart(r, e.address);
@@ -698,6 +879,7 @@ function* readChanges(
     const dropM = new Set<string>();
     const dropB = new Set<string>();
     for (const [address, w] of was) {
+      if (++k % STEP === 0) yield;
       const [n, read] = tailPart(r, address);
       r.tail.members += n;
       r.tail.read += read;
@@ -708,10 +890,12 @@ function* readChanges(
       if (b && !w.book) addB.push(address);
       if (!b && w.book) dropB.add(address);
     }
-    r.memberOrder = reorder(r.memberOrder, addM, dropM);
-    r.bookOrder = reorder(r.bookOrder, addB, dropB);
+    r.memberOrder = yield* reorder(r.memberOrder, addM, dropM);
+    r.bookOrder = yield* reorder(r.bookOrder, addB, dropB);
     if (addM.length || addB.length || dropM.size || dropB.size) reshaped.set(venue, new Set([...addM, ...addB, ...dropM, ...dropB]));
-    touched.set(venue, new Set(was.keys()));
+    const t = new Set<string>();
+    for (const a of was.keys()) { t.add(a); if (++k % STEP === 0) yield; }
+    touched.set(venue, t);
     touchedBooks.set(venue, books);
     yield;
   }
@@ -723,37 +907,60 @@ function* readChanges(
     const sibV = MARGIN_SIBLING[venue];
     const sib = sibV ? st.venues.get(sibV) : undefined;
     const rate = tailCountRate(venue, r.tail);
-    let dirty: Set<string>;
+    const dirty = new Set<string>();
+    let n = 0;
     if (rate !== r.rate) {
       r.rate = rate;
-      dirty = new Set([...r.wv.keys(), ...(touched.get(venue) ?? [])]);
+      for (const a of r.wv.keys()) { dirty.add(a); if (++n % STEP === 0) yield; }
+      for (const a of touched.get(venue) ?? []) { dirty.add(a); if (++n % STEP === 0) yield; }
     } else {
-      dirty = new Set(touched.get(venue) ?? []);
-      for (const a of (sibV && touchedBooks.get(sibV)) || []) dirty.add(a);
+      for (const a of touched.get(venue) ?? []) { dirty.add(a); if (++n % STEP === 0) yield; }
+      for (const a of (sibV && touchedBooks.get(sibV)) || []) { dirty.add(a); if (++n % STEP === 0) yield; }
     }
-    let n = 0;
+    n = 0;
     for (const address of dirty) {
       setWallet(r, address, walletVenue(venue, r, sib, address));
-      if (++n % 2_000 === 0) yield;
+      if (++n % STEP === 0) yield;
     }
     changed.set(venue, dirty);
   }
   return { changed, reshaped };
 }
 
-/** A sorted address list without `drop`, with `add` merged in (one pass; `add` is a few thousand at most). */
-function reorder(order: string[], add: string[], drop: ReadonlySet<string>): string[] {
+/** Lists each in rising rev, merged into one (unique revs: the writer numbers every row once). */
+function* mergeByRev<E extends { rev: number }>(lists: ReadonlyArray<readonly E[]>): Generator<void, E[]> {
+  const out: E[] = [];
+  const at = lists.map(() => 0);
+  for (;;) {
+    let best = -1;
+    for (let l = 0; l < lists.length; l++) if (at[l]! < lists[l]!.length && (best < 0 || lists[l]![at[l]!]!.rev < lists[best]![at[best]!]!.rev)) best = l;
+    if (best < 0) return out;
+    out.push(lists[best]![at[best]!++]!);
+    if (out.length % (STEP * 8) === 0) yield;
+  }
+}
+
+/** A sorted address list without `drop`, with `add` merged in (one pass, in steps; `add` is a few thousand most minutes). */
+function* reorder(order: string[], add: string[], drop: ReadonlySet<string>): Generator<void, string[]> {
   if (!add.length && !drop.size) return order;
-  const kept = drop.size ? order.filter((a) => !drop.has(a)) : order;
+  let kept = order;
+  if (drop.size) {
+    kept = [];
+    for (let i = 0; i < order.length; i++) {
+      if (!drop.has(order[i]!)) kept.push(order[i]!);
+      if (i % (STEP * 16) === 0) yield;
+    }
+  }
   if (!add.length) return kept;
   add.sort(byAddress);
-  const out: string[] = new Array(kept.length + add.length);
+  yield;
+  const out: string[] = [];
   let i = 0;
   let j = 0;
-  let k = 0;
-  while (i < kept.length && j < add.length) out[k++] = byAddress(kept[i]!, add[j]!) <= 0 ? kept[i++]! : add[j++]!;
-  while (i < kept.length) out[k++] = kept[i++]!;
-  while (j < add.length) out[k++] = add[j++]!;
+  while (i < kept.length || j < add.length) {
+    out.push(j >= add.length || (i < kept.length && byAddress(kept[i]!, add[j]!) <= 0) ? kept[i++]! : add[j++]!);
+    if (out.length % (STEP * 16) === 0) yield;
+  }
   return out;
 }
 
@@ -777,7 +984,7 @@ function* layOut(
   const excluded = new Map<string, ExcludedBook>();
   for (const venue of BUILD_ORDER) {
     const r = venues.get(venue)!;
-    const kept = changed && relaid(r, changed.get(venue));
+    const kept = changed ? yield* relaid(r, changed.get(venue)) : null;
     const laid = kept || (yield* layVenue(r));
     layKind[!kept ? 'full' : kept === r.laid ? 'kept' : 'patched']++;
     r.laid = laid;
@@ -816,26 +1023,37 @@ function* layVenue(r: VenueRows): Generator<void, Laid> {
   };
   for (const address of r.memberOrder) {
     visit(address);
-    if (++n % 5_000 === 0) yield;
+    if (++n % STEP === 0) yield;
   }
   for (const address of r.bookOrder) {
     if (r.members.has(address)) continue;
     visit(address);
-    if (++n % 5_000 === 0) yield;
+    if (++n % STEP === 0) yield;
   }
   return { memberOrder: r.memberOrder, bookOrder: r.bookOrder, map, covered, booksAt, out };
 }
 
-/** The last map with `changed` set in place, while no address came or went (else null: lay it out again). */
-function relaid(r: VenueRows, changed: ReadonlySet<string> | undefined): Laid | null {
+/**
+ * The last map with `changed` set in place, while no address came or went (else null: lay it out again). In steps: the
+ * copy of Hyperliquid's 229k-entry map and the walk of the changed addresses held the API 1.4-1.6 s at a time on
+ * production (profile 2026-11-07 15:41).
+ */
+function* relaid(r: VenueRows, changed: ReadonlySet<string> | undefined): Generator<void, Laid | null> {
   const was = r.laid;
   if (!was || was.memberOrder !== r.memberOrder || was.bookOrder !== r.bookOrder) return null;
   if (!changed?.size) return was;
-  const map = new Map(was.map);
+  // Copied entry by entry (insertion order kept, as new Map(was.map) keeps it).
+  const map = new Map<string, WalletVenue>();
+  let n = 0;
+  for (const [k, v] of was.map) {
+    map.set(k, v);
+    if (++n % (STEP * 8) === 0) yield;
+  }
   let covered = was.covered;
   let booksAt = was.booksAt;
   let lower = false;
   for (const address of changed) {
+    if (++n % STEP === 0) yield;
     const w = r.wv.get(address);
     const old = map.get(address);
     if (!w !== !old) return null; // a WalletVenue where the map has none, or none where it has one: lay it out again
@@ -850,7 +1068,10 @@ function relaid(r: VenueRows, changed: ReadonlySet<string> | undefined): Laid | 
   if (lower) {
     // The newest book went back or out of the count: the newest of the rest.
     booksAt = 0;
-    for (const w of map.values()) if (w.positions) booksAt = Math.max(booksAt, w.at);
+    for (const w of map.values()) {
+      if (w.positions) booksAt = Math.max(booksAt, w.at);
+      if (++n % (STEP * 8) === 0) yield;
+    }
   }
   return { ...was, map, covered, booksAt };
 }
@@ -882,13 +1103,24 @@ function* netSteps(load: CohortLoad, venues: readonly Venue[]): Generator<void, 
     const all = yield* scopeWalletSteps(venues, load.per, mark);
     // Hedged desks hold books (the heatmap prices them) but no cohort counts them (internalWallets.ts).
     const out = new Set<string>();
-    wallets = all.filter((w) => !(outOfCohorts(venues, w.address) && out.add(w.address)));
+    const kept: NettedWallet[] = [];
+    for (let i = 0; i < all.length; i++) {
+      const w = all[i]!;
+      if (outOfCohorts(venues, w.address)) out.add(w.address);
+      else kept.push(w);
+      if (i % (STEP * 8) === 0) yield;
+    }
+    wallets = kept;
     // Kept for the next load to start from: only while these rows are the newest (a request on the
     // load in use while the next one is read nets from it in full, and keeps nothing).
     if (st && st.gen === load.gen && cohortState === st) {
       const at = new Map<string, number>();
-      for (let i = 0; i < wallets.length; i++) at.set(wallets[i]!.address, i);
-      st.nets.set(key, { gen: load.gen, list: wallets, at, out });
+      for (let i = 0; i < wallets.length; i++) {
+        at.set(wallets[i]!.address, i);
+        if (i % (STEP * 8) === 0) yield;
+      }
+      // Asked again: the rows may have moved on while this yielded.
+      if (st.gen === load.gen && cohortState === st) st.nets.set(key, { gen: load.gen, list: wallets, at, out });
     }
   }
   load.scopes.set(key, wallets);
@@ -927,22 +1159,41 @@ function* renet(
     if (outOfCohorts(venues, address)) { out.add(address); return null; }
     return netWallet(address, mine, mark);
   };
+  let n = 0;
   const reshaped = new Set<string>();
-  for (const v of venues) for (const a of st.reshaped.get(v) ?? []) reshaped.add(a);
+  for (const v of venues) for (const a of st.reshaped.get(v) ?? []) { reshaped.add(a); if (++n % STEP === 0) yield; }
   const stale = new Set<string>();
-  for (const v of venues) for (const a of st.changed.get(v) ?? []) if (!reshaped.size || !reshaped.has(a)) stale.add(a);
+  for (const v of venues) {
+    for (const a of st.changed.get(v) ?? []) {
+      if (!reshaped.size || !reshaped.has(a)) stale.add(a);
+      if (++n % STEP === 0) yield;
+    }
+  }
   const inScope = new Set<Venue>(venues);
   for (const k of st.moved) {
     const i = k.indexOf('|');
     const v = k.slice(0, i) as Venue;
     if (!inScope.has(v)) continue;
-    for (const a of st.venues.get(v)?.holders.get(k.slice(i + 1)) ?? []) if (!reshaped.size || !reshaped.has(a)) stale.add(a);
+    for (const a of st.venues.get(v)?.holders.get(k.slice(i + 1)) ?? []) {
+      if (!reshaped.size || !reshaped.has(a)) stale.add(a);
+      if (++n % STEP === 0) yield;
+    }
   }
   yield;
-  const list = reshaped.size ? yield* replace(net, reshaped, st, venues, maps, netted) : net.list.slice();
+  let list: NettedWallet[] | null;
+  if (reshaped.size) list = yield* replace(net, reshaped, st, venues, maps, netted);
+  else {
+    // Copied in steps: one slice() of a 500k list was 0.5 s on production (2026-11-07 15:41).
+    list = [];
+    const from = net.list;
+    for (let i = 0; i < from.length; i++) {
+      list.push(from[i]!);
+      if (i % (STEP * 16) === 0) yield;
+    }
+  }
   if (!list) return null;
   netKind[reshaped.size ? 'moved' : 'copied']++;
-  let n = 0;
+  n = 0;
   for (const address of stale) {
     const i = at.get(address);
     const w = netted(address);
@@ -953,7 +1204,7 @@ function* renet(
     }
     if (!w) return null;
     list[i] = w;
-    if (++n % 5_000 === 0) yield;
+    if (++n % STEP === 0) yield;
   }
   net.list = list;
   return list;
@@ -978,7 +1229,9 @@ function* replace(
     p[0] !== q[0] ? p[0] < q[0] : p[1] !== q[1] ? p[1] < q[1] : a < b;
   const gone: number[] = [];
   const put: Array<{ address: string; place: [number, number]; w: NettedWallet; i: number }> = [];
+  let n = 0;
   for (const address of reshaped) {
+    if (++n % STEP === 0) yield;
     const i = at.get(address);
     if (i !== undefined) gone.push(i);
     const place = placeOf(address);
@@ -1007,7 +1260,10 @@ function* replace(
     }
     return lo;
   };
-  for (const x of put) x.i = indexOf(x.place, x.address);
+  for (const x of put) {
+    x.i = indexOf(x.place, x.address);
+    if (++n % STEP === 0) yield;
+  }
   if (bad) return null;
   yield;
   // Pushed, not written into a preallocated array: that one stays holey, and the sums iterate it slower.
@@ -1019,14 +1275,14 @@ function* replace(
     if (i === list.length) break;
     if (g < gone.length && gone[g] === i) { g++; continue; }
     next.push(list[i]!);
-    if (i % 20_000 === 0) yield;
+    if (i % (STEP * 16) === 0) yield;
   }
   if (next.length !== list.length - gone.length + put.length) return null;
   const first = Math.min(gone[0] ?? Infinity, put[0]?.i ?? Infinity);
-  for (const address of reshaped) at.delete(address);
+  for (const address of reshaped) { at.delete(address); if (++n % STEP === 0) yield; }
   for (let i = first; i < next.length; i++) {
     at.set(next[i]!.address, i);
-    if (i % 20_000 === 0) yield;
+    if (i % (STEP * 16) === 0) yield;
   }
   return next;
 }
@@ -1041,7 +1297,7 @@ function* sumSteps(load: CohortLoad, venues: readonly Venue[], f: CohortFilter):
   let n = 0;
   for (const w of wallets) {
     sum.add(w);
-    if (++n % 5_000 === 0) yield;
+    if (++n % STEP === 0) yield;
   }
   const stats: CohortSums = { cohorts: sum.result(), all: sum.total() };
   if (load.stats.size > 200) load.stats.clear();
@@ -1167,10 +1423,12 @@ async function rebuildBehind(s: IndexStore): Promise<void> {
   const started = Date.now();
   if (rebuilding) return;
   rebuilding = true;
+  mark('coh:rebuild');
   try {
     const p = runBehind(loadSteps(s, started, wantedNow(started)));
     inflight = p;
     cohortLoad = await p;
+    answersMoved();
     built.behind++;
     lastRebuildMs = Date.now() - started;
   } catch {
@@ -1194,6 +1452,7 @@ function loadCohorts(s: IndexStore): CohortLoad {
     // While a rebuild from behind is half way through the rows kept between loads, this one reads
     // its own (in full) and leaves them to it.
     cohortLoad = runNow(loadSteps(s, now, [], !rebuilding));
+    answersMoved();
     built.inPlace++;
   } else if (now - cohortLoad.at >= LOAD_TTL_MS && !rebuilding) {
     // It expired while nobody was asking (the rebuilds stop then). Building it
@@ -1205,6 +1464,8 @@ function loadCohorts(s: IndexStore): CohortLoad {
     void rebuildBehind(s);
   }
   armRebuild(s);
+  // A read after the load's minute starts its rebuild (above): an answer kept for this read is not handed out past it.
+  validFor(cohortLoad.at + LOAD_TTL_MS);
   return cohortLoad;
 }
 
@@ -1254,10 +1515,12 @@ export const _cohortLoad = {
     if (!s) throw new Error('no index');
     const was = cohortLoad;
     cohortLoad = runNow(loadSteps(s, Date.now(), [], false));
+    answersMoved();
     try {
       return fn();
     } finally {
       cohortLoad = was;
+      answersMoved();
     }
   },
   /** Drop the rows kept between loads: the next load reads everything (as after a gap). */
@@ -1291,6 +1554,7 @@ export const _cohortLoad = {
     if (rebuildTimer) clearTimeout(rebuildTimer);
     rebuildTimer = null;
     cohortLoad = null;
+    answersMoved();
     cohortState = null;
     stateToken++;
     loadKind.full = 0;
@@ -1317,7 +1581,36 @@ function thin<T>(rows: T[], max: number): T[] {
 }
 
 /** [t, long, short] over time: the 15-minute series unfiltered, the hourly mix under a filter. */
-function history(s: IndexStore, scope: string, fromT: number, f: CohortFilter, cohort?: CohortId): Map<string, CohortPoint[]> {
+/**
+ * Kept a minute per scope, filter, cohort and start minute (2026-11-08): an asset's series is the cohort_mix rows of every
+ * cohort over up to 30 days with their JSON parsed (~8.6k rows, ~30 MB), read again for each request.
+ */
+const historyKept = new Map<string, { at: number; out: Map<string, CohortPoint[]> }>();
+const HISTORY_KEEP_MS = 60_000;
+
+/** `fromT` = `now` - the range: `now` says when the key (its start minute) moves on, so an answer kept beside it does too. */
+function history(s: IndexStore, scope: string, fromT: number, f: CohortFilter, cohort?: CohortId, now = Date.now()): Map<string, CohortPoint[]> {
+  const minute = Math.floor(fromT / 60_000);
+  const key = `${scope}|${minute}|${f.coin ?? ''}|${f.sector ?? ''}|${cohort ?? ''}`;
+  validFor(now + (minute + 1) * 60_000 - fromT);
+  const hit = historyKept.get(key);
+  if (hit && Date.now() - hit.at < HISTORY_KEEP_MS) {
+    validFor(hit.at + HISTORY_KEEP_MS);
+    return hit.out;
+  }
+  const out = historyRead(s, scope, fromT, f, cohort);
+  if (historyKept.size >= 200) {
+    historyKept.clear();
+    // Every other key is read again from the file on its next use, which may hold rows written since.
+    answersMoved();
+  }
+  const at = Date.now();
+  historyKept.set(key, { at, out });
+  validFor(at + HISTORY_KEEP_MS);
+  return out;
+}
+
+function historyRead(s: IndexStore, scope: string, fromT: number, f: CohortFilter, cohort?: CohortId): Map<string, CohortPoint[]> {
   const out = new Map<string, CohortPoint[]>();
   const push = (c: string, p: CohortPoint) => {
     const l = out.get(c) ?? [];
@@ -1348,7 +1641,17 @@ function history(s: IndexStore, scope: string, fromT: number, f: CohortFilter, c
  * 0 before there is one (never builds one: the heatmap's request path calls it).
  */
 export function internalOiNow(venue: Venue, coin: string): number {
-  return cohortLoad?.internal.get(`${venue}|${coin}`) ?? 0;
+  const k = `${venue}|${coin}`;
+  return cohortLoad?.internal.get(k) ?? pushedInternal?.get(k) ?? 0;
+}
+
+/** The load in use's internal open interest as the cohort thread sent it (cohortThread.ts): the API thread holds no load. */
+let pushedInternal: ReadonlyMap<string, number> | null = null;
+export function setPushedInternal(m: ReadonlyMap<string, number> | null): void { pushedInternal = m; }
+
+/** The load in use's time and internal open interest (null: none yet), for the cohort thread to send on. */
+export function cohortInternal(): { at: number; internal: ReadonlyMap<string, number> } | null {
+  return cohortLoad ? { at: cohortLoad.at, internal: cohortLoad.internal } : null;
 }
 
 /**
@@ -1358,6 +1661,7 @@ export function internalOiNow(venue: Venue, coin: string): number {
  */
 export function excludedNow(): Array<ExcludedWallet & { from: readonly ExcludedFrom[]; equity: number | null; long: number; short: number; coins: Array<{ coin: string; usd: number }>; at: number | null }> {
   const load = cohortLoad;
+  if (load) validFor(load.at + LOAD_TTL_MS);
   return EXCLUDED_WALLETS.map((w) => {
     const b = load?.excluded.get(`${w.venue}|${w.address}`);
     let long = 0;
@@ -1391,7 +1695,8 @@ export function cohortsRead(venues: readonly Venue[], f: CohortFilter): CohortsR
   if (!s) return null;
   const load = loadCohorts(s);
   const stats = statsOf(load, venues, f).cohorts;
-  const series = history(s, scopeKey(venues), Date.now() - RANGE_MS['7d'], f);
+  const now = Date.now();
+  const series = history(s, scopeKey(venues), now - RANGE_MS['7d'], f, undefined, now);
   // The asset picker: every coin held in this scope, unfiltered.
   const coins = statsOf(load, venues, {}).all.markets
     .map((m) => ({ coin: m.coin, sector: m.sector, gross: m.long + m.short }))
@@ -1419,7 +1724,8 @@ export function cohortDetail(venues: readonly Venue[], cohort: CohortId, range: 
   if (!s) return null;
   const load = loadCohorts(s);
   const stat = statsOf(load, venues, f).cohorts.find((x) => x.id === cohort)!;
-  const series = history(s, scopeKey(venues), Date.now() - RANGE_MS[range], f, cohort).get(cohort) ?? [];
+  const now = Date.now();
+  const series = history(s, scopeKey(venues), now - RANGE_MS[range], f, cohort, now).get(cohort) ?? [];
   return {
     venues: [...venues], filter: f, at: load.booksAt, asOf: load.at, range, cohort: stat,
     series: thin(series, 500), coverage: Object.fromEntries(venues.map((v) => [v, load.coverage[v]])),
@@ -1438,7 +1744,14 @@ const SORT_VALUE: Record<WalletSort, (r: CohortWalletRow) => number | null> = {
  */
 function attachWinRates(s: IndexStore, rows: WalletRow[], range: CohortRange): void {
   const byVenue = new Map<Venue, string[]>();
-  for (const r of rows) for (const v of r.venues) byVenue.set(v, [...(byVenue.get(v) ?? []), r.address]);
+  // Pushed: copying the list for every row was quadratic (tens of thousands of rows on a large cohort, 2026-11-08).
+  for (const r of rows) {
+    for (const v of r.venues) {
+      let list = byVenue.get(v);
+      if (!list) byVenue.set(v, (list = []));
+      list.push(r.address);
+    }
+  }
   const stats = new Map<Venue, ReturnType<IndexStore['traderStats']>>();
   for (const [v, list] of byVenue) stats.set(v, s.traderStats(v, range, list));
   for (const r of rows) {
@@ -1496,7 +1809,8 @@ export function cohortFocus(venues: readonly Venue[], f: CohortFilter, range: Co
   const load = loadCohorts(s);
   const { cohorts: stats, all } = statsOf(load, venues, f);
   const total = { long: all.long, short: all.short, upnl: all.upnl, wallets: all.wallets, inProfit: all.inProfit, inLoss: all.inLoss };
-  const hist = history(s, scopeKey(venues), Date.now() - RANGE_MS[range], f);
+  const now = Date.now();
+  const hist = history(s, scopeKey(venues), now - RANGE_MS[range], f, undefined, now);
   return {
     venues: [...venues],
     filter: f,
@@ -1581,6 +1895,7 @@ export function overOiRows(status: unknown, now: number, maxAgeMs = OVER_OI_MAX_
 export function booksOverOi(venues: readonly Venue[], coin?: string | null): BooksOverOi[] {
   const now = Date.now();
   if (!overOiCache || now - overOiCache.at >= OVER_OI_CACHE_MS) overOiCache = { at: now, rows: overOiRows(indexerStatus(), now) };
+  validFor(overOiCache.at + OVER_OI_CACHE_MS);
   return overOiCache.rows.filter((r) => venues.includes(r.venue) && (!coin || r.coin === coin));
 }
 
@@ -1604,6 +1919,9 @@ export function indexerStatus(): unknown {
  */
 export async function cohortsReady(waitMs = READY_WAIT_MS): Promise<void> {
   if (!cohortLoad) {
+    // None under way either (a read before the start's warm-up began): one from behind now, not one in place.
+    const s = reader();
+    if (!inflight && !rebuilding && s && Date.now() - rebuildFailedAt >= 10_000) { lastAsked = Date.now(); void rebuildBehind(s); }
     if (inflight) await inflight.catch(() => undefined);
     return;
   }
@@ -1625,4 +1943,32 @@ export async function cohortsReady(waitMs = READY_WAIT_MS): Promise<void> {
     new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); }),
   ]);
   if (timer) clearTimeout(timer);
+}
+
+const preparing = new Map<string, Promise<void>>();
+
+/**
+ * Before a cohort read: cohortsReady, then what the read will net and sum - done here from behind, in slices, so the
+ * synchronous read finds it made. A set of venues or a filter asked for the first time was netted and summed inside
+ * the read, in place: 0.7 s on a benchmark at production's size (Hyperliquid + Lighter with a coin filter), longer on
+ * server 1, every route waiting. `filters`: those the read sums (`[]`: the netted wallets only).
+ */
+export async function cohortsPrepare(venues: readonly Venue[], filters: readonly CohortFilter[], waitMs = READY_WAIT_MS): Promise<void> {
+  await cohortsReady(waitMs);
+  const load = cohortLoad;
+  if (!load) return;
+  for (const f of filters.length ? filters : [null]) {
+    if (f) note(venues, f); else note(venues);
+    const made = f ? load.stats.has(`${scopeKey(venues)}|${filterKey(f)}`) : load.scopes.has(scopeKey(venues));
+    if (made) continue;
+    const k = `${load.gen}|${scopeKey(venues)}|${f ? filterKey(f) : '-'}`;
+    let p = preparing.get(k);
+    if (!p) {
+      p = runBehind<unknown>(f ? sumSteps(load, venues, f) : netSteps(load, venues), 'coh:prepare')
+        .then(() => undefined, () => undefined)
+        .finally(() => preparing.delete(k));
+      preparing.set(k, p);
+    }
+    await p;
+  }
 }

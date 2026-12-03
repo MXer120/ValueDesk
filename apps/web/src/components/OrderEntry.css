@@ -213,6 +213,11 @@
 /* Nobody at the page (attention.ts): the glare rests as under reduced motion - it repainted the
    ticket's rim 60 times a second for as long as the tab was open. */
 :root[data-still] .oe-fx__glare { animation: none; }
+/* Out of view - the page of the phone's trade carousel the user swiped away from, which the
+   carousel marks `data-off` (MobileCarousel.tsx) - the glare holds where it is: unseen, it still
+   cost a style pass and a paint every frame. Paused, not removed, so it carries on from the same
+   angle when shown. */
+[data-off] .oe-fx__glare { animation-play-state: paused; }
 .panel.oe > :not(.oe-fx) { position: relative; z-index: 1; }
 
 /* 14px at weight 400 - state is carried by colour, never by weight, so the
@@ -312,7 +317,7 @@
   padding: 0 var(--sp-2);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
-  background-color: #3a3a3a;
+  background-color: #1a1a1c;
   background-image: linear-gradient(
     90deg,
     color-mix(in srgb, var(--text) 10%, transparent) 0%,
@@ -1334,7 +1339,7 @@ button.oe-select[aria-expanded='true'] {
   padding: 0;
   border: 0;
   border-radius: 999px;
-  background: #2a2a2a;
+  background: #222224;
   cursor: pointer;
 }
 .oe .oe-switch input::after {
@@ -1544,3 +1549,19 @@ button.oe-select[aria-expanded='true'] {
 .oe-pop__lockcta:hover { background: color-mix(in srgb, var(--text) 10%, var(--bg-elevated)); }
 .oe-pop__lockcta:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .oe-pop__lockcta .dv-devtag { margin: 0; }
+
+/* An order that would use margin copy trading and bots set aside (bots/ReserveWarning.tsx): a warning above the
+   button, which stays pressable. */
+.oe-reserve {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 32%, transparent);
+  color: var(--text); font-size: var(--fs-xs); line-height: 1.4;
+  animation: oe-reserve-in 160ms var(--ease-out, ease-out);
+}
+.oe-reserve__ic { flex: none; margin-top: 1px; color: var(--warn); }
+.oe-reserve__t { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.oe-reserve__t b { color: var(--warn); font-weight: 600; }
+.oe-reserve__t span { color: var(--muted); }
+@keyframes oe-reserve-in { from { opacity: 0; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { .oe-reserve { animation: none; } }

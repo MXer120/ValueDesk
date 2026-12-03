@@ -192,13 +192,14 @@ test('copy existing: on, the leader\'s open positions are joined at the start (a
         buys(LEADER_ID, '1');
         w.leader[0]!.sz = '2';
         await wait(300);
-        assert.ok((await skips(store, s.id)).includes('pre-existing-position'), 'the add on a position held before the start is skipped');
-        assert.equal(size(rt, s.id), 0);
-        // Flat, then a new open: copied.
+        // The add on a position held before the start is copied with the add's share.
+        assert.ok(await until(() => size(rt, s.id) > 0), `the add is copied: ${size(rt, s.id)}`);
+        // Flat (the copy closes with the leader), then a new open: copied in full.
         sells(LEADER_ID, '2');
-        await wait(250);
+        assert.ok(await until(() => size(rt, s.id) === 0), 'closed with the leader');
         buys(LEADER_ID, '1');
-        assert.ok(await until(() => size(rt, s.id) === 0.01), 'the next open after the leader was flat is copied');
+        // In full (the equity is a little lower after the add's round trip and its fees).
+        assert.ok(await until(() => size(rt, s.id) > 0.009), `the next open after the leader was flat is copied: ${size(rt, s.id)}`);
       }
     } finally {
       await rt.stop();
@@ -224,8 +225,7 @@ test('copy existing after a restart: a position the leader opened while no copie
         assert.equal(size(rt, s.id), 0, 'pre-existing: not joined');
         buys(LEADER_ID, '1');
         await wait(300);
-        assert.equal(size(rt, s.id), 0, 'and its add is not copied either');
-        assert.ok((await skips(store, s.id)).includes('pre-existing-position'));
+        assert.ok(await until(() => size(rt, s.id) > 0), `its add is copied with the add's share: ${size(rt, s.id)}`);
       }
     } finally {
       await rt.stop();
@@ -376,9 +376,9 @@ test('BUG a change of the stop-loss, the take-profit, the leverage or the region
     await change({ maxLeverage: 2 });
     assert.deepEqual(live(), [['stop-loss', 72_000, '0.01'], ['take-profit', 120_000, '0.01']], 'at 2x the same shares of the margin are further away');
     await change({ maxLeverage: 5 }, { country: 'DE' });
-    assert.deepEqual(live(), [['stop-loss', 72_000, '0.01'], ['take-profit', 120_000, '0.01']], 'a German follower is capped at 2x: unchanged');
+    assert.deepEqual(live(), [['stop-loss', 76_800, '0.01'], ['take-profit', 96_000, '0.01']], 'a German follower at 5x: no regional cap since 2026-11-10');
     await change({}, { country: 'SG' });
-    assert.deepEqual(live(), [['stop-loss', 76_800, '0.01'], ['take-profit', 96_000, '0.01']], 'outside the EEA 5x again');
+    assert.deepEqual(live(), [['stop-loss', 76_800, '0.01'], ['take-profit', 96_000, '0.01']], 'outside the EEA 5x as well');
     await change({ stopLossPct: null, takeProfitPct: null });
     assert.deepEqual(live(), [], 'both off: nothing rests on SoDEX that could still close the position');
     const n = rec.stops.length;
@@ -543,6 +543,74 @@ test.todo('FINDING "ask me each time": an unanswered prompt holds the follower\'
     const closed = await until(() => size(rt, guarded.id) === 0, 1_000);
     release!(false);
     assert.ok(closed, `the stop-loss close of ${guarded.id} waited for the prompt of ${asking.id}`);
+  } finally {
+    await rt.stop();
+  }
+});
+
+/* ========================================================= held copies ===== */
+
+test('a held (blocked) copy: the follower is reminded once a day; held a week holding nothing, it is stopped with a notice (owner 2026-11-18)', async () => {
+  const w = world();
+  const { rt, notices } = runtime(w, () => new PaperSink());
+  await rt.start();
+  try {
+    await ready();
+    const s = await rt.add(sub({ paper: true }, { id: 'held-1' }));
+    const blocked = await rt.setStatus(s.id, 'blocked', 'The copy key is no longer registered on SoDEX (revoked or replaced). Approve a new one in copy setup.');
+    const t0 = blocked.updatedAt;
+    const held = () => notices.filter((n) => n.ref === s.id && n.kind === 'blocked');
+    const first = held().length;
+    await rt.remindBlocked(t0 + 3_600_000);
+    assert.equal(held().length, first, 'no reminder within the first day');
+    await rt.remindBlocked(t0 + 25 * 3_600_000);
+    assert.equal(held().length, first + 1, 'reminded after a day');
+    assert.match(held().at(-1)!.body, /Still held after 1 day: The copy key/);
+    await rt.remindBlocked(t0 + 30 * 3_600_000);
+    assert.equal(held().length, first + 1, 'once a day only');
+    await rt.remindBlocked(t0 + 50 * 3_600_000);
+    assert.equal(held().length, first + 2);
+    await rt.remindBlocked(t0 + 7 * 86_400_000 + 1);
+    assert.equal(rt.view(s.id)!.subscription.status, 'stopped');
+    assert.ok(notices.some((n) => n.ref === s.id && n.kind === 'stopped' && /held for 7 days/.test(n.body)), 'told it was stopped');
+  } finally {
+    await rt.stop();
+  }
+});
+
+test('a held copy that still holds a position is reminded but never stopped by the wait', async () => {
+  const w = world();
+  const { rt, notices } = runtime(w, () => new PaperSink());
+  await rt.start();
+  try {
+    await ready();
+    const s = await rt.add(sub({ paper: true }, { id: 'held-2' }));
+    buys(LEADER_ID, '1');
+    assert.ok(await until(() => size(rt, s.id) > 0), 'copied');
+    const blocked = await rt.setStatus(s.id, 'blocked', 'The copy key is not available here.');
+    await rt.remindBlocked(blocked.updatedAt + 30 * 86_400_000);
+    assert.equal(rt.view(s.id)!.subscription.status, 'blocked');
+    assert.ok(notices.some((n) => n.ref === s.id && n.kind === 'blocked' && /Still held after 30 days/.test(n.body) && !/stopped/.test(n.body)));
+  } finally {
+    await rt.stop();
+  }
+});
+
+test('a held copy of a busy leader writes its "held" skip once an hour per market, not once per trade', async () => {
+  const w = world();
+  const { rt, store } = runtime(w, () => new PaperSink());
+  await rt.start();
+  try {
+    await ready();
+    const s = await rt.add(sub({ paper: true }, { id: 'held-3' }));
+    await rt.setStatus(s.id, 'blocked', 'The copy key is not available here.');
+    for (let i = 0; i < 5; i++) {
+      buys(LEADER_ID, '1');
+      await wait(60);
+    }
+    await wait(300);
+    const held = (await skips(store, s.id)).filter((r) => r === 'blocked');
+    assert.equal(held.length, 1, `one line for five trades: ${held.length}`);
   } finally {
     await rt.stop();
   }

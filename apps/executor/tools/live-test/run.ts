@@ -155,7 +155,7 @@ function privateKey(v: string | undefined, name: string): Uint8Array {
   return hexToBytes(`0x${h}`);
 }
 
-/** keccak256 of the copy terms text as the web app shows it (apps/web/src/copy/terms.ts COPY_TERMS_HASH). */
+/** keccak256 of the copy terms text as the web app shows it (apps/web/src/copy/terms.ts copyTermsHashOfBuild). */
 async function termsHash(): Promise<string> {
   const mod = (await import(pathToFileURL(join(REPO, 'apps', 'web', 'src', 'legal', 'copyTerms.ts')).href)) as { COPY_TERMS: unknown };
   return bytesToHex(keccak256(utf8(canonicalJSON(mod.COPY_TERMS))));
@@ -335,9 +335,7 @@ async function main(): Promise<number> {
   // The browser target runs in the local dev web, which the runner never starts itself: it must answer, and serve this checkout.
   const web = args.target === 'browser' ? await devWebFor(REPO, args.web) : null;
   if (web) log(`dev web ${web} (this checkout's), in Microsoft Edge${args.headed ? ' (shown)' : ''}`);
-  if (!args.dry && env.LIVE_ACCEPT_TERMS !== COPY_TERMS_VERSION) {
-    throw new Error(`The runner signs the copy terms ${COPY_TERMS_VERSION} in your name. Read them (ValueDesk -> Copy -> terms, or apps/web/src/legal/copyTerms.ts) and set LIVE_ACCEPT_TERMS=${COPY_TERMS_VERSION} in ${args.envFile}.`);
-  }
+  // The owner's test wallets sign the current copy terms themselves (owner 2026-11-27: nothing legal for him to do).
 
   // Wallets: live, the owner's two; dry, throwaway keys that never touch SoDEX or Hyperliquid.
   const fpk = args.dry ? secp256k1.utils.randomPrivateKey() : privateKey(env.LIVE_FOLLOWER_KEY, 'LIVE_FOLLOWER_KEY');
@@ -361,7 +359,14 @@ async function main(): Promise<number> {
   if (args.stop) {
     await target.start();
     const left = await target.algoAct('cancel-all');
-    log(`--stop: the kill switch answered, ${left.filter((x) => x.status === 'running' || x.status === 'waiting').length} still running`);
+    log(`--stop: the kill switch answered, ${left.filter((x) => x.algo.status === 'running' || x.algo.status === 'waiting').length} still running`);
+    // Bots a previous run moved to the VIP executor quote on there: stopped too, or the cleanup closes their positions under them.
+    const onVip = (target as Partial<Pick<HostedTarget, 'cancelAllOnVip'>>).cancelAllOnVip;
+    if (onVip) {
+      const vip = await onVip.call(target);
+      if (vip === null) throw new Error('--stop: the VIP executor did not answer its kill switch, so bots a previous run moved there may still quote: the cleanup would close their positions under them. Run again once it answers.');
+      log(`--stop: the VIP kill switch answered, ${vip.filter((x) => x.algo.status === 'running' || x.algo.status === 'waiting').length} still running`);
+    }
     await new Promise((r) => setTimeout(r, 3_000));
   }
   const observed = await target.observedCountry();
@@ -518,6 +523,17 @@ async function main(): Promise<number> {
       tally.skipped += 1;
       log(`- ${s.id}: skipped (${otherLeader})`);
       continue;
+    }
+    // The wallet's bots live on VIP (moved by an earlier run): the bot scenarios go there.
+    const fv = (target as { followVip?: () => Promise<boolean> }).followVip;
+    if (s.section === 'algo' && fv && (await fv.call(target))) {
+      log("  the wallet's bots run on the VIP executor: this run follows them there");
+      // VIP keeps its own record of the terms (the app signs them there for a moved wallet): accept them there too.
+      const me = await target.me();
+      if (me.terms?.termsVersion !== COPY_TERMS_VERSION) {
+        await target.acceptTerms(country, await termsHash());
+        log(`  copy terms ${COPY_TERMS_VERSION} accepted on the VIP executor`);
+      }
     }
     if (s.leader && !hasLeader) {
       markDone(state, key(s), 'skipped', { error: `no ${leaderKeyName(leaderVenue)} in the env file` });

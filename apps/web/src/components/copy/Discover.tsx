@@ -20,11 +20,11 @@ import { VENUE_BRAND } from '../venueBrand';
 import { PlatformSelect } from '../PlatformSelect';
 import { VENUE_LABEL, vsApi, type BoardWindow, type TraderRow, type Venue } from '../../vsApi';
 import {
-  CATEGORIES, COPY_VENUES, EQUITY_STEPS, GRID_VENUES, GRID_WINDOWS, NO_FILTERS, SCORE_STEPS, SORTS, WIN_RATE_STEPS,
-  filtersActive, isCopyable, kindOf, mixKinds, normaliseFilters, normaliseVenues, scoreRows, shapeGrid, winRateLabel,
+  CATEGORIES, COPY_VENUES, EQUITY_STEPS, GRID_DEFAULT_WINDOW, GRID_VENUES, GRID_WINDOWS, NO_FILTERS, SCORE_STEPS, SORTS, WIN_RATE_STEPS,
+  boardVenues, filtersActive, isCopyable, kindOf, mixKinds, normaliseFilters, normaliseVenues, scoreRows, shapeGrid, winRateLabel,
   type Category, type Filters, type GridKind, type Scored, type SortKey,
 } from './gridModel';
-import { Avatar, CoinRow, CopyButton, ScoreMeter, Spark, TraderCard, ViewButton, WINDOW_SHORT, WinRate, useTraderPeek } from './TraderCard';
+import { AgeHint, Avatar, CoinRow, CopyButton, ScoreMeter, Spark, TraderCard, ViewButton, WINDOW_SHORT, WinRate, useTraderPeek } from './TraderCard';
 import { DotWhale } from './DotWhale';
 import { fmtSignedPct, fmtSignedUsd, isAddress } from './setup';
 import { COPY_COST_BPS, WRONG_SIDE_CAP } from './copyScore';
@@ -38,9 +38,11 @@ interface GridPrefs {
   filters: Filters;
   /** The platforms whose traders the grid shows (the cohorts' venue chips). */
   venues: Venue[];
+  /** 2 once the sort was reset to the highest score (2026-11-27); a choice made after that is kept. */
+  sortV?: number;
 }
 
-const DEFAULT_PREFS: GridPrefs = { category: 'top', sort: 'score', window: '30d', unit: 'usd', view: 'grid', filters: NO_FILTERS, venues: [...GRID_VENUES] };
+const DEFAULT_PREFS: GridPrefs = { category: 'top', sort: 'score', window: GRID_DEFAULT_WINDOW, unit: 'usd', view: 'grid', filters: NO_FILTERS, venues: [...GRID_VENUES] };
 const PAGE = 24;
 
 const keyOf = (r: Pick<TraderRow, 'venue' | 'address'>) => `${r.venue}:${r.address.toLowerCase()}`;
@@ -65,13 +67,16 @@ export function Discover({ onOpen, onCopy, copying, onAddress, onScan }: Discove
   if (legacy === 'sodex' || legacy === 'hyperliquid') { prefs.category = 'top'; prefs.venues = [legacy]; }
   if (!CATEGORIES.some((c) => c.id === prefs.category)) prefs.category = 'top';
   if (!SORTS[kindOf(prefs.category)].some((o) => o.id === prefs.sort)) prefs.sort = 'score';
+  // Once for every browser (owner 2026-11-27: the default is the highest score): a sort kept from before is reset; a
+  // sort picked after this is kept (sortV 2).
+  if (stored?.sortV !== 2) prefs.sort = 'score';
   const kind: GridKind = kindOf(prefs.category);
-  const patch = (p: Partial<GridPrefs>) => setStored({ ...prefs, ...p });
+  const patch = (p: Partial<GridPrefs>) => setStored({ ...prefs, ...p, sortV: 2 });
   const [q, setQ] = useState('');
   const [shown, setShown] = useState(PAGE);
   const w = prefs.window;
   // The chosen platforms, plus the two a copy follows: the hero deals from those whatever is chosen.
-  const read = [...new Set<Venue>([...prefs.venues, ...COPY_VENUES])];
+  const read = boardVenues(prefs.venues);
   const readKey = read.join(',');
 
   const boards = useAsync(
@@ -403,7 +408,7 @@ function ListRow({ s, w, onOpen, onCopy, copying }: {
   copying: boolean;
 }) {
   const { row, score } = s;
-  const { ref, peek, loading } = useTraderPeek(row, w);
+  const { ref, peek, loading, age } = useTraderPeek(row, w);
   const pnl = row.pnl[w] ?? null;
   return (
     <tr ref={ref} className={`cpy-list__row cpy-list__row--${score.kind}`} tabIndex={0} onClick={() => onOpen(row)} onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) onOpen(row); }}>
@@ -418,7 +423,7 @@ function ListRow({ s, w, onOpen, onCopy, copying }: {
       <td className={`num ${pnl === null ? '' : pnl >= 0 ? 'pos' : 'neg'}`}>{fmtSignedUsd(pnl, 0)}</td>
       <td className={`num ${score.roi === null ? '' : score.roi >= 0 ? 'pos' : 'neg'}`}>{fmtSignedPct(score.roi, 1)}</td>
       <td className="num">{row.accountValue == null ? DASH : fmtUsd(row.accountValue, 0)}</td>
-      <td className="cpy-list__curve"><Spark values={peek?.spark ?? null} loading={loading} className="cpy-list__spark" /></td>
+      <td className="cpy-list__curve"><span className="cpy-card__chart"><Spark values={peek?.spark ?? null} loading={loading} className="cpy-list__spark" /><AgeHint age={age} /></span></td>
       <td className="num"><WinRate value={row.winRate} closes={row.winRateCloses} /></td>
       <td><CoinRow assets={row.assets} /></td>
       <td className="num">
@@ -451,7 +456,7 @@ function HowItWorks() {
       <p className="cpy-how__note">
         The copy and counter scores summarise public figures, the same formula for everyone, ranked against the traders on the board (a
         trader on the wrong side of the window scores at most {WRONG_SIDE_CAP}); they are not a recommendation. Past results do not predict future ones. Copy fee up to 0.025% per copied order, on top of SoDEX's fees.
-        Not available in the US, the UK, Canada or sanctioned countries; in the EU and EEA copies are limited to 2x leverage.{' '}
+        Not available in the US, the UK, Canada or sanctioned countries.{' '}
         <a className="fx-link" href="/copy-terms">Copy terms and risks</a>.
       </p>
     </section>

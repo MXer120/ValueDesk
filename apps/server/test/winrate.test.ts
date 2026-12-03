@@ -145,6 +145,18 @@ test('coverage: a venue whose prints name sub-accounts moves only wallets whose 
   s.close();
 });
 
+test('coverage: moving the sub-account venue reads its indices once, not once per row (2026-11-13: 9-14 s a turn)', () => {
+  const s = new IndexStore(':memory:');
+  const N = 1_000;
+  const M = 50_000;
+  for (let i = 0; i < N; i++) s.addCoverage('lighter', `0x${i}`, 'fills', { fromT: 0, toT: T0, exhausted: true }, T0);
+  s.putExtIndex('lighter', Array.from({ length: M }, (_, i) => ({ idx: String(i), address: `0x${i}` })));
+  const t = performance.now();
+  assert.equal(s.advanceCoverage('lighter', ['fills'], T0 - 1, T0 + 1_000, true), N);
+  assert.ok(performance.now() - t < 2_000, 'one pass over the indices, not one per row');
+  s.close();
+});
+
 // --- board rank snapshots and trader stats -------------------------------------------------------
 
 test('store: rank snapshots answer "where was it a day ago", and trader stats round-trip', () => {
@@ -480,5 +492,24 @@ test('store: stream rows inside a REST-read range go a slice at a time, the REST
   assert.ok(pauses >= 2, 'sliced');
   const left = s.db.prepare("SELECT id FROM fills WHERE venue = 'hyperliquid' ORDER BY id").all() as Array<{ id: string }>;
   assert.deepEqual(left.map((r) => r.id), ['later', 'rest']);
+  s.close();
+});
+
+test('store: a REST-read range with no stream rows left is read once and nothing is written (2026-11-09: 39 s a minute)', async () => {
+  const s = new IndexStore(':memory:');
+  const rows: FillRow[] = [];
+  for (let i = 0; i < 9_000; i++) rows.push(fill({ venue: 'hyperliquid', id: `r${i}`, t: T0 + i, src: 1, closedPnl: 0, oid: `o${i}` }));
+  rows.push(fill({ venue: 'hyperliquid', id: 's-late', t: T0 + 8_999, src: 0 }));
+  s.putFills(rows);
+  const changes = () => Number((s.db.prepare('SELECT total_changes() AS n').get() as { n: number }).n);
+  const before = changes();
+  let pauses = 0;
+  await s.dropStreamRowsAsync('hyperliquid', '0xa', T0, T0 + 8_998, async () => { pauses++; });
+  assert.equal(changes(), before, 'no write: only REST rows in the range');
+  // Slices sized by time since 2026-11-23 (store.ts nextDropPage): 250 rows first, doubling while quick, 50 at the least.
+  assert.ok(pauses >= 4 && pauses <= 9_000 / 50, `one pass in slices, not the range again per slice (${pauses})`);
+  await s.dropStreamRowsAsync('hyperliquid', '0xa', T0, T0 + 9_000, async () => {});
+  assert.equal(changes() - before, 1, 'the one stream row in range goes');
+  assert.equal(Number((s.db.prepare("SELECT COUNT(*) AS n FROM fills WHERE venue = 'hyperliquid'").get() as { n: number }).n), 9_000);
   s.close();
 });

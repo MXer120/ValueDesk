@@ -152,8 +152,8 @@ async function browserCopiesReady(env: TestEnv): Promise<void> {
   const review = c.step('Accept the copy trading terms').getByRole('button', { name: 'Review', exact: true });
   if (await review.isVisible()) {
     await review.click();
-    await c.modal.getByRole('checkbox', { name: /^I am 18 or older/ }).check();
-    await c.modal.getByRole('button', { name: 'Sign and accept', exact: true }).click();
+    for (const s of [/^I am at least 18/, /^I am not a US person/, /^I chose the trader/, /^I have read the copy trading terms/]) await c.modal.getByRole('checkbox', { name: s }).check();
+    await c.modal.getByRole('button', { name: 'Sign and accept the terms', exact: true }).click();
     await toast(page, 'Copy trading terms accepted.').waitFor({ state: 'visible', timeout: 30_000 });
   }
   for (const step of ['Approve the copy fee', 'Approve the copy key']) {

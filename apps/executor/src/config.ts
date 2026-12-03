@@ -29,12 +29,18 @@
  *   EXECUTOR_KEY_TTL_DAYS    the longest key lifetime a follower may register (default and at most 180)
  *   EXECUTOR_MAX_COPIES      copies per wallet (default 10)
  *   EXECUTOR_MAX_ALGOS       live algo orders (TWAP, VWAP, ...) per wallet (default 20)
+ *   EXECUTOR_MAX_LIVE_BOTS   real (non-practice) bots running on this executor, all wallets together (default 10:
+ *                            ~10 bots with pushed fills per IP, measured 2026-11-05); a start past it is a 429
+ *   EXECUTOR_VIP_PUBKEY      standard tier: the VIP executor's key-import public key (base64url SPKI, as its /info
+ *                            shows it); a move seals the wallet's key only to this key, never to one read over the wire
  *   EXECUTOR_BUILDER_DB      hosted: the builder ledger (read-only) the copy fee tier is read from, when
  *                            it is on this server
  *   EXECUTOR_BUILDER_URL     hosted: or the API server's GET /api/vs/builder/volume, when the ledger is on
  *                            another server (with EXECUTOR_BUILDER_TOKEN = its VALUESCAN_INTERNAL_TOKEN)
  *   EXECUTOR_LOCAL_ADDRESS   send every request and socket to SoDEX / Hyperliquid from this local
  *                            IP (an address of its own, so another process's rate limit cannot stop copies)
+ *   EXECUTOR_WS_ADDRESSES    hosted: more local addresses (comma-separated, e.g. IPv6 of this server) for extra SoDEX
+ *                            account sockets: SoDEX follows 10 wallets per IP, so each adds 10 bot wallets that stay live
  *   EXECUTOR_ALLOWED_HOSTS   self: host names (comma-separated) besides loopback and IP literals that
  *                            requests may name in their Host header (DNS-rebinding guard)
  *   ALERT_TELEGRAM_TOKEN     the operator's alerts (alerts.ts): a bot token and the chat it writes to,
@@ -63,10 +69,21 @@ export interface ExecutorConfig {
   keyTtlDaysMax: number;
   maxCopiesPerOwner: number;
   maxAlgosPerOwner: number;
+  /** Real bots running on this executor, every wallet together (EXECUTOR_MAX_LIVE_BOTS, default 10). */
+  maxLiveBots: number;
+  /** New practice (paper) bots are taken only when EXECUTOR_PRACTICE_BOTS=1 (off since 2026-11-15). */
+  practiceBots: boolean;
   builderDb: string | null;
   /** The API's builder volume route and its internal token (the ledger on another server). */
   builderUrl: string | null;
   builderToken: string | null;
+  /**
+   * Where a wallet's VIP and fee programs are read (server 1's /api/vs/builder/volume: its `vip` and `fees`): the
+   * builder URL, else that path on the beta URL's server (perksUrlFrom). Found 2026-11-27: server 2 and the VIP box
+   * read the volume from their copy of the ledger (EXECUTOR_BUILDER_DB) and name server 1 only by EXECUTOR_BETA_URL,
+   * so no program ever reached their fees - Beta VIP wallets paid the standard 0.2 bp on every bot order.
+   */
+  perksUrl?: string | null;
   /**
    * EXECUTOR_BETA_URL: the API server's /api/vs/builder/beta (whether a wallet is on the beta list), asked with
    * the builder token. Unset: derived from EXECUTOR_BUILDER_URL (its /volume as /beta); neither: no wallet is.
@@ -74,7 +91,41 @@ export interface ExecutorConfig {
    * wallets real algos are on for (EXECUTOR_LIVE_ALGOS_WALLETS: the test follower).
    */
   betaUrl: string | null;
+  /**
+   * EXECUTOR_CALENDAR_URL: the API server's /api/vs/calendar (public), for a bot's news gate. Unset: derived from
+   * EXECUTOR_BUILDER_URL (same server); neither: no calendar, and a news gate stays open (it says so).
+   */
+  calendarUrl: string | null;
+  /**
+   * VIP (vip.ts): EXECUTOR_TIER 'standard' (default) or 'vip' (the AWS Tokyo box). A standard executor with
+   * EXECUTOR_VIP_URL (the VIP executor's API base, e.g. https://vip.internal/api/copy/v1) offers the move; it asks
+   * EXECUTOR_VIP_CHECK_URL (else the builder URL's server /api/vs/bots/vip) whether a wallet is VIP, unless
+   * EXECUTOR_VIP_OPEN=1 (tests, local runs). Both sides share EXECUTOR_VIP_TOKEN (its own secret, not the API
+   * server's internal token: a leaked VIP token reads nothing on the API server). Unset: no move.
+   */
+  tier: 'standard' | 'vip';
+  vipToken: string | null;
+  vipUrl: string | null;
+  vipCheckUrl: string | null;
+  /**
+   * EXECUTOR_VIP_WALLETS: wallets that are VIP whatever their volume - they may move, are never moved back for volume,
+   * and pay the VIP bot fee (owner 2026-11-09: the overnight live test runs "as a vip ... at vip fee"). Unset: none.
+   */
+  vipWallets: readonly string[];
+  vipOpen: boolean;
+  /** EXECUTOR_VIP_PUBKEY: the VIP executor's pinned key-import public key; unset: no move (the key would go to whatever /info says). */
+  vipPubkey: string | null;
+  /**
+   * The VIP executor's way back (vip.ts BACK): EXECUTOR_STD_URL (the standard executor's API base, https or loopback)
+   * and EXECUTOR_STD_PUBKEY (its pinned key-import public key). Either unset: no wallet is moved back.
+   */
+  stdUrl: string | null;
+  stdPubkey: string | null;
+  /** How often the VIP side asks about its wallets (EXECUTOR_VIP_SWEEP_MS, default 10 min, at least 30 s: tests and live runs). */
+  vipSweepMs: number;
   localAddress: string | null;
+  /** Extra local addresses for SoDEX account sockets (EXECUTOR_WS_ADDRESSES). */
+  wsAddresses: string[];
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   /** The executor id requests are signed for; null = the default (hosted: by network; self: its own, kept in its data). */
   executorId: string | null;
@@ -136,6 +187,53 @@ export function betaUrlFrom(raw: string | undefined, builderRaw: string | undefi
   return u.toString();
 }
 
+/**
+ * A path on the API server (server 1), found from EXECUTOR_BUILDER_URL, else EXECUTOR_BETA_URL (both name that server).
+ * Found live 2026-11-27: server 2 reads the volume from its copy of the ledger (EXECUTOR_BUILDER_DB) and names server 1
+ * only by EXECUTOR_BETA_URL, so with the builder URL alone it had no VIP check (every VIP move failed "VIP status cannot
+ * be checked here", every wallet not on EXECUTOR_VIP_WALLETS) and no calendar (news gates stayed open).
+ */
+function apiPath(path: string, builderRaw: string | undefined, betaRaw: string | undefined): string | null {
+  const b = builderUrl(builderRaw) ?? builderUrl(betaRaw);
+  if (!b) return null;
+  const u = new URL(b);
+  u.pathname = path;
+  u.search = '';
+  return u.toString();
+}
+
+/** EXECUTOR_CALENDAR_URL, else the API server's /api/vs/calendar (from the builder URL, else the beta URL). */
+export function calendarUrlFrom(raw: string | undefined, builderRaw: string | undefined, betaRaw?: string): string | null {
+  if (raw?.trim()) return builderUrl(raw);
+  return apiPath('/api/vs/calendar', builderRaw, betaRaw);
+}
+
+/** EXECUTOR_VIP_CHECK_URL, else the API server's /api/vs/bots/vip (from the builder URL, else the beta URL). */
+export function vipCheckUrlFrom(raw: string | undefined, builderRaw: string | undefined, betaRaw?: string): string | null {
+  if (raw?.trim()) return builderUrl(raw);
+  return apiPath('/api/vs/bots/vip', builderRaw, betaRaw);
+}
+
+/** The builder URL (volume, VIP and programs in one answer), else the API server's /api/vs/builder/volume from the beta URL. */
+export function perksUrlFrom(builderRaw: string | undefined, betaRaw: string | undefined): string | null {
+  return builderUrl(builderRaw) ?? apiPath('/api/vs/builder/volume', undefined, betaRaw);
+}
+
+/** EXECUTOR_VIP_PUBKEY: a base64url SPKI (a P-256 public key is 91 bytes, ~122 characters); unset: null. */
+export function vipPubkeyFrom(raw: string | undefined, name = 'EXECUTOR_VIP_PUBKEY'): string | null {
+  const v = raw?.trim();
+  if (!v) return null;
+  if (!/^[A-Za-z0-9_-]{60,400}$/.test(v)) throw new Error(`${name} must be the other executor's key-import public key (base64url, as its /info shows keyImport.publicKey)`);
+  return v;
+}
+
+/** EXECUTOR_VIP_WALLETS: a list of addresses (no '*': EXECUTOR_VIP_OPEN is that). */
+export function vipWalletsFrom(raw: string | undefined): readonly string[] {
+  const list = (raw ?? '').split(',').map((a) => a.trim().toLowerCase()).filter(Boolean);
+  for (const a of list) if (!ADDRESS.test(a)) throw new Error(`EXECUTOR_VIP_WALLETS holds "${a.slice(0, 12)}...", which is not a wallet address`);
+  return list;
+}
+
 /** EXECUTOR_LIVE_ALGOS_WALLETS: unset is no wallet; '*' every wallet; else a list of addresses. */
 export function liveAlgoWalletsFrom(raw: string | undefined): readonly string[] | '*' {
   const s = raw?.trim() ?? '';
@@ -193,11 +291,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ExecutorConfig
     keyTtlDaysMax: Number.isFinite(ttl) && ttl >= 1 ? Math.min(Math.floor(ttl), 180) : 180,
     maxCopiesPerOwner: Math.max(1, Math.min(50, Number(env.EXECUTOR_MAX_COPIES ?? 10) || 10)),
     maxAlgosPerOwner: Math.max(1, Math.min(100, Number(env.EXECUTOR_MAX_ALGOS ?? 20) || 20)),
+    // 20 live bots per server (owner 2026-11-08): up to 10 wallets get their fills pushed on the account socket, the
+    // others are read by REST, a wallet first when a public print names it (runtime.ts onPrint).
+    practiceBots: env.EXECUTOR_PRACTICE_BOTS === '1',
+    maxLiveBots: Math.max(1, Math.min(1000, Math.floor(Number(env.EXECUTOR_MAX_LIVE_BOTS ?? 20)) || 20)),
     builderDb: env.EXECUTOR_BUILDER_DB?.trim() || null,
     builderUrl: builderUrl(env.EXECUTOR_BUILDER_URL),
     builderToken: env.EXECUTOR_BUILDER_TOKEN?.trim() || null,
     betaUrl: betaUrlFrom(env.EXECUTOR_BETA_URL, env.EXECUTOR_BUILDER_URL),
+    perksUrl: perksUrlFrom(env.EXECUTOR_BUILDER_URL, env.EXECUTOR_BETA_URL),
+    calendarUrl: calendarUrlFrom(env.EXECUTOR_CALENDAR_URL, env.EXECUTOR_BUILDER_URL, env.EXECUTOR_BETA_URL),
+    tier: env.EXECUTOR_TIER?.trim() === 'vip' ? 'vip' : 'standard',
+    vipToken: env.EXECUTOR_VIP_TOKEN?.trim() || null,
+    vipUrl: env.EXECUTOR_VIP_URL?.trim() ? builderUrl(env.EXECUTOR_VIP_URL) : null,
+    vipCheckUrl: vipCheckUrlFrom(env.EXECUTOR_VIP_CHECK_URL, env.EXECUTOR_BUILDER_URL, env.EXECUTOR_BETA_URL),
+    vipOpen: env.EXECUTOR_VIP_OPEN?.trim() === '1',
+    vipWallets: vipWalletsFrom(env.EXECUTOR_VIP_WALLETS),
+    vipPubkey: vipPubkeyFrom(env.EXECUTOR_VIP_PUBKEY),
+    stdUrl: env.EXECUTOR_STD_URL?.trim() ? builderUrl(env.EXECUTOR_STD_URL) : null,
+    stdPubkey: vipPubkeyFrom(env.EXECUTOR_STD_PUBKEY, 'EXECUTOR_STD_PUBKEY'),
+    vipSweepMs: Math.max(30_000, Math.floor(Number(env.EXECUTOR_VIP_SWEEP_MS ?? 600_000)) || 600_000),
     localAddress: env.EXECUTOR_LOCAL_ADDRESS?.trim() || null,
+    wsAddresses: (env.EXECUTOR_WS_ADDRESSES ?? '').split(',').map((x) => x.trim()).filter(Boolean),
     logLevel: level === 'debug' || level === 'warn' || level === 'error' ? level : 'info',
     executorId,
     liveAlgos: env.EXECUTOR_LIVE_ALGOS === '1',

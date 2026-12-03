@@ -23,7 +23,8 @@
  *   <AnalyticsSwitch>   the Cookies page: allow or withdraw ValueDesk's own usage analytics.
  *   openLegalPage()     any component: show a legal page in place (App listens).
  */
-import { Suspense, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { dropBootShell } from '../bootShell';
 import { Modal } from '../components/Modal';
 import { countryName } from '../copy/countries';
 import { LEGAL_LABELS, LEGAL_PAGES, legalForPath, pathForLegal, type LegalPage } from '../router';
@@ -34,12 +35,12 @@ import {
   STATEMENTS,
   acceptBrowse,
   acceptedBefore,
+  adoptRecordedSiteTerms,
   browseAccepted,
   countryProblem,
   lookAround,
   lookedAround,
   setTermsGate,
-  signSiteTerms,
   signedTerms,
   useAcceptanceRevision,
   type TermsRequest,
@@ -52,6 +53,7 @@ import { regionBannerText } from './notices';
 import { siteAccess } from './jurisdictions.mjs';
 import { screeningOf, useScreening } from './screening';
 import { lazyChunk } from '../lazyPage';
+import { pendingInvite } from '../invites/capture';
 import './gate.css';
 
 /* ------------------------------------------------------------ open a page ----- */
@@ -109,6 +111,8 @@ export function SiteGate({ children }: { children: ReactNode }) {
 
 function BlockedShell({ reason }: { reason: string }) {
   const [page, setPage] = useState<LegalPage | null>(() => legalForPath(window.location.pathname));
+  /* The notice takes the screen: index.html's static shell (a picture of the app, bootShell.ts) goes at once. */
+  useLayoutEffect(() => dropBootShell({ fade: false }), []);
   useEffect(() => {
     const onPop = () => setPage(legalForPath(window.location.pathname));
     window.addEventListener('popstate', onPop);
@@ -189,13 +193,17 @@ function TermsForm({ signer, offerOptional, onOpen, onDone }: TermsFormProps) {
   const country = geo.country ?? '';
   const problem = country ? countryProblem(country) : signer ? LOCATION_UNKNOWN : null;
   const ready = confirmed && !busy && (!signer || (!!country && !problem));
+  /** The referral code this browser came with: shown, because the signature joins with it (invites.ts joinByTerms). */
+  const invite = signer ? pendingInvite()?.code ?? null : null;
 
   const accept = async (all: boolean) => {
     setError(null);
     setBusy(all ? 'all' : 'necessary');
     try {
       if (signer) {
-        await signSiteTerms({ provider: signer.provider, owner: signer.owner, country });
+        // One signature for everything: these terms and the copy and bot terms (loaded only now: the texts are large).
+        const { signAllTerms } = await import('../copy/terms');
+        await signAllTerms({ provider: signer.provider, owner: signer.owner, country });
       } else {
         acceptBrowse(STATEMENTS.map((s) => s.id));
       }
@@ -243,26 +251,36 @@ function TermsForm({ signer, offerOptional, onOpen, onDone }: TermsFormProps) {
             <span>Your location</span>
             <b>{country ? `${countryName(country)}, from your connection` : 'unknown'}</b>
           </div>
+          {invite && (
+            <div className="lg-kv">
+              <span>Referral code</span>
+              <b>{invite}</b>
+            </div>
+          )}
           {problem && <p className="lg-err">{problem}</p>}
         </div>
       )}
 
 
       {error && <p className="lg-err" role="alert">{error}</p>}
-      {offerOptional ? (
-        <>
-          <p className="lg-small lg-extras">
-            &ldquo;Accept all&rdquo; also allows ValueDesk&rsquo;s own usage analytics (on its own server, no third party), the Live Feed&rsquo;s video players and usage reports to Reown. <LegalLink page="cookies" onOpen={onOpen}>Details</LegalLink>
-          </p>
-          <div className="lg-pair">
-            <button type="button" className="lg-cta lg-cta--secondary" disabled={!ready} aria-busy={busy === 'necessary' || undefined} onClick={() => void accept(false)}>{label(false)}</button>
-            <button type="button" className="lg-cta" disabled={!ready} aria-busy={busy === 'all' || undefined} onClick={() => void accept(true)}>{label(true)}</button>
-          </div>
-        </>
-      ) : (
-        <button type="button" className="lg-cta" disabled={!ready} aria-busy={!!busy || undefined} onClick={() => void accept(false)}>{label(false)}</button>
-      )}
-      {signer && <p className="lg-hint">Your wallet signs once - free: not a transaction, no gas, no funds move.</p>}
+      {/* The answer as one block - what "Accept all" adds, the two buttons, what the wallet signs - so on a phone it
+          stays at the sheet's foot (gate.css .lg-act) with its words always beside the buttons they explain. */}
+      <div className="lg-act">
+        {offerOptional ? (
+          <>
+            <p className="lg-small lg-extras">
+              &ldquo;Accept all&rdquo; also allows ValueDesk&rsquo;s own usage analytics (on its own server, no third party), the Live Feed&rsquo;s video players and usage reports to Reown. <LegalLink page="cookies" onOpen={onOpen}>Details</LegalLink>
+            </p>
+            <div className="lg-pair">
+              <button type="button" className="lg-cta lg-cta--secondary" disabled={!ready} aria-busy={busy === 'necessary' || undefined} onClick={() => void accept(false)}>{label(false)}</button>
+              <button type="button" className="lg-cta" disabled={!ready} aria-busy={busy === 'all' || undefined} onClick={() => void accept(true)}>{label(true)}</button>
+            </div>
+          </>
+        ) : (
+          <button type="button" className="lg-cta" disabled={!ready} aria-busy={!!busy || undefined} onClick={() => void accept(false)}>{label(false)}</button>
+        )}
+        {signer && <p className="lg-hint">Your wallet signs once - free: not a transaction, no gas, no funds move.{invite ? ` It also joins you with code ${invite}.` : ''}</p>}
+      </div>
     </>
   );
 }
@@ -273,6 +291,7 @@ function TermsFoot({ onOpen }: { onOpen?: (p: LegalPage) => void }) {
     <p className="lg-foot">
       <LegalLink page="terms" onOpen={onOpen}>Terms</LegalLink>
       <LegalLink page="risk" onOpen={onOpen}>Risk</LegalLink>
+      <LegalLink page="copy-terms" onOpen={onOpen}>Copy and bots</LegalLink>
       <LegalLink page="privacy" onOpen={onOpen}>Privacy</LegalLink>
       <LegalLink page="cookies" onOpen={onOpen}>Cookies</LegalLink>
       <span>Version {SITE_TERMS_VERSION}</span>
@@ -322,18 +341,23 @@ export function TermsGate({ hidden, onOpen, address, provider }: {
   };
 
   /* The latest view of the props for the handler, which actions call at any time. */
-  const latest = useRef({ doneFor });
-  latest.current = { doneFor };
+  const latest = useRef({ doneFor, owner });
+  latest.current = { doneFor, owner };
   useEffect(() => {
     setTermsGate((r) => new Promise<boolean>((resolve) => {
       if (latest.current.doneFor(r.owner)) {
         resolve(true);
         return;
       }
-      setPending((cur) => {
+      const ask = () => setPending((cur) => {
         cur?.resolve(false);
         return { ...r, resolve };
       });
+      // Signed in another browser or on another device: known from the executor, not asked again (at most 4 s).
+      const o = r.owner ?? latest.current.owner;
+      if (!o) { ask(); return; }
+      void Promise.race([adoptRecordedSiteTerms(o), new Promise<boolean>((f) => setTimeout(() => f(false), 4_000))])
+        .then(() => (latest.current.doneFor(r.owner) ? resolve(true) : ask()));
     }));
     return () => setTermsGate(null);
   }, []);
@@ -363,7 +387,9 @@ export function TermsGate({ hidden, onOpen, address, provider }: {
     ? accepted ? 'Sign the terms to continue' : 'Accept the terms to continue'
     : changed ? 'Our terms have changed' : 'Welcome to ValueDesk';
   return (
-    <Modal open={!hidden} size="sm" title={title} className="lg-sheet" onClose={close} dismissOnBackdrop={false}>
+    /* The first visit's popup opens by itself: the dialog takes the focus, not its X (a ring on it before anything was
+       touched). Asked for by an action, the X is where focus goes, as in every other dialog. */
+    <Modal open={!hidden} size="sm" title={title} className="lg-sheet" onClose={close} dismissOnBackdrop={false} focusDialog={!pending}>
       <p className="lg-lead">
         {pending
           ? `To ${pending.reason}, ${signer ? 'your wallet signs' : 'please accept'} the terms once.${accepted ? '' : ' Perpetual futures are high-risk: you can lose everything you put in.'}`

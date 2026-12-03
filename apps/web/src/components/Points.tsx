@@ -25,8 +25,9 @@ import {
   type ReferralMode, type SeasonStats, type Standing, type VenueWeek, type VolumeWeights, type WeekInfo,
   type Window, type YourShare,
 } from '../points';
-import { SODEX_SIGNIN_LIVE } from '../sodexProgrammes';
-import { Card, Group, Meter, Row, PeriodSeg, fmtCompactUsd } from './Portfolio';
+import { SODEX_POINTS_SIGNIN_LIVE } from '../sodexProgrammes';
+/* Not './Portfolio': that would bring the whole Portfolio page (tables, history, share cards) into /points. */
+import { Card, Group, Meter, Row, PeriodSeg, fmtCompactUsd } from './portfolio/parts';
 import { DASH, fmt, fmtUsd } from '../format';
 import { useMask } from '../privacy';
 import { PointsAuthError, signInToPoints } from '../pointsAuth';
@@ -133,7 +134,7 @@ export function usePointsContext(
    * changing their mind in the wallet - so it clears the state and says nothing.
    */
   const signIn = useCallback(async () => {
-    if (!SODEX_SIGNIN_LIVE || !address || !provider) return;
+    if (!SODEX_POINTS_SIGNIN_LIVE || !address || !provider) return;
     setSigningIn(true);
     setSignInError(null);
     try {

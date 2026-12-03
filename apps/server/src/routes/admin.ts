@@ -14,13 +14,15 @@
  *   POST /api/admin/builder          {days?}: volume, fees, wallets, tiers (admin/builderStats.ts)
  *   POST /api/admin/users            every wallet ValueDesk knows: volume, fees, tier, activity
  *   POST /api/admin/analytics        {days?}: visitors, pages, time, places, sources, features
- *   POST /api/admin/status           the status of everything (admin/statusView.ts)
+ *   POST /api/admin/overview         the first page in one answer: status as the public page judges it, open
+ *                                    tickets, 14 days of volume and fees, the top 5 wallets, 7 days of visitors
+ *   POST /api/admin/status           the status of everything (admin/statusView.ts), with the public judgement
  *   POST /api/admin/audit            {before?, kind?}: the audit log, newest first
  *   POST /api/admin/page-error       {message, stack, where, route, build, browser}: an error the page hit,
  *                                    into the audit log (the page shows it too - apps/web/src/admin/Crash.tsx)
  *   POST /api/admin/beta             the wallets that may use beta.valuedesk.so (beta/gate.ts reads the list)
- *   POST /api/admin/beta/add         {address, label, action}: put a wallet on it, or rename it (signed)
- *   POST /api/admin/beta/remove      {address, action}: take a wallet off it (signed); out within seconds
+ *   POST /api/admin/beta/add         {address, label}: put a wallet on it, or rename it (the session is enough, owner 2026-11-07)
+ *   POST /api/admin/beta/remove      {address}: take a wallet off it (the session is enough); out within seconds
  *   POST /api/admin/board            the kanban board's cards
  *   POST /api/admin/board/add        {title, detail, area}: a planned feature (the session is enough, owner 2026-11-05)
  *   POST /api/admin/board/move       {id, status}: another column, "reviewed" included (the session is enough)
@@ -40,6 +42,8 @@
  * and every sign-in is told to the owner by Telegram. Everything is in the audit
  * log (admin/store.ts).
  */
+import { inviteService } from './invites.js';
+import { CODE_RE, OURS_CODE, VIP_CODE_DAYS, normCode } from '../invites/claim.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { clientKey } from '../hosted.js';
@@ -55,10 +59,16 @@ import {
   ADMIN_SESSION_TTL_MS, BUILDER_WALLET, adminBearer, adminOriginsFrom, adminPasswordPath, adminWalletsFrom, checkAdminAction, checkAdminSignIn,
   newSessionToken, passwordIsSet, readPasswordHash, verifyPassword,
 } from '../admin/auth.js';
+import { builderService } from '../builder/service.js';
+import { VIP_PROGRAM_FEE, botLadderFee } from '../builder/programs.js';
+import { COPY_LADDER_DAYS, copyLadderFee } from '../builder/tiers.js';
+import { FEE_PRODUCTS, type FeeProduct } from '../admin/store.js';
 import { AdminStore, BOARD_DETAIL_MAX, BOARD_STATUSES, BOARD_TITLE_MAX, TICKET_STATUSES, type BoardStatus, type TicketStatus } from '../admin/store.js';
 import { builderOverview, builderUsers, syncFeeOrders } from '../admin/builderStats.js';
 import { statusOfEverything, type StatusSources } from '../admin/statusView.js';
 import type { AdminActionName } from '../admin/signIn.js';
+import { swr, type Swr } from '../admin/swr.js';
+import { BETA_LIST_TTL_MS } from '../beta/gate.js';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -86,6 +96,10 @@ export const REPLY_MAX = 4000;
 export const BETA_LABEL_MAX = 60;
 /** How often the builder ledger's counted orders are copied (admin/builderStats.ts syncFeeOrders). */
 export const FEE_SYNC_MS = 5 * MINUTE;
+/** A read copies the counted orders again only after this long (the page asks several routes at once). */
+export const SYNC_GAP_MS = 30_000;
+/** How long the executor keeps a wallet's beta answer (apps/executor/src/service.ts betaListed): a change counts for bots within it. */
+export const EXECUTOR_BETA_CACHE_MS = 60_000;
 
 export interface AdminRouteOptions {
   store?: AdminStore;
@@ -105,11 +119,13 @@ export interface AdminRouteOptions {
   limiter?: KeyedLimiter;
   limits?: AdminLimits;
   /** The builder account's balances on SoDEX (tests); default a GET of the gateway, kept a minute. */
-  builderAccount?: () => Promise<BuilderAccount | null>;
+  builderAccount?: (builderId: number) => Promise<BuilderAccount | null>;
   /** Our own wallets: always listed, marked internal (VALUESCAN_ADMIN_INTERNAL_WALLETS). */
   internal?: readonly string[];
   /** Every wallet the copy executor knows (tests); default a GET of its /internal/users, kept a minute. */
   executorUsers?: () => Promise<ExecutorUser[] | null>;
+  /** The executors' overview (tests); default liveExecutorStats. */
+  executorStats?: () => Promise<Array<{ name: string; ok: boolean; stats: Record<string, unknown> | null }>>;
   /** Copy the ledger's counted orders every FEE_SYNC_MS (off in tests). */
   syncTimer?: boolean;
   now?: () => number;
@@ -215,6 +231,38 @@ export async function liveExecutorUsers(env: Readonly<Record<string, string | un
   return value;
 }
 
+/**
+ * The executors' own overview (GET /internal/stats, apps/executor service.ts infraStats): the standard one
+ * (VALUESCAN_ADMIN_EXECUTOR_URL) and, when set, the VIP one (VALUESCAN_ADMIN_VIP_URL). Same token and origin secret as
+ * the user list; 30 s cache; an executor that does not answer is listed as such (owner 2026-11-08: infrastructure and
+ * bot volume across all users on the dev pages).
+ */
+let infraCache: { at: number; value: Array<{ name: string; ok: boolean; stats: Record<string, unknown> | null }> } | null = null;
+export async function liveExecutorStats(env: Readonly<Record<string, string | undefined>> = process.env, now = Date.now()): Promise<Array<{ name: string; ok: boolean; stats: Record<string, unknown> | null }>> {
+  if (infraCache && now - infraCache.at < 30_000) return infraCache.value;
+  const token = env.VALUESCAN_INTERNAL_TOKEN?.trim() ?? '';
+  const secret = env.VALUESCAN_ORIGIN_SECRET?.split(',')[0]?.trim() ?? '';
+  const targets = [
+    { name: 'Standard (server 2)', base: env.VALUESCAN_ADMIN_EXECUTOR_URL?.trim() || 'https://13-140-77-201.sslip.io' },
+    ...(env.VALUESCAN_ADMIN_VIP_URL?.trim() ? [{ name: 'VIP (AWS Tokyo)', base: env.VALUESCAN_ADMIN_VIP_URL.trim() }] : []),
+  ];
+  const value = await Promise.all(targets.map(async (t) => {
+    if (!token) return { name: t.name, ok: false, stats: null };
+    try {
+      const r = await fetch(`${t.base.replace(/\/+$/, '')}/api/copy/v1/internal/stats`, {
+        signal: AbortSignal.timeout(8_000),
+        headers: { accept: 'application/json', 'X-Internal-Token': token, ...(secret ? { 'X-Origin-Verify': secret } : {}) },
+      });
+      const j = (await r.json()) as { stats?: unknown };
+      return r.ok && isRecord(j.stats) ? { name: t.name, ok: true, stats: j.stats } : { name: t.name, ok: false, stats: null };
+    } catch {
+      return { name: t.name, ok: false, stats: null };
+    }
+  }));
+  infraCache = { at: now, value };
+  return value;
+}
+
 export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions = {}) {
   const now = opts.now ?? Date.now;
   const limiter = opts.limiter ?? new KeyedLimiter(5_000);
@@ -229,6 +277,16 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
   const store = (): AdminStore => (storeOpen ??= new AdminStore());
   let feedbackOpen = opts.feedback ?? null;
   const feedback = (): FeedbackStore => (feedbackOpen ??= new FeedbackStore());
+  // The slow outside reads, answered from the last value and refreshed behind it (admin/swr.ts). Tests
+  // that hand their own reads in get them called every time, as before.
+  const executorUsersSwr = swr(async () => liveExecutorUsers(), { freshMs: 60_000, maxStaleMs: 30 * MINUTE });
+  const executorUsers = opts.executorUsers ?? (async () => (await executorUsersSwr.get()).value);
+  const accountSwr = new Map<number, Swr<BuilderAccount | null>>();
+  const builderAccount = opts.builderAccount ?? (async (builderId: number) => {
+    let s = accountSwr.get(builderId);
+    if (!s) accountSwr.set(builderId, (s = swr(() => liveBuilderAccount(builderId), { freshMs: 60_000, maxStaleMs: 30 * MINUTE })));
+    return (await s.get()).value;
+  });
 
   const countryOf = (req: FastifyRequest): string | null => {
     if (!hosted) return null;
@@ -274,6 +332,17 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
   });
 
   /** A write's signature, checked and its nonce spent - or the refusal sent (and audited). */
+  /**
+   * A write the signed-in session is enough for (builder wallet + password, 24 h): paced like a signed one and audited by the
+   * route. The beta list since 2026-11-07 (owner: "i dont want to sign for everyone that gets added to beta"), like the board.
+   */
+  const paced = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    const wait = limiter.take(`write|${session(req).wallet}`, limits.write, now());
+    if (wait === null) return true;
+    void tooMany(reply, wait);
+    return false;
+  };
+
   const signed = (req: FastifyRequest, reply: FastifyReply, action: AdminActionName, target: string, payload: unknown): boolean => {
     const s = session(req);
     const wait = limiter.take(`write|${s.wallet}`, limits.write, now());
@@ -421,14 +490,20 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
 
   // --- numbers --------------------------------------------------------------------------------
 
+  // The counted orders are copied at most every SYNC_GAP_MS on a read (and every FEE_SYNC_MS by the timer):
+  // every page used to copy them again on each of its requests.
+  let syncedAt = -Infinity;
   const ledgerAndTiers = (): { ledger: DatabaseSync; cfg: TiersConfig } | null => {
     const cfg = opts.tiers?.() ?? null;
     const ledger = opts.ledger?.() ?? null;
     if (!cfg || !ledger) return null;
-    try {
-      syncFeeOrders(ledger, store(), cfg.builderId);
-    } catch (e) {
-      app.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'admin: copying the counted orders failed');
+    if (now() - syncedAt >= SYNC_GAP_MS) {
+      try {
+        syncFeeOrders(ledger, store(), cfg.builderId);
+        syncedAt = now();
+      } catch (e) {
+        app.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'admin: copying the counted orders failed');
+      }
     }
     return { ledger, cfg };
   };
@@ -443,7 +518,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const days = Math.max(7, Math.min(120, Number(bodyOf(req).days) || 30));
     const l = ledgerAndTiers();
     if (!l) return { ok: true, builder: null };
-    const account = await (opts.builderAccount ?? (() => liveBuilderAccount(l.cfg.builderId)))().catch(() => null);
+    const account = await builderAccount(l.cfg.builderId).catch(() => null);
     return { ok: true, builder: builderOverview(l.ledger, store(), l.cfg, now(), days), account, tiers: l.cfg.tiers, volumeDays: l.cfg.volumeDays };
   });
 
@@ -452,10 +527,12 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const builder = l ? builderUsers(l.ledger, store(), l.cfg, now()) : [];
     const activity = opts.analytics ? opts.analytics().walletActivity() : new Map();
     const chats = new Map(feedback().adminThreads().filter((t) => t.wallet).map((t) => [t.wallet!, t.id]));
-    const fromExecutor = await (opts.executorUsers ?? (() => liveExecutorUsers()))().catch(() => null);
+    const fromExecutor = await executorUsers().catch(() => null);
     const executor = new Map((fromExecutor ?? []).map((u) => [u.owner, u]));
     const all = new Set<string>([...builder.map((u) => u.address), ...activity.keys(), ...chats.keys(), ...executor.keys(), ...internal]);
     const byAddress = new Map(builder.map((u) => [u.address, u]));
+    const beta = new Set(store().betaWallets().map((w) => w.address));
+    for (const a of beta) all.add(a);
     const users = [...all].map((address) => ({
       address,
       builder: byAddress.get(address) ?? null,
@@ -463,6 +540,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
       executor: executor.get(address) ?? null,
       ticket: chats.get(address) ?? null,
       internal: internal.has(address),
+      beta: beta.has(address),
     }));
     // executorRead false: server 2 could not be read, so its followers and signers are missing from the list.
     return { ok: true, users, builderId: l?.cfg.builderId ?? null, executorRead: fromExecutor !== null };
@@ -474,8 +552,62 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const t = now();
     const to = (Math.floor(t / DAY) + 1) * DAY;
     const a = opts.analytics();
-    return { ok: true, analytics: a.summary(to - days * DAY, to, t), recent: a.recentVisits(50) };
+    return { ok: true, analytics: a.summary(to - days * DAY, to, t), recent: a.recentVisits(25) };
   });
+
+  /**
+   * The first page in one small answer: only what it shows. It used to ask five routes (tickets, builder,
+   * analytics, status, users) for ~25 KB and waited on the slowest - the user list with its read of server 2
+   * - to draw the top five wallets. Status here is the public page's judgement (admin/statusView.ts judge).
+   */
+  app.post('/api/admin/overview', { bodyLimit: 1024 }, async () => {
+    const t = now();
+    const statuses = store().ticketStatuses();
+    const threads = feedback().adminThreads().map((x) => ({ ...x, status: statusOf(statuses, x) }));
+    const open = threads.filter((x) => x.status === 'open').sort((a, b) => b.lastAt - a.lastAt);
+    const l = ledgerAndTiers();
+    const [account, everything] = await Promise.all([
+      l ? builderAccount(l.cfg.builderId).catch(() => null) : Promise.resolve(null),
+      opts.status ? statusOfEverything(opts.status, t) : Promise.resolve(null),
+    ]);
+    let builder: Record<string, unknown> | null = null;
+    let top: Array<{ address: string; volume30d: number; fees: number }> = [];
+    if (l) {
+      const b = builderOverview(l.ledger, store(), l.cfg, t, 14);
+      builder = { builderId: b.builderId, volume: b.volume, fees: b.fees, wallets: b.wallets, days: b.days.map((d) => ({ day: d.day, volume: d.perps + d.spot, fees: d.feePerps + d.feeSpot })) };
+      top = builderUsers(l.ledger, store(), l.cfg, t)
+        .filter((u) => u.volume30d > 0)
+        .sort((x, y) => y.volume30d - x.volume30d)
+        .slice(0, 5)
+        .map((u) => ({ address: u.address, volume30d: u.volume30d, fees: u.fees.perps + u.fees.spot }));
+    }
+    let visitors: Record<string, unknown> | null = null;
+    if (opts.analytics) {
+      const to = (Math.floor(t / DAY) + 1) * DAY;
+      const s = opts.analytics().summary(to - 7 * DAY, to, t) as { totals?: Record<string, unknown> };
+      visitors = s.totals ?? null;
+    }
+    const exec = everything?.executor as { reachable?: boolean; ms?: number; readAt?: number; health?: Record<string, unknown> } | undefined;
+    return {
+      ok: true,
+      at: t,
+      status: everything ? {
+        judged: everything.judged,
+        executor: exec ? {
+          reachable: !!exec.reachable, ms: exec.ms ?? null, readAt: exec.readAt ?? null,
+          ok: !!exec.health?.ok, brake: exec.health?.brake ?? null, copies: exec.health?.copies ?? null, algos: exec.health?.algos ?? null,
+        } : null,
+      } : null,
+      tickets: { open: open.length, total: threads.length, latest: open.slice(0, 5).map((x) => ({ id: x.id, lastAt: x.lastAt, lastText: x.lastText.slice(0, 160), category: x.category })) },
+      builder,
+      account,
+      top,
+      visitors,
+      beta: store().betaWallets().length,
+    };
+  });
+
+  app.post('/api/admin/infra', { bodyLimit: 1024 }, async () => ({ ok: true, executors: await (opts.executorStats ?? (() => liveExecutorStats()))().catch(() => []) }));
 
   app.post('/api/admin/status', { bodyLimit: 1024 }, async () => {
     if (!opts.status) return { ok: true, status: null };
@@ -499,7 +631,16 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
 
   // --- the beta list (beta.valuedesk.so) ------------------------------------------------------
 
-  app.post('/api/admin/beta', { bodyLimit: 1024 }, async () => ({ ok: true, wallets: store().betaWallets() }));
+  /**
+   * The list, and how fast a change counts where: the beta site's lock reads it every BETA_LIST_TTL_MS
+   * (beta/gate.ts), the main site's page asks per wallet (routes/builder.ts /api/vs/beta/listed, kept a
+   * minute in the tab), the executor asks per wallet and keeps the answer EXECUTOR_BETA_CACHE_MS.
+   */
+  app.post('/api/admin/beta', { bodyLimit: 1024 }, async () => ({
+    ok: true,
+    wallets: store().betaWallets(),
+    takesEffect: { betaSiteMs: BETA_LIST_TTL_MS, mainSiteMs: 60_000, executorMs: EXECUTOR_BETA_CACHE_MS },
+  }));
 
   app.post('/api/admin/beta/add', { bodyLimit: 4 * 1024 }, async (req, reply) => {
     const b = bodyOf(req);
@@ -507,7 +648,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const label = typeof b.label === 'string' ? b.label.replace(/\s+/g, ' ').trim() : '';
     if (!/^0x[0-9a-f]{40}$/.test(address)) return reply.code(400).send({ ok: false, error: 'address must be a 0x wallet address' });
     if (label.length > BETA_LABEL_MAX) return reply.code(400).send({ ok: false, error: `the name must be at most ${BETA_LABEL_MAX} characters` });
-    if (!signed(req, reply, 'beta.add', address, { address, label })) return reply;
+    if (!paced(req, reply)) return reply;
     const s = session(req);
     const added = store().addBetaWallet(address, label, s.wallet, now());
     store().audit({ kind: 'beta.add', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { address, label, added } }, now());
@@ -518,11 +659,112 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const b = bodyOf(req);
     const address = typeof b.address === 'string' ? b.address.trim().toLowerCase() : '';
     if (!/^0x[0-9a-f]{40}$/.test(address)) return reply.code(400).send({ ok: false, error: 'address must be a 0x wallet address' });
-    if (!signed(req, reply, 'beta.remove', address, { address })) return reply;
+    if (!paced(req, reply)) return reply;
     const s = session(req);
     const removed = store().removeBetaWallet(address);
     store().audit({ kind: 'beta.remove', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { address, removed } }, now());
     return { ok: true, removed, wallets: store().betaWallets() };
+  });
+
+  // --- fee programs (owner 2026-11-08: lower fees for chosen wallets, for a while) ---------------
+  // A fee in tenths of a bp (0 and up) or "vip" (the lowest tier of each product), on some of perps, spot, copy and
+  // bots, from a time until a time (or until ended). The lowest of tier, programs and VIP is paid; the server and the
+  // executor work it out on every read, so an ended program puts the wallet back on its volume tier by itself.
+  app.post('/api/admin/fees', { bodyLimit: 1024 }, async () => ({ ok: true, programs: store().feePrograms(), products: FEE_PRODUCTS }));
+
+  app.post('/api/admin/fees/lookup', { bodyLimit: 4 * 1024 }, async (req, reply) => {
+    const b = bodyOf(req);
+    const address = typeof b.address === 'string' ? b.address.trim().toLowerCase() : '';
+    if (!/^0x[0-9a-f]{40}$/.test(address)) return reply.code(400).send({ ok: false, error: 'address must be a 0x wallet address' });
+    const svc = builderService();
+    const cfg = svc.tiers.current();
+    const t = now();
+    const terms = svc.terms({ address, nonce: '0'.repeat(32), client: 'admin', hint: false });
+    const vol14 = cfg ? svc.volumeUsd(cfg.builderId, address, COPY_LADDER_DAYS) : null;
+    const lw = svc.loweredFor(address, t);
+    const tierFee = { perps: terms.ok && 'fee' in terms ? terms.fee.perps : null, spot: terms.ok && 'fee' in terms ? terms.fee.spot : null, copy: copyLadderFee(vol14 ?? 0), bots: botLadderFee(vol14 ?? 0) };
+    const pays = Object.fromEntries(FEE_PRODUCTS.map((p) => {
+      const low = lw.fees[p];
+      // perps/spot: the terms already carry the lowered fee (BuilderService.settle); copy/bots as the executor works it out.
+      const fee = p === 'perps' || p === 'spot' ? tierFee[p] : Math.min(tierFee[p], low?.fee ?? Infinity);
+      return [p, { fee, why: low && (fee === low.fee) ? low.why : 'Volume tier', until: low && fee === low.fee ? low.until : null }];
+    }));
+    return { ok: true, address, vip: lw.vip, vip14dUsd: svc.vipOf(address)?.volumeUsd ?? null, volume14dUsd: vol14, pays, programs: store().feePrograms().filter((g) => g.address === address) };
+  });
+
+  app.post('/api/admin/fees/add', { bodyLimit: 64 * 1024 }, async (req, reply) => {
+    const b = bodyOf(req);
+    const bad = (error: string) => reply.code(400).send({ ok: false, error });
+    const raw = Array.isArray(b.addresses) ? b.addresses : [];
+    const addresses = [...new Set(raw.map((x) => (typeof x === 'string' ? x.trim().toLowerCase() : '')))];
+    if (!addresses.length || addresses.length > 500) return bad('give 1 to 500 wallet addresses');
+    if (addresses.some((a) => !/^0x[0-9a-f]{40}$/.test(a))) return bad('every address must be a 0x wallet address');
+    const products = Array.isArray(b.products) ? [...new Set(b.products.filter((p): p is FeeProduct => (FEE_PRODUCTS as readonly unknown[]).includes(p)))] : [];
+    if (!products.length) return bad('choose at least one product: perps, spot, copy, bots');
+    const fee = b.fee === 'vip' ? VIP_PROGRAM_FEE : Number(b.fee);
+    if (fee !== VIP_PROGRAM_FEE && (!Number.isInteger(fee) || fee < 0 || fee > 2000)) return bad('fee must be "vip" or a whole number of tenths of a bp, 0 or more');
+    const from = b.from === undefined || b.from === null ? now() : Number(b.from);
+    const until = b.until === undefined || b.until === null ? null : Number(b.until);
+    if (!Number.isSafeInteger(from) || (until !== null && (!Number.isSafeInteger(until) || until <= from))) return bad('from and until must be times in ms, until after from');
+    const label = typeof b.label === 'string' ? b.label.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    const payload = { addresses, products, fee: b.fee === 'vip' ? 'vip' : fee, from, until, label };
+    if (!signed(req, reply, 'fees.add', addresses.length === 1 ? addresses[0]! : `${addresses.length} wallets`, payload)) return reply;
+    const s = session(req);
+    const ids = store().addFeePrograms({ addresses, products, fee, from, until, label, by: s.wallet }, now());
+    store().audit({ kind: 'fees.add', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { ...payload, ids } }, now());
+    return { ok: true, ids, programs: store().feePrograms() };
+  });
+
+  app.post('/api/admin/fees/end', { bodyLimit: 4 * 1024 }, async (req, reply) => {
+    const b = bodyOf(req);
+    const id = Number(b.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return reply.code(400).send({ ok: false, error: 'id must be a program id' });
+    if (!signed(req, reply, 'fees.end', String(id), { id })) return reply;
+    const s = session(req);
+    const ended = store().endFeeProgram(id, now());
+    store().audit({ kind: 'fees.end', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { id, ended } }, now());
+    return { ok: true, ended, programs: store().feePrograms() };
+  });
+
+  // --- VIP referral codes (owner 2026-11-25) -----------------------------------------------------
+  // A code upgraded here gives whoever joins with it the VIP fee for VIP_CODE_DAYS. A VIP wallet's code does so by itself.
+  const codeRows = () => {
+    const st = inviteService().store;
+    const t = now();
+    return st.vipCodes().map((c) => ({ ...c, owner: st.ownerOfCode(c.code), ...st.joinsOfCode(c.code, t) }));
+  };
+  app.post('/api/admin/codes', { bodyLimit: 4 * 1024 }, async (req, reply) => {
+    const raw = bodyOf(req).code;
+    if (raw === undefined) return { ok: true, days: VIP_CODE_DAYS, codes: codeRows() };
+    const code = normCode(String(raw));
+    if (!CODE_RE.test(code) || code === OURS_CODE) return reply.code(400).send({ ok: false, error: 'not a trader\'s referral code' });
+    if (!paced(req, reply)) return reply;
+    const svc = inviteService();
+    const owner = await svc.ownerOf(code);
+    if (owner === undefined) return reply.code(503).send({ ok: false, error: 'SoDEX did not answer' });
+    return { ok: true, code, owner, vip: owner ? svc.isVip(owner, true) : false, upgraded: svc.store.isVipCode(code), ...svc.store.joinsOfCode(code, now()) };
+  });
+  app.post('/api/admin/codes/add', { bodyLimit: 4 * 1024 }, async (req, reply) => {
+    const code = normCode(String(bodyOf(req).code ?? ''));
+    if (!CODE_RE.test(code) || code === OURS_CODE) return reply.code(400).send({ ok: false, error: 'not a trader\'s referral code' });
+    if (!signed(req, reply, 'codes.add', code, { code })) return reply;
+    const svc = inviteService();
+    const owner = await svc.ownerOf(code);
+    if (owner === undefined) return reply.code(503).send({ ok: false, error: 'SoDEX did not answer' });
+    if (owner === null) return reply.code(409).send({ ok: false, error: 'SoDEX has no such referral code' });
+    const s = session(req);
+    const added = svc.store.addVipCode(code, s.wallet, now());
+    store().audit({ kind: 'codes.add', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { code, owner, added } }, now());
+    return { ok: true, added, codes: codeRows() };
+  });
+  app.post('/api/admin/codes/remove', { bodyLimit: 4 * 1024 }, async (req, reply) => {
+    const code = normCode(String(bodyOf(req).code ?? ''));
+    if (!CODE_RE.test(code)) return reply.code(400).send({ ok: false, error: 'not a referral code' });
+    if (!signed(req, reply, 'codes.remove', code, { code })) return reply;
+    const s = session(req);
+    const removed = inviteService().store.removeVipCode(code);
+    store().audit({ kind: 'codes.remove', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { code, removed } }, now());
+    return { ok: true, removed, codes: codeRows() };
   });
 
   // --- the kanban board (sessions write through tools/board.ts) ---------------------------------

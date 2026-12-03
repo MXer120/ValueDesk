@@ -39,6 +39,7 @@ import { isIP } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { KeyedLimiter, type Limit } from './rateLimit.js';
 import { isSiteOrigin, normaliseOrigin } from './origin.js';
+import type { FreshId } from './ops/statusModel.js';
 
 // --- the allow-list ------------------------------------------------------------
 
@@ -104,9 +105,20 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   // visitor costs no upstream call beyond the route's one a minute and one per 10 s (routes/sodexLottery.ts).
   { method: 'GET', url: '/api/vs/sodex/lottery/meta', cls: 'read' },
   { method: 'GET', url: '/api/vs/sodex/lottery/feed', cls: 'read' },
+  // What boxes paid per tier, from the chain (routes/boxRewards.ts): one document, refreshed in the route.
+  { method: 'GET', url: '/api/vs/sodex/lottery/rewards', cls: 'read' },
+  // The signed-in Blind Box (routes/sodexLotteryUser.ts): the user's SoDEX token passed to SoDEX's box host, which sends
+  // no CORS. Its reads by allow-list; an open or a merge only with the wallet's own EIP-712 signature; a claim of earned
+  // boxes. Nothing kept. Its own limits in the route.
+  { method: 'GET', url: '/api/vs/sodex/lottery/u/*', cls: 'upstream' },
+  { method: 'POST', url: '/api/vs/sodex/lottery/u/box/open', cls: 'write' },
+  { method: 'POST', url: '/api/vs/sodex/lottery/u/box/merge', cls: 'write' },
+  { method: 'POST', url: '/api/vs/sodex/lottery/u/treasure/open', cls: 'write' },
   // Wealth's maintenance flag: same reason, same route file, read once every 30 s.
   { method: 'GET', url: '/api/vs/sodex/wealth/maintenance', cls: 'read' },
   { method: 'GET', url: '/api/vs/sodex/oi-excluded', cls: 'read' },
+  // SoPoints difficulty: the big accounts' daily volume and OI (valuedesk/sodex/mmDaily.ts), cached an hour.
+  { method: 'GET', url: '/api/vs/sodex/mm-daily', cls: 'upstream' },
   { method: 'GET', url: '/api/vs/cohorts/focus', cls: 'read' },
   { method: 'GET', url: '/api/vs/cohorts/wallets', cls: 'read' },
   // The liquidation heatmap (indexer/liqRead.ts): the cohort books, priced; the venues' market
@@ -169,6 +181,8 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'GET', url: '/api/vs/wallet/fills', cls: 'read' },
   // The copy cards' hint: each Hyperliquid wallet's newest indexed fill time, one index step per wallet, kept a minute.
   { method: 'GET', url: '/api/vs/last-trades', cls: 'read' },
+  // The Copy page's cards read ahead by the server (valuedesk/copyCards.ts): held answers only, no upstream read per request.
+  { method: 'GET', url: '/api/vs/copy/cards', cls: 'read' },
   // The public status page (routes/status.ts, ops/status.ts): one report for everyone, rebuilt at most every 30 s.
   { method: 'GET', url: '/api/vs/status', cls: 'read' },
   { method: 'GET', url: '/api/vs/status/feed', cls: 'read' },
@@ -195,6 +209,36 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'GET', url: '/api/vs/username/check', cls: 'read' },
   { method: 'POST', url: '/api/vs/username', cls: 'write' },
   { method: 'POST', url: '/api/vs/username/change', cls: 'write' },
+  // Published ValueDesk indexes (routes/vdIndexes.ts): the list, one index and an index's picture by its hash from
+  // indexes.db, a wallet's signed publish (with the picture's checked bytes) and take-down (tighter limit in the route).
+  // No upstream call.
+  { method: 'GET', url: '/api/vs/indexes', cls: 'read' },
+  { method: 'GET', url: '/api/vs/indexes/:id', cls: 'read' },
+  { method: 'GET', url: '/api/vs/indexes/image/:hash', cls: 'read' },
+  { method: 'POST', url: '/api/vs/indexes/publish', cls: 'write' },
+  { method: 'POST', url: '/api/vs/indexes/unpublish', cls: 'write' },
+  // Referrals and fee credits (routes/invites.ts): a SoDEX code's check, a wallet's credits, a signed join.
+  { method: 'GET', url: '/api/vs/invites/check', cls: 'read' },
+  { method: 'GET', url: '/api/vs/invites/me', cls: 'read' },
+  { method: 'POST', url: '/api/vs/invites/join', cls: 'write' },
+  // SoPoints sign-in relay (routes/pointsAuth.ts): SoDEX's nonce and the signed sign-in text, nothing else.
+  { method: 'POST', url: '/api/vs/sodex-auth/nonce', cls: 'auth' },
+  { method: 'POST', url: '/api/vs/sodex-auth/verify', cls: 'auth' },
+  // The SoPoints week log (routes/sopointsLog.ts): a signed-in wallet's weeks as SoDEX answered them.
+  { method: 'POST', url: '/api/vs/sopoints/log', cls: 'write' },
+  // The SoPoints estimate (routes/sopointsEstimate.ts): weeks priced by the model that stays on this server.
+  { method: 'POST', url: '/api/vs/sopoints/estimate', cls: 'write' },
+  // ValueChain NFT floors (routes/nftFloors.ts): valuemint.store's summary and open listings, read every ten minutes.
+  { method: 'GET', url: '/api/vs/nft/floors', cls: 'upstream' },
+  // SSI index quote (routes/ssiQuote.ts): one call to SoDEX's Wealth host for a maker's signed order.
+  { method: 'POST', url: '/api/vs/wealth/ssi-quote', cls: 'upstream' },
+  // Fund info (routes/wealthInfo.ts): SoDEX's CMS, keystone's holdings and quote, a vault's detail, each cached in the
+  // route (5 to 60 minutes), so most answers cost no upstream call; a new fund or language can.
+  { method: 'GET', url: '/api/vs/wealth/info', cls: 'upstream' },
+  // USDC Earn's daily share price (routes/wealthInfo.ts): one Morpho call an hour at most, cached in the route.
+  { method: 'GET', url: '/api/vs/wealth/history', cls: 'read' },
+  // What sodex.com lists (routes/wealthInfo.ts): from the same cached CMS file as the fund info.
+  { method: 'GET', url: '/api/vs/wealth/listing', cls: 'read' },
   // The builder fee a wallet owes, signed (routes/builder.ts, docs/BUILDER-TIERS.md §3). Asking is a
   // read of this server's own ledger and one signature. A hint is what later costs SoDEX reads from
   // this server's address, so a request that carries one counts as `upstream` too.
@@ -206,6 +250,13 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'GET', url: '/api/vs/builder/beta', cls: 'read' },
   // Whether one wallet is on the beta list, for the page (routes/builder.ts): what it offers, never what runs.
   { method: 'GET', url: '/api/vs/beta/listed', cls: 'read' },
+  // Bots (routes/valuedesk.ts, routes/builder.ts): what a new maker bot would pay per market, the market
+  // conditions board, and one wallet's VIP progress. About markets or one asked-for wallet, nobody else.
+  { method: 'GET', url: '/api/vs/bots/markets', cls: 'read' },
+  { method: 'GET', url: '/api/vs/bots/regime', cls: 'read' },
+  { method: 'GET', url: '/api/vs/bots/vip', cls: 'read' },
+  // Whether real bots are open for every wallet (routes/builder.ts): one switch, nobody's data.
+  { method: 'GET', url: '/api/vs/bots/access', cls: 'read' },
   // Deep links by SoDEX account id: the index's leaderboard map, on-chain as a fallback.
   { method: 'GET', url: '/api/feed/account', cls: 'upstream' },
   // Global, not per-user (until the web reads alpha-biz directly).
@@ -227,6 +278,7 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'POST', url: '/api/admin/builder', cls: 'admin' },
   { method: 'POST', url: '/api/admin/users', cls: 'admin' },
   { method: 'POST', url: '/api/admin/analytics', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/overview', cls: 'admin' },
   { method: 'POST', url: '/api/admin/status', cls: 'admin' },
   { method: 'POST', url: '/api/admin/audit', cls: 'admin' },
   { method: 'POST', url: '/api/admin/page-error', cls: 'admin' },
@@ -236,6 +288,16 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'POST', url: '/api/admin/board', cls: 'admin' },
   { method: 'POST', url: '/api/admin/board/add', cls: 'admin' },
   { method: 'POST', url: '/api/admin/board/move', cls: 'admin' },
+  // Bots & servers (2026-11-08) and the fee programs: registered in routes/admin.ts but missing here, so production
+  // answered 404 and the dev page said "the internal token is missing" (2026-11-10). hosted.test.ts now checks both lists.
+  { method: 'POST', url: '/api/admin/infra', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/fees', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/fees/add', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/fees/end', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/fees/lookup', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/codes', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/codes/add', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/codes/remove', cls: 'admin' },
   // The beta channel's sign-in (routes/beta.ts): registered by the beta API only (VALUESCAN_CHANNEL=beta),
   // a 404 on the main one. A listed wallet's BetaSignIn for a 7-day token (beta/gate.ts).
   { method: 'POST', url: '/api/beta/session', cls: 'auth' },
@@ -597,6 +659,45 @@ export interface GateOptions {
   /** Routes answered to a caller on this instance only (default ON_INSTANCE_ROUTES). */
   onInstance?: readonly HostedRoute[];
   limiter?: KeyedLimiter;
+  /** Where the minute's count of 429s goes (LimitedCount), when there were any. */
+  log?: (obj: Record<string, unknown>, msg: string) => void;
+}
+
+/**
+ * The per-client limits' refusals, counted (2026-11-18, maps F13: many phones can share one carrier address, and every
+ * one of them counts against the same `read|<address>` bucket). Numbers only - never an address: per limit class, how
+ * many 429s, from how many clients, the most from one client, and the route patterns refused most. `flush` gives the
+ * minute's count and starts the next; the gate logs it once a minute when there was any, so whether the limits bite
+ * real users (many clients with a few each) or one runaway (one client with all of them) can be read from the journal.
+ */
+export class LimitedCount {
+  private byClass = new Map<string, number>();
+  private byClient = new Map<string, number>();
+  private byRoute = new Map<string, number>();
+  /** Since the start, per class. */
+  readonly total: Record<string, number> = {};
+
+  note(cls: string, client: string, route: string): void {
+    this.byClass.set(cls, (this.byClass.get(cls) ?? 0) + 1);
+    // Bounded: a flood of addresses counts as many clients without holding them all.
+    if (this.byClient.size < 10_000 || this.byClient.has(client)) this.byClient.set(client, (this.byClient.get(client) ?? 0) + 1);
+    this.byRoute.set(route, (this.byRoute.get(route) ?? 0) + 1);
+    this.total[cls] = (this.total[cls] ?? 0) + 1;
+  }
+
+  flush(): { refused: Record<string, number>; clients: number; mostFromOne: number; routes: Array<[string, number]> } | null {
+    if (!this.byClass.size) return null;
+    const out = {
+      refused: Object.fromEntries(this.byClass),
+      clients: this.byClient.size,
+      mostFromOne: Math.max(0, ...this.byClient.values()),
+      routes: [...this.byRoute].sort((a, b) => b[1] - a[1]).slice(0, 5),
+    };
+    this.byClass.clear();
+    this.byClient.clear();
+    this.byRoute.clear();
+    return out;
+  }
 }
 
 /**
@@ -624,6 +725,16 @@ export function installHostedGate(app: FastifyInstance, o: GateOptions): KeyedLi
   const routes = o.routes ?? HOSTED_ROUTES;
   const onInstance = o.onInstance ?? ON_INSTANCE_ROUTES;
   const secrets = originSecretDigests(o.cfg.originSecrets);
+  const limited = new LimitedCount();
+  if (o.log) {
+    const log = o.log;
+    const every = setInterval(() => {
+      const m = limited.flush();
+      if (m) log({ ...m, total: { ...limited.total } }, 'hosted gate: requests refused by the per-client limits in the last minute');
+    }, 60_000);
+    every.unref?.();
+    app.addHook('onClose', async () => clearInterval(every));
+  }
   app.addHook('onRequest', async (req, reply) => {
     if (req.method === 'OPTIONS') return;
     const pattern = req.routeOptions?.url;
@@ -640,9 +751,11 @@ export function installHostedGate(app: FastifyInstance, o: GateOptions): KeyedLi
     if (route.method === 'POST' && !isSiteOrigin(req.headers.origin, route.cls === 'admin' ? o.admin ?? [] : o.site)) {
       return reply.code(403).send({ error: 'origin not allowed', source: 'server' });
     }
-    for (const { key, limit } of limitsFor(route, req.query, o.cfg.limits, clientKey(req.ip))) {
+    const who = clientKey(req.ip);
+    for (const { key, limit } of limitsFor(route, req.query, o.cfg.limits, who)) {
       const wait = limiter.take(key, limit);
       if (wait !== null) {
+        limited.note(key.slice(0, key.indexOf('|')), who, route.url);
         reply.header('Retry-After', String(wait));
         return reply.code(429).send({ error: `too many requests - wait ${wait}s`, source: 'server' });
       }
@@ -724,6 +837,14 @@ export interface IndexerHealth {
      */
     oiPct?: Record<string, number | null>;
   } | null;
+  /** Write steps queued and not run yet (the indexer's flushBacklog). Null: not published. */
+  flushBacklog: number | null;
+  /**
+   * How current each dataset is, in ms as of `at` (what each figure is and its target: ops/statusModel.ts
+   * FRESH_TARGETS). Null for a figure the indexer does not publish (one older than 2026-11-09 has no liqStep, flow
+   * or writes) or has none of yet (no heatmap write, no trade, no build since its start).
+   */
+  fresh: Record<Exclude<FreshId, 'hl'>, number | null>;
 }
 
 /** A venue or lane name. Never an address (0x...), a path or anything long. */
@@ -780,6 +901,36 @@ export function indexerHealth(status: unknown): IndexerHealth | null {
     lastBuildMs: amount(status.lastBuildMs),
     errorSinceStart: Boolean(status.lastError),
     liq: liqHealth(status.cohorts),
+    flushBacklog: amount(status.flushBacklog),
+    fresh: freshHealth(status),
+  };
+}
+
+/** The heatmap's levels are written every 2 min (cohortTracker.ts LIQ_NOW_MS); a history step rides on that write. */
+const LIQ_WRITE_MS = 2 * 60_000;
+/** The liquidation history's and the cohorts' step (cohortTracker.ts LIQ_STEP_MS, SERIES_STEP_MS). */
+const STEP_MS = 15 * 60_000;
+
+function freshHealth(status: Record<string, unknown>): IndexerHealth['fresh'] {
+  const at = stamp(status.at);
+  const cohorts = isRecord(status.cohorts) ? status.cohorts : {};
+  const liq = isRecord(cohorts.liq) ? cohorts.liq : {};
+  const flow = isRecord(status.flow) ? status.flow : {};
+  // From a time to `at`; from when the next is due to `at` (0 before it is due). Null without either.
+  const since = (t: number | null): number | null => (at !== null && t !== null ? Math.max(0, at - t) : null);
+  const late = (due: number | null): number | null => (at !== null && due !== null ? Math.max(0, at - due) : null);
+  const nowAt = stamp(liq.nowAt);
+  const stepT = stamp(liq.stepT);
+  const seriesT = stamp(cohorts.lastSeriesT);
+  return {
+    liqNow: late(nowAt === null ? null : nowAt + LIQ_WRITE_MS),
+    liqStep: late(stepT === null ? null : stepT + STEP_MS + LIQ_WRITE_MS),
+    flow: since(stamp(flow.newestT)),
+    writes: amount(status.flushOldestMs),
+    cohorts: late(seriesT === null ? null : seriesT + STEP_MS),
+    // The same age the probe judges (ops/status.ts indexerState): this process's build, else the last process's (a new
+    // process before its first build shows that one's boards), else the newest board on disk.
+    boards: since(stamp(status.lastBuildAt) || stamp(status.prevBuildAt) || stamp(status.boardsAt)),
   };
 }
 

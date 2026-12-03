@@ -30,10 +30,16 @@ import { OutcomeUnknownError, readGateway, sendSigned } from '../trading/gateway
 import { nonces, sodexAccountId } from '../trading/session';
 import { addOrSwitchChain, getChainId, signTypedData, type Eip1193Provider } from '../wallet';
 import { logger } from '../log';
+import { KeyLimitError, keyLimit, sendKeyRegistration } from './keyRegistration';
 
 const log = logger('copy');
 
-export const COPY_ENGINES: readonly Engine[] = ['perps'];
+/**
+ * The engines the copy / bot trading key is registered on. Spot too since 2026-11-19 (bots on spot, owner): SoDEX lists
+ * keys per engine, and a spot order signed with a perps-only key is refused. Still one wallet signature (the same body
+ * goes to each engine's /exchange); a key from before covers perps only until it is renewed.
+ */
+export const COPY_ENGINES: readonly Engine[] = ['spot', 'perps'];
 export const MAX_COPY_KEY_DAYS = 180;
 export const MAX_BROWSER_KEY_DAYS = 7;
 
@@ -81,9 +87,9 @@ interface KeyRow {
   expiresAt?: number;
 }
 
-/** Whether SoDEX lists `address` under `name` on perps, unexpired. */
-export async function copyKeyRegistered(owner: string, name: string, address: string, now = Date.now()): Promise<{ ok: boolean; expiresAt: number | null }> {
-  const rows = await readGateway<KeyRow[] | { apiKeys?: KeyRow[] } | null>(`/api/v1/perps/accounts/${owner.toLowerCase()}/api-keys`);
+/** Whether SoDEX lists `address` under `name` on `engine` (perps by default), unexpired. */
+export async function copyKeyRegistered(owner: string, name: string, address: string, now = Date.now(), engine: Engine = 'perps'): Promise<{ ok: boolean; expiresAt: number | null }> {
+  const rows = await readGateway<KeyRow[] | { apiKeys?: KeyRow[] } | null>(`/api/v1/${engine}/accounts/${owner.toLowerCase()}/api-keys`);
   const list = Array.isArray(rows) ? rows : rows?.apiKeys ?? [];
   const row = list.find((r) => r.name === name);
   if (!row || row.publicKey.toLowerCase() !== address.toLowerCase()) return { ok: false, expiresAt: null };
@@ -117,16 +123,31 @@ export async function registerCopyKey(o: { owner: string; provider: Eip1193Provi
     expiryPolicy: { maxTtlMs: MAX_COPY_KEY_DAYS * DAY_MS },
   });
   const signature = await signTypedData(o.provider, owner, prepared.typedData);
-  const [req] = assembleExchangeRequests(prepared, signature, { base: '' });
+  // One request per engine, the same signed body (2026-11-20 fix: only the first, spot, was sent, so since spot joined
+  // COPY_ENGINES no new key reached perps and the executor waited for it there forever).
+  const requests = assembleExchangeRequests(prepared, signature, { base: '' });
+  // Perps carries copies, algos and futures bots, so it must land; a spot refusal only limits spot bots.
+  let result: Awaited<ReturnType<typeof sendKeyRegistration>>;
   try {
-    await sendSigned(req!, 'copy key registration');
+    result = await sendKeyRegistration(
+      requests,
+      (r) => sendSigned(r, `copy key registration (${r.engine})`),
+      (e) => e instanceof OutcomeUnknownError,
+      async (engine) => (await copyKeyRegistered(owner, o.name, o.address, Date.now(), engine)).ok,
+    );
   } catch (e) {
-    if (!(e instanceof OutcomeUnknownError)) throw e;
-    // No answer is not a no: ask SoDEX whether it landed.
-    const landed = await copyKeyRegistered(owner, o.name, o.address).catch(() => ({ ok: false }));
-    if (!landed.ok) throw new Error('SoDEX did not confirm the copy key. Check your connection and approve again.');
+    // A full key list on futures (SoDEX's 5-key limit; 2026-11-20 a wallet with 5 sodex.com / other-app keys was
+    // refused there while spot took the key): name the keys and the way out, not just SoDEX's code.
+    const rows = await readGateway<KeyRow[] | { apiKeys?: KeyRow[] } | null>(`/api/v1/perps/accounts/${owner}/api-keys`).catch(() => null);
+    const list = Array.isArray(rows) ? rows : rows?.apiKeys ?? [];
+    const full = keyLimit(list, o.name, e instanceof Error ? e.message : String(e));
+    log.error('copy key refused on futures', { name: o.name, error: String(e), perpsKeys: list.length, full: !!full });
+    if (full) throw new KeyLimitError(full.text, full.expired);
+    throw e;
   }
-  log.info('copy key registered', { name: o.name, key: o.address, expiresAt });
+  const { sent, failed } = result;
+  if (failed.length) log.warn('copy key not registered on every engine', { name: o.name, failed });
+  log.info('copy key registered', { name: o.name, key: o.address, expiresAt, engines: sent });
   return { expiresAt, accountId };
 }
 
@@ -149,15 +170,24 @@ export async function revokeCopyKey(o: { owner: string; provider: Eip1193Provide
       blockExplorerUrls: p.explorerUrl ? [p.explorerUrl] : [],
     });
   }
-  const prepared = prepareApiKeyRevocationExchange({
-    userAddress: owner,
-    engine: 'perps',
-    accountID: accountId,
-    name: o.name,
-    nonce: await nonces().next(nonceKey(owner, cfg.chainId)),
-    sodexChainId: cfg.chainId,
-  });
-  const signature = await signTypedData(o.provider, owner, prepared.typedData);
-  for (const req of assembleExchangeRequests(prepared, signature, { base: '' })) await sendSigned(req, 'copy key revocation');
+  // One signature per engine (the engine is in the signed domain): perps first, then spot, where a key from before the
+  // spot bots never was - SoDEX refusing that one is not a failure of the revocation.
+  for (const engine of ['perps', 'spot'] as const) {
+    const prepared = prepareApiKeyRevocationExchange({
+      userAddress: owner,
+      engine,
+      accountID: accountId,
+      name: o.name,
+      nonce: await nonces().next(nonceKey(owner, cfg.chainId)),
+      sodexChainId: cfg.chainId,
+    });
+    const signature = await signTypedData(o.provider, owner, prepared.typedData);
+    try {
+      for (const req of assembleExchangeRequests(prepared, signature, { base: '' })) await sendSigned(req, `copy key revocation (${engine})`);
+    } catch (e) {
+      if (engine === 'perps') throw e;
+      log.info('copy key: no spot key to revoke', { name: o.name, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
   log.info('copy key revoked', { name: o.name });
 }

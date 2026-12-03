@@ -13,6 +13,7 @@ import {
   buildCopyRequest,
   canonicalSettings,
   copyRequestDigest,
+  copyTermsHash,
   parseSettings,
   type CopyAction,
   type FetchLike,
@@ -64,7 +65,7 @@ const noWs = (): WebSocketLike => ({ readyState: 0, send() {}, close() {}, onope
 
 function make(env: Record<string, string>, fake: FakeSodex = { keys: {} }) {
   const dir = mkdtempSync(join(tmpdir(), 'vd-exec-'));
-  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', ...env });
+  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_PRACTICE_BOTS: '1', EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', ...env });
   const db = new ExecutorDb(':memory:');
   const svc = new ExecutorService(cfg, db, new Secrets(dir), { fetch: fakeFetch(fake), factory: noWs, log: silent });
   return { cfg, db, svc, dir, cleanup: async () => { await svc.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); } };
@@ -116,8 +117,33 @@ test('terms: every statement, a country, and a region that allows copying', asyn
   assert.equal(await code(() => svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', { ...TERMS, country: 'US' }), { viewerCountry: null })), '451:region');
   assert.equal(await code(() => svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), { viewerCountry: 'US' })), '451:region');
   const me = svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', { ...TERMS, country: 'DE' }), { viewerCountry: 'DE' });
-  assert.equal(me.policy.maxLeverage, 2);
+  assert.equal(me.policy.maxLeverage, null); // no regional leverage cap since 2026-11-10
   assert.equal(me.terms?.country, 'DE');
+  await cleanup();
+});
+
+test('terms versions: the executor serves the text in force; another version is refused without asking for a reload', async () => {
+  const { svc, cleanup } = make({ EXECUTOR_KIND: 'hosted' });
+  const w = new Wallet();
+  const served = svc.copyTerms();
+  assert.equal(served.termsVersion, COPY_TERMS_VERSION);
+  assert.equal(served.termsHash, copyTermsHash(served.doc), 'the hash is of the text served');
+  assert.equal(svc.info({ viewerCountry: null }).termsVersion, COPY_TERMS_VERSION);
+  assert.ok(svc.info({ viewerCountry: null }).features?.includes('terms-doc'), 'the web knows it can ask for the text');
+  // A web build on another version (older or newer): refused with code terms-version, which the web answers by
+  // taking this executor's version and text (copy/terms.ts) - the message never says "reload".
+  let refusal: unknown = null;
+  try {
+    svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', { ...TERMS, termsVersion: '2026-11-02' }), { viewerCountry: 'SG' });
+  } catch (e) {
+    refusal = e;
+  }
+  assert.ok(refusal instanceof ApiError && refusal.code === 'terms-version');
+  assert.doesNotMatch((refusal as Error).message, /reload/i);
+  assert.match((refusal as Error).message, new RegExp(COPY_TERMS_VERSION));
+  // Signed with the version and hash it serves: accepted.
+  const me = svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', { ...TERMS, termsHash: served.termsHash }), { viewerCountry: 'SG' });
+  assert.equal(me.terms?.termsVersion, COPY_TERMS_VERSION);
   await cleanup();
 });
 
@@ -286,4 +312,61 @@ test('self-hosted: pairing locks after 10 wrong codes, and a code typed with spa
   const spaced = `${c.slice(0, 5)} - ${c.slice(5)}`.toLowerCase();
   assert.ok(fresh.svc.session(a.sign(fresh.svc.executorId, 'session', {}), { viewerCountry: null, pairingCode: spaced }).token);
   await fresh.cleanup();
+});
+
+test('live stream: a bot is sent again only when something shown of it changes', async () => {
+  const { liveSig } = await import('../src/server.ts');
+  const v = { algo: { status: 'running', statusReason: null, filled: 1 }, working: '2 orders', bot: { volume: 10, netPnl: 0.1, inventory: 0, fills: 1, closing: false, mark: 100, matchedAt: 1, orders: [{ side: 'buy', price: 99 }], health: { checks: [{ state: 'ok', value: 'live' }] } } };
+  const s0 = liveSig(v);
+  assert.equal(liveSig({ ...v }), s0, 'the same view: no frame');
+  assert.notEqual(liveSig({ ...v, bot: { ...v.bot, orders: [{ side: 'buy', price: 98 }] } }), s0, 'an order moved');
+  assert.notEqual(liveSig({ ...v, bot: { ...v.bot, health: { checks: [{ state: 'warn', value: 'feed stale' }] } } }), s0, 'its health changed');
+  assert.notEqual(liveSig({ ...v, algo: { ...v.algo, status: 'paused' } }), s0, 'its status changed');
+});
+
+test('a new wallet signs once (owner 2026-11-22, shorter setup): the terms with ValueDesk\'s own and a day key; sign-in and the key request follow without the wallet', async () => {
+  const { svc, db, cleanup } = make({ EXECUTOR_KIND: 'hosted' });
+  const w = new Wallet();
+  assert.ok(svc.info({ viewerCountry: 'SG' }).features?.includes('terms-day-key'));
+  assert.deepEqual(svc.termsStatus(w.address), { accepted: false, termsVersion: COPY_TERMS_VERSION, site: null });
+  assert.equal(await code(() => svc.termsStatus('nope')), '400:owner');
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const pub = bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+  const dayKey = { alg: 'p256', key: pub, expiresAt: Date.now() + 23 * 3_600_000, executor: svc.executorId };
+  // Bad site terms inside: refused as /site-terms refuses them.
+  assert.equal(await code(() => svc.acceptTerms(w.sign(COPY_TERMS_EXECUTOR, 'accept-terms', { ...TERMS, dayKey, siteTerms: { ...SITE_TERMS, risks: false } }), { viewerCountry: 'SG' })), '400:statements');
+  assert.equal(svc.termsStatus(w.address).site, null, 'a refused signature counts nowhere');
+  const terms = w.sign(COPY_TERMS_EXECUTOR, 'accept-terms', { ...TERMS, dayKey, siteTerms: SITE_TERMS });
+  assert.equal(svc.acceptTerms(terms, { viewerCountry: 'SG' }).terms?.country, 'SG');
+  assert.equal(svc.termsStatus(w.address).accepted, true);
+  assert.equal(svc.termsStatus(w.address).site, SITE_TERMS.termsVersion, 'known on every device');
+  const rec = db.consents(w.address).find((c) => c.signature === terms.signature);
+  assert.ok(rec && rec.action === 'accept-terms' && rec.payload.includes('"siteTerms"') && rec.payload.includes('"dayKey"'), 'one signed record carries both terms and the day key');
+  const byDayKey = async (action: CopyAction, payload: unknown) => {
+    const r = buildCopyRequest({ action, owner: w.address, executor: svc.executorId, payload, chainId: 42161 });
+    const hex = copyRequestDigest(r).slice(2);
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, new Uint8Array(hex.match(/../g)!.map((h) => parseInt(h, 16))));
+    return { ...r, signature: bytesToHex(new Uint8Array(sig)), delegation: terms };
+  };
+  const g = svc.session(await byDayKey('session', {}), { viewerCountry: 'SG' });
+  assert.equal(svc.authenticate(g.token), w.address);
+  const k = svc.createKey(await byDayKey('create-key', { accountId: 42, days: 30 }), { viewerCountry: 'SG' });
+  assert.match(k.address, /^0x[0-9a-f]{40}$/);
+  // A key's removal still takes the wallet itself.
+  assert.equal(await code(async () => svc.deleteKey(await byDayKey('delete-key', {}), { viewerCountry: 'SG' })), '401:signature');
+  await cleanup();
+});
+
+test('a site signature from before sign-once counts on every device (owner 2026-11-23, keep their old one); a malformed one does not', async () => {
+  const { svc, db, cleanup } = make({ EXECUTOR_KIND: 'hosted' });
+  const w = new Wallet();
+  const log = (n: number, payload: unknown) => db.addConsent({ owner: w.address, action: 'accept-site-terms', digest: `0xd${n}`, signature: `0xs${n}`, chainId: 1, payload: JSON.stringify(payload), nonce: String(n), at: n, viewerCountry: 'SG' });
+  log(1, { ...SITE_TERMS, termsVersion: '2026-11-14' });
+  log(2, { ...SITE_TERMS, termsVersion: '2026-11-23', risks: false });
+  assert.equal(svc.termsStatus(w.address).site, '2026-11-14');
+  db.setTerms(w.address, { termsVersion: '2026-11-10', termsHash: '0x' + '0'.repeat(64), country: 'SG', observedCountry: 'SG', acceptedAt: 1 });
+  assert.equal(svc.termsStatus(w.address).accepted, true, 'and so do the copy terms live then');
+  db.setTerms(w.address, { termsVersion: '2026-11-09', termsHash: '0x' + '0'.repeat(64), country: 'SG', observedCountry: 'SG', acceptedAt: 1 });
+  assert.equal(svc.termsStatus(w.address).accepted, false);
+  await cleanup();
 });

@@ -10,11 +10,12 @@
  */
 import { useMemo, useState, type ReactNode } from 'react';
 import { FINAL_STATUSES, type AlgoEvent, type AlgoView } from '@copy-engine';
-import { DASH, fmtDateTime, fmtTime, fmtUsd, signClass } from '../../format';
+import { DASH, fmtDateTime, fmtQty, fmtTime, fmtUsd, signClass } from '../../format';
 import { Modal } from '../Modal';
+import { isLight, useTheme } from '../../theme';
 import { SeriesChart, type ChartSeries } from '../datachart/SeriesChart';
 import { BotIcon } from './BotIcon';
-import { STRATEGY_INFO, botFeeWords, strategyOf } from '../../bots/presets';
+import { STRATEGY_INFO, strategyOf } from '../../bots/presets';
 import { useBotEvents } from '../../bots/useBots';
 import { botName, fmtPnl, statusWords } from './botWords';
 
@@ -30,7 +31,8 @@ const SecIcon = ({ children, size = 18 }: { children: ReactNode; size?: number }
 );
 
 /** Volume per interval (bars, right axis) and net PnL (line, left axis) from the bot's book. */
-export function botSeries(v: AlgoView): ChartSeries[] {
+/** `light`: the line is the page's ink, not near-white (it vanished on the light theme, 2026-11-10). */
+export function botSeries(v: AlgoView, light = isLight()): ChartSeries[] {
   const pts = v.algo.book?.series ?? [];
   const bars: Array<[number, number]> = [];
   const pnl: Array<[number, number]> = [];
@@ -47,7 +49,7 @@ export function botSeries(v: AlgoView): ChartSeries[] {
   }
   return [
     { key: 'vol', kind: 'bars', color: '#5b6b80', points: bars, format: (x) => fmtUsd(x, 0), title: 'Volume' },
-    { key: 'pnl', kind: 'line', color: '#f7f7f7', negColor: '#ef4a3c', points: pnl, scale: 'left', format: (x) => fmtUsd(x, 2), title: 'Net PnL' },
+    { key: 'pnl', kind: 'line', color: light ? '#1d2127' : '#f7f7f7', negColor: '#ef4a3c', points: pnl, scale: 'left', format: (x) => fmtUsd(x, 2), title: 'Net PnL' },
   ];
 }
 
@@ -60,9 +62,10 @@ function Kpi({ k, v, cls, hint }: { k: string; v: ReactNode; cls?: string; hint?
   );
 }
 
-function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
+export function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
   const b = v.bot;
-  const series = useMemo(() => botSeries(v), [v]);
+  const light = useTheme() === 'light';
+  const series = useMemo(() => botSeries(v, light), [v, light]);
   const fees = b ? b.tradeFees + b.builderFees : 0;
   // A point every 5 minutes (bots.ts BOT_SAMPLE_MS): three make a chart worth drawing.
   const hasData = (v.algo.book?.series.length ?? 0) >= 3;
@@ -80,7 +83,7 @@ function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
         <Kpi k="Holding" v={b ? fmtUsd(b.inventoryUsd, 2) : DASH} hint="What it holds from its own fills, at the price now." />
       </div>
       <figure className="bots-chart">
-        {hasData ? <SeriesChart series={series} height={210} daily={false} /> : <p className="oe-hint bots-chart__wait">The chart starts after its first 15 minutes: volume as bars, net PnL as the line, one point every 5 minutes.</p>}
+        {hasData ? <SeriesChart series={series} height={210} daily={false} privacy="pnl" /> : <p className="oe-hint bots-chart__wait">The chart starts after its first 15 minutes: volume as bars, net PnL as the line, one point every 5 minutes.</p>}
         <figcaption><span className="bots-key is-vol" />Volume per interval<span className="bots-key is-pnl" />Net PnL</figcaption>
       </figure>
       <div className="bots-split">
@@ -89,10 +92,10 @@ function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
           <dl className="bots-ledger">
             <dt>Spread and price</dt><dd className={signClass(b?.grossPnl)}>{b ? fmtPnl(b.grossPnl) : DASH}</dd>
             <dt>SoDEX trading fees</dt><dd>{b ? `−${fmtUsd(b.tradeFees, 2)}` : DASH}</dd>
-            <dt>ValueDesk fee ({botFeeWords()})</dt><dd>{b ? `−${fmtUsd(b.builderFees, 2)}` : DASH}</dd>
+            <dt>ValueDesk fee</dt><dd>{b ? `−${fmtUsd(b.builderFees, 2)}` : DASH}</dd>
             <dt className="is-total">Net PnL</dt><dd className={`is-total ${signClass(b?.netPnl)}`}>{b ? fmtPnl(b.netPnl) : DASH}</dd>
           </dl>
-          <p className="bots-fine">{b ? `${b.fills} fills, ${Math.round(b.makerShare * 100)}% resting (maker). Fees are estimated at SoDEX's maker rate and the ${botFeeWords()} bot fee; SoDEX's own trades list the exact ones.` : ''}</p>
+          <p className="bots-fine">{b ? `${b.fills} fills, ${Math.round(b.makerShare * 100)}% resting (maker). Fees are estimated at SoDEX's maker rate and your bot fee; SoDEX's own trades list the exact ones.` : ''}</p>
         </section>
         <section className="bots-box">
           <h4>On the book now</h4>
@@ -104,7 +107,7 @@ function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
                   <tr key={`${o.tag}-${o.price}`}>
                     <td><span className={`bots-side is-${o.side}`}>{o.side === 'buy' ? 'Buy' : 'Sell'}</span></td>
                     <td>{fmtUsd(o.price)}</td>
-                    <td>{o.quantity}</td>
+                    <td>{fmtQty(o.quantity)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -118,7 +121,7 @@ function Overview({ v, actions }: { v: AlgoView; actions: ReactNode }) {
   );
 }
 
-function Trades({ events }: { events: AlgoEvent[] | null }) {
+export function Trades({ events }: { events: AlgoEvent[] | null }) {
   const fills = (events ?? []).filter((e) => e.kind === 'fill' && e.price !== null && e.qty !== null);
   if (!events) return <p className="oe-hint">Reading its trades…</p>;
   if (!fills.length) return <p className="oe-hint">No fill yet. Its orders rest at the best price and fill when the market trades into them.</p>;
@@ -132,7 +135,7 @@ function Trades({ events }: { events: AlgoEvent[] | null }) {
               <td>{fmtDateTime(e.at)}</td>
               <td><span className={`bots-side is-${e.side ?? 'buy'}`}>{e.side === 'sell' ? 'Sell' : 'Buy'}</span></td>
               <td>{fmtUsd(e.price!)}</td>
-              <td>{e.qty}</td>
+              <td>{fmtQty(e.qty!)}</td>
               <td>{fmtUsd(e.price! * e.qty!, 2)}</td>
             </tr>
           ))}
@@ -144,7 +147,7 @@ function Trades({ events }: { events: AlgoEvent[] | null }) {
 
 const KIND_WORD: Record<AlgoEvent['kind'], string> = { status: 'Status', order: 'Order', fill: 'Fill', cancel: 'Cancel', skip: 'Skip', error: 'Error', info: 'Info' };
 
-function Activity({ events, error }: { events: AlgoEvent[] | null; error: string | null }) {
+export function Activity({ events, error }: { events: AlgoEvent[] | null; error: string | null }) {
   if (error && !events) return <p className="fx-note fx-note--err">{error}</p>;
   if (!events) return <p className="oe-hint">Reading its log…</p>;
   if (!events.length) return <p className="oe-hint">Nothing yet.</p>;

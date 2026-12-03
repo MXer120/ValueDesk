@@ -10,7 +10,7 @@ import { join } from 'node:path';
  */
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { bytesToHex, hexToBytes, privateKeyToAddress } from '../../../packages/sodex-core/src/index.ts';
-import { BOT_FEE, COPY_FEE_LADDER, COPY_TERMS_VERSION, buildCopyRequest, copyRequestDigest, type AlgoRecord, type CopyAction, type FetchLike, type WebSocketLike } from '../../../packages/copy-engine/src/index.ts';
+import { BETA_VIP_DAYS, BOT_FEE, BOT_FEE_LADDER, BOT_FEE_VIP, COPY_FEE_LADDER, COPY_TERMS_VERSION, buildCopyRequest, copyRequestDigest, type AlgoRecord, type CopyAction, type FetchLike, type WebSocketLike } from '../../../packages/copy-engine/src/index.ts';
 import { loadConfig, type ExecutorConfig } from '../src/config.ts';
 import { ExecutorDb } from '../src/db.ts';
 import { Secrets } from '../src/secrets.ts';
@@ -33,6 +33,8 @@ const BTC_ROW = { id: 1, name: 'BTC-USD', baseCoin: 'BTC', tickSize: '1', stepSi
 
 /** The beta list the fake API server answers /api/vs/builder/beta from (null: it does not answer). */
 let BETA: string[] | null = [];
+/** Server 1's VALUEDESK_BOTS_OPEN: the answer carries bots: true for every wallet. undefined: an older server (no `bots`). */
+let BOTS_OPEN: boolean | undefined;
 function fakeFetch(rows: unknown[] = [BTC_ROW], marks: unknown[] = []): FetchLike {
   const ok = (data: unknown) => ({ status: 200, ok: true, text: async () => JSON.stringify({ code: 0, timestamp: Date.now(), data }) });
   return async (url) => {
@@ -40,7 +42,8 @@ function fakeFetch(rows: unknown[] = [BTC_ROW], marks: unknown[] = []): FetchLik
     if (path.startsWith('/api/vs/builder/beta')) {
       if (BETA === null) return { status: 503, ok: false, text: async () => '{"ok":false}' };
       const a = new URL(url).searchParams.get('address') ?? '';
-      return { status: 200, ok: true, text: async () => JSON.stringify({ ok: true, listed: (BETA ?? []).includes(a) }) };
+      const listed = (BETA ?? []).includes(a);
+      return { status: 200, ok: true, text: async () => JSON.stringify(BOTS_OPEN === undefined ? { ok: true, listed } : { ok: true, listed, bots: listed || BOTS_OPEN }) };
     }
     if (path.endsWith('/markets/symbols')) return ok(rows);
     if (path.endsWith('/markets/mark-prices')) return ok(marks);
@@ -55,7 +58,7 @@ const noWs = (): WebSocketLike => ({ readyState: 0, send() {}, close() {}, onope
 
 function make(env: Record<string, string> = {}, market: { rows?: unknown[]; marks?: unknown[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'vd-algo-'));
-  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_DATA_DIR: dir, EXECUTOR_KIND: 'hosted', EXECUTOR_EDGE: 'none', ...env });
+  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_PRACTICE_BOTS: '1', EXECUTOR_DATA_DIR: dir, EXECUTOR_KIND: 'hosted', EXECUTOR_EDGE: 'none', ...env });
   const db = new ExecutorDb(':memory:');
   const svc = new ExecutorService(cfg, db, new Secrets(dir), { fetch: fakeFetch(market.rows, market.marks), factory: noWs, log: silent });
   return { cfg, db, svc, cleanup: async () => { await svc.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); } };
@@ -74,16 +77,15 @@ const code = async (p: Promise<unknown> | (() => unknown)): Promise<string> => {
   }
 };
 
-test('bots: the executor advertises them and their fee; their orders carry 0.1 bp, every other algo the copy ladder', async () => {
+test('bots: the executor advertises them and their fee ladder; a bot is charged by the bot ladder (0.2 bp with no volume known), every other algo the copy ladder', async () => {
   const { svc, cleanup } = make();
   const ctx = { viewerCountry: 'SG' };
   const info = svc.info(ctx);
   assert.ok(info.features?.includes('bots'));
-  assert.deepEqual(info.bots, { fee: BOT_FEE });
-  assert.equal(BOT_FEE, 1);
+  assert.deepEqual(info.bots, { fee: BOT_FEE, ladder: BOT_FEE_LADDER, vipFee: BOT_FEE_VIP, betaVipDays: BETA_VIP_DAYS });
   const fee = (spec: Record<string, unknown>) => (svc as unknown as { algoFee(a: Pick<AlgoRecord, 'owner' | 'spec'>): Promise<number> }).algoFee({ owner: '0x' + '1'.repeat(40), spec: spec as never });
-  assert.equal(await fee({ kind: 'mm', bot: true }), BOT_FEE);
-  assert.equal(await fee({ kind: 'dca', bot: true }), BOT_FEE, 'a bot DCA stored before they left the Bots page keeps the bot fee');
+  assert.equal(await fee({ kind: 'mm', bot: true }), BOT_FEE_LADDER[0]!.fee);
+  assert.equal(await fee({ kind: 'dca', bot: true }), BOT_FEE_LADDER[0]!.fee, 'a bot DCA stored before they left the Bots page keeps the bot fee');
   assert.equal(await fee({ kind: 'dca' }), COPY_FEE_LADDER[0]!.fee, 'a plain DCA stays on the copy ladder');
   assert.equal(await fee({ kind: 'twap' }), COPY_FEE_LADDER[0]!.fee);
   await cleanup();
@@ -98,7 +100,7 @@ test('bots: a practice bot starts for anyone; a live one only for the wallets re
   assert.equal(v.algo.spec.kind, 'mm');
   assert.equal(v.algo.spec.bot, true);
   assert.ok(v.bot, 'its view carries the bot figures');
-  assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { ...MM, paper: false }, seed: 3 }), ctx)), '403:paper-only');
+  assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { ...MM, maxLossUsd: 50, paper: false }, seed: 3 }), ctx)), '403:beta');
   // Several practice bots on one market are fine (nothing reaches SoDEX).
   await svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { kind: 'grid', symbol: 'BTC-USD', low: 50_000, high: 70_000, levels: 10, orderUsd: 20, paper: true }, seed: 4 }), ctx);
   assert.equal(svc.algoList(w.address).length, 2);
@@ -147,14 +149,14 @@ test('bots: real bots only for a listed wallet, on the beta site or the main one
   const beta = { viewerCountry: 'SG', channel: 'beta' as const };
   const main = { viewerCountry: 'SG', channel: 'main' as const };
   for (const x of [w, other]) svc.acceptTerms(x.sign(svc.executorId, 'accept-terms', TERMS), main);
-  const live = { ...MM, paper: false };
+  const live = { ...MM, maxLossUsd: 50, paper: false };
   BETA = [w.address];
   // Listed, from beta or from the main site: past the gate - it stops at the key it has not registered yet.
   assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: live, seed: 1 }), beta)), '412:key');
   assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: live, seed: 2 }), main)), '412:key');
   // A wallet that is not listed: refused from either.
-  assert.equal(await code(svc.algoStart(other.sign(svc.executorId, 'algo-start', { spec: live, seed: 3 }), beta)), '403:paper-only');
-  assert.equal(await code(svc.algoStart(other.sign(svc.executorId, 'algo-start', { spec: live, seed: 6 }), main)), '403:paper-only');
+  assert.equal(await code(svc.algoStart(other.sign(svc.executorId, 'algo-start', { spec: live, seed: 3 }), beta)), '403:beta');
+  assert.equal(await code(svc.algoStart(other.sign(svc.executorId, 'algo-start', { spec: live, seed: 6 }), main)), '403:beta');
   // A live algo that is not a bot is not opened by the beta list.
   assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { kind: 'twap', symbol: 'BTC-USD', side: 'buy', quantity: '0.01', durationMs: 600_000, slices: 10 }, seed: 4 }), beta)), '403:paper-only');
   await cleanup();
@@ -163,7 +165,109 @@ test('bots: real bots only for a listed wallet, on the beta site or the main one
   const b = make({ EXECUTOR_BUILDER_URL: 'http://127.0.0.1:9/api/vs/builder/volume', EXECUTOR_BUILDER_TOKEN: 't' });
   const z = new Wallet();
   b.svc.acceptTerms(z.sign(b.svc.executorId, 'accept-terms', TERMS), main);
-  assert.equal(await code(b.svc.algoStart(z.sign(b.svc.executorId, 'algo-start', { spec: live, seed: 5 }), beta)), '403:paper-only');
+  assert.equal(await code(b.svc.algoStart(z.sign(b.svc.executorId, 'algo-start', { spec: live, seed: 5 }), beta)), '403:beta');
   await b.cleanup();
   BETA = [];
+});
+
+test('bots open for everyone (server 1 VALUEDESK_BOTS_OPEN, owner 2026-11-13): an unlisted wallet passes the gate; switched off it is refused again', async () => {
+  const { svc, cleanup } = make({ EXECUTOR_BUILDER_URL: 'http://127.0.0.1:9/api/vs/builder/volume', EXECUTOR_BUILDER_TOKEN: 't' });
+  const w = new Wallet();
+  const main = { viewerCountry: 'SG', channel: 'main' as const };
+  svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), main);
+  const live = { ...MM, maxLossUsd: 50, paper: false };
+  BETA = [];
+  BOTS_OPEN = true;
+  // Past the gate: it stops at the key it has not registered yet.
+  assert.equal(await code(svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: live, seed: 11 }), main)), '412:key');
+  await cleanup();
+  BOTS_OPEN = false;
+  const b = make({ EXECUTOR_BUILDER_URL: 'http://127.0.0.1:9/api/vs/builder/volume', EXECUTOR_BUILDER_TOKEN: 't' });
+  const z = new Wallet();
+  b.svc.acceptTerms(z.sign(b.svc.executorId, 'accept-terms', TERMS), main);
+  assert.equal(await code(b.svc.algoStart(z.sign(b.svc.executorId, 'algo-start', { spec: live, seed: 12 }), main)), '403:beta');
+  await b.cleanup();
+  BOTS_OPEN = undefined;
+});
+
+test('hedge: two wallets each start their own leg of a pair; a wallet cannot pair with itself; the executor advertises it', async () => {
+  const { svc, cleanup } = make();
+  assert.ok(svc.info({ viewerCountry: 'SG' }).features?.includes('hedge'));
+  const a = new Wallet();
+  const b = new Wallet();
+  const ctx = { viewerCountry: 'SG' };
+  for (const w of [a, b]) svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), ctx);
+  const HEDGE = { kind: 'hedge', symbol: 'BTC-USD', shape: 'pair', pairId: 'pair-exec-0001', sizeUsd: 1_000, minLiqPct: 3, growLiqPct: 6, sliceUsd: 200, maxSlipBps: 20, marginUsd: 200, leverage: 40, paper: true };
+  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: { ...HEDGE, side: 'buy', role: 'main', partner: a.address }, seed: 1 }), ctx)), '400:partner');
+  const main = await svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: { ...HEDGE, side: 'buy', role: 'main', partner: b.address }, seed: 1 }), ctx);
+  // The second wallet finds its leg waiting on the executor (any browser, any device): the main's spec, mirrored.
+  const inv = svc.hedgeInvites(b.address);
+  assert.equal(inv.length, 1);
+  assert.equal(inv[0]!.main, a.address);
+  assert.equal(inv[0]!.spec.side, 'sell');
+  assert.equal(inv[0]!.spec.role, 'partner');
+  assert.equal(inv[0]!.spec.partner, a.address);
+  assert.deepEqual(svc.hedgeInvites(a.address), [], 'the main is invited to nothing');
+  const leg = await svc.algoStart(b.sign(svc.executorId, 'algo-start', { spec: inv[0]!.spec, seed: 2 }), ctx);
+  assert.deepEqual(svc.hedgeInvites(b.address), [], 'answered: no longer waiting');
+  assert.equal(main.algo.spec.kind, 'hedge');
+  assert.equal(leg.algo.owner, b.address);
+  assert.ok(main.bot?.hedge, 'the view carries the pair');
+  await cleanup();
+});
+
+test('hedge is early access (owner 2026-11-15): a real hedge needs the beta list itself - a pair one of its two wallets - even with bots open for all', async () => {
+  const URL = { EXECUTOR_BUILDER_URL: 'http://127.0.0.1:9/api/vs/builder/volume', EXECUTOR_BUILDER_TOKEN: 't' };
+  const a = new Wallet();
+  const b = new Wallet();
+  const ctx = { viewerCountry: 'SG', channel: 'main' as const };
+  const HEDGE = { kind: 'hedge', symbol: 'BTC-USD', sizeUsd: 1_000, minLiqPct: 3, growLiqPct: 6, sliceUsd: 200, maxSlipBps: 20, marginUsd: 200, leverage: 40, maxLossUsd: 50, paper: false };
+  const pair = (pairId: string) => ({ ...HEDGE, shape: 'pair', pairId, side: 'buy', role: 'main', partner: b.address });
+  const leg2 = (pairId: string) => ({ ...HEDGE, shape: 'pair', pairId, side: 'sell', role: 'partner', partner: a.address });
+  const spot = { ...HEDGE, shape: 'spot', side: 'sell', pairId: null, partner: null };
+  BETA = [];
+  BOTS_OPEN = true;
+  const { svc, cleanup } = make(URL);
+  for (const w of [a, b]) svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), ctx);
+  // Bots are open for all, but neither wallet is listed: no real hedge, of either shape.
+  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: pair('pair-beta-0001'), seed: 1 }), ctx)), '403:hedge-beta');
+  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: spot, seed: 2 }), ctx)), '403:hedge-beta');
+  await cleanup();
+  // Only the second wallet is listed: both legs of the pair pass the gate (they stop at the key not registered yet).
+  BETA = [b.address];
+  BOTS_OPEN = false;
+  const two = make(URL);
+  for (const w of [a, b]) two.svc.acceptTerms(w.sign(two.svc.executorId, 'accept-terms', TERMS), ctx);
+  assert.equal(await code(two.svc.algoStart(a.sign(two.svc.executorId, 'algo-start', { spec: pair('pair-beta-0002'), seed: 3 }), ctx)), '412:key');
+  assert.equal(await code(two.svc.algoStart(b.sign(two.svc.executorId, 'algo-start', { spec: leg2('pair-beta-0002'), seed: 4 }), ctx)), '412:key');
+  // A spot hedge is one wallet: the unlisted one is refused, the listed one passes.
+  assert.equal(await code(two.svc.algoStart(a.sign(two.svc.executorId, 'algo-start', { spec: spot, seed: 5 }), ctx)), '403:hedge-beta');
+  assert.equal(await code(two.svc.algoStart(b.sign(two.svc.executorId, 'algo-start', { spec: spot, seed: 6 }), ctx)), '412:key');
+  await two.cleanup();
+  // The live test's own wallet needs no listing.
+  BETA = [];
+  const tester = make({ ...URL, EXECUTOR_LIVE_ALGOS_WALLETS: a.address });
+  tester.svc.acceptTerms(a.sign(tester.svc.executorId, 'accept-terms', TERMS), ctx);
+  assert.notEqual(await code(tester.svc.algoStart(a.sign(tester.svc.executorId, 'algo-start', { spec: pair('pair-beta-0003'), seed: 7 }), ctx)), '403:hedge-beta');
+  await tester.cleanup();
+  BOTS_OPEN = undefined;
+});
+
+test('bots: a running grid takes its take-profit and stop prices in place (2026-11-13), and a hedge its size and buffers', async () => {
+  const { svc, cleanup } = make();
+  const w = new Wallet();
+  const ctx = { viewerCountry: 'SG' };
+  svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), ctx);
+  const g = await svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { kind: 'grid', symbol: 'BTC-USD', low: 50_000, high: 70_000, levels: 10, orderUsd: 20, paper: true }, seed: 4 }), ctx);
+  const up = (id: string, patch: unknown) => svc.algoAct(w.sign(svc.executorId, 'algo-action', { op: 'update', id, patch }), ctx);
+  const v = await up(g.algo.id, { takeProfitUsd: 25, upper: { price: 72_000, then: 'stop' }, lower: { price: 48_000, then: 'stop' } });
+  const s = v.algos.find((x) => x.algo.id === g.algo.id)!.algo.spec;
+  assert.ok(s.kind === 'grid' && s.takeProfitUsd === 25 && s.upper?.price === 72_000 && s.lower?.then === 'stop');
+  assert.equal(await code(up(g.algo.id, { upper: { price: 72_000, then: 'rush' } })), '400:patch');
+  const h = await svc.algoStart(w.sign(svc.executorId, 'algo-start', { spec: { kind: 'hedge', symbol: 'BTC-USD', shape: 'spot', sizeUsd: 1_000, minLiqPct: 3, growLiqPct: 6, sliceUsd: 200, maxSlipBps: 20, marginUsd: 200, paper: true }, seed: 5 }), ctx);
+  const hv = await up(h.algo.id, { sizeUsd: 2_000, minLiqPct: 4, growLiqPct: 8 });
+  const hs = hv.algos.find((x) => x.algo.id === h.algo.id)!.algo.spec;
+  assert.ok(hs.kind === 'hedge' && hs.sizeUsd === 2_000 && hs.minLiqPct === 4);
+  assert.equal(await code(up(h.algo.id, { minLiqPct: 9 })), '409:state', 'the buffer must stay under the grow-back buffer');
+  await cleanup();
 });

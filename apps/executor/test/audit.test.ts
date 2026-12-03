@@ -2,7 +2,7 @@
 // behaviour: a failing test is a confirmed bug; passing ones stay as coverage.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +78,7 @@ const noWs = (): WebSocketLike => ({ readyState: 0, send() {}, close() {}, onope
 
 function make(env: Record<string, string>, fake: FakeSodex = { keys: {} }, o: { dbPath?: string; dir?: string; log?: typeof silent } = {}) {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'vd-audit-'));
-  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', ...env });
+  const cfg: ExecutorConfig = loadConfig({ EXECUTOR_PRACTICE_BOTS: '1', EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', ...env });
   const db = new ExecutorDb(o.dbPath ?? ':memory:');
   const svc = new ExecutorService(cfg, db, new Secrets(dir), { fetch: fakeFetch(fake), factory: noWs, log: o.log ?? silent });
   return {
@@ -335,6 +335,23 @@ test('BUG: a second executor on the same data directory is not refused (two copi
 
 /* ----------------------------------------------------- HTTP edges (coverage) ----- */
 
+test('the VIP import takes a body far over 64 KB, but only with the VIP token (2026-11-09: 7 small bots were refused "too large")', async () => {
+  const { cfg, svc, cleanup } = make({ EXECUTOR_KIND: 'hosted', EXECUTOR_EDGE: 'none', EXECUTOR_TIER: 'vip', EXECUTOR_VIP_TOKEN: 'tok' });
+  await svc.start();
+  const server = createExecutorServer(svc, cfg, silent);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/copy/v1`;
+  const body = JSON.stringify({ owner: '0x0', job: 'j', pad: 'x'.repeat(2 * 1024 * 1024) });
+  const ok = await fetch(`${base}/internal/vip/import`, { method: 'POST', headers: { 'X-Internal-Token': 'tok', 'Content-Type': 'application/json' }, body });
+  assert.notEqual(ok.status, 413, 'a 2 MB import is read');
+  const no = await fetch(`${base}/internal/vip/import`, { method: 'POST', headers: { 'X-Internal-Token': 'wrong' }, body });
+  assert.equal(no.status, 404, 'without the token: no such route, the body is never read');
+  const big = await fetch(`${base}/session`, { method: 'POST', body: 'x'.repeat(70 * 1024) });
+  assert.equal(big.status, 413, 'every other route keeps 64 KB');
+  await new Promise<void>((r) => server.close(() => r()));
+  await cleanup();
+});
+
 test('audit: HTTP - body limit, CORS only for allowed origins, the write rate limit, a closed executor still stops copies', async () => {
   const { cfg, svc, cleanup } = make({ EXECUTOR_KIND: 'hosted', EXECUTOR_OPEN: '0', EXECUTOR_ALLOWED_ORIGINS: 'https://valuedesk.so' });
   await svc.start();
@@ -361,12 +378,39 @@ test('audit: HTTP - body limit, CORS only for allowed origins, the write rate li
   await cleanup();
 });
 
+test('a refused sign-in is logged with its exact reason and the wallet, and its audit row keeps the reason (owner 2026-11-28)', async () => {
+  const warns: Array<{ msg: string; data: Record<string, unknown> }> = [];
+  const log = { ...silent, warn: (msg: string, data?: Record<string, unknown>) => { warns.push({ msg, data: data ?? {} }); } };
+  const { cfg, svc, db, cleanup } = make({ EXECUTOR_KIND: 'hosted' });
+  await svc.start();
+  const server = createExecutorServer(svc, cfg, log as never);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/copy/v1`;
+  try {
+  const w = new Wallet();
+  // Signed 20 minutes ago by the device's clock: refused for its time.
+  const res = await fetch(`${base}/session`, { method: 'POST', body: JSON.stringify({ request: strip(w.sign(svc.executorId, 'session', {}, Date.now() - 20 * 60_000)) }) });
+  assert.equal(res.status, 401);
+  const warn = warns.find((x) => x.msg === 'executor: refused');
+  assert.ok(warn, 'the refusal is in the log');
+  assert.equal(warn!.data.owner, w.address.toLowerCase());
+  assert.equal(warn!.data.code, 'signature');
+  assert.match(String(warn!.data.error), /expired|too far/);
+  const row = db.auditRows({ kind: 'request' }).map((r) => JSON.parse(r.data) as { path?: string; refusal?: { code: string; error: string } }).find((d) => d.path?.endsWith('/session'));
+  assert.ok(row, 'the request is audited');
+  assert.equal(row!.refusal?.code, 'signature');
+  assert.match(row!.refusal!.error, /expired|too far/);
+  } finally {
+    server.close();
+    await cleanup();
+  }
+});
+
 /* --------------------------------------------- the shipped artefacts (static) ----- */
 
-test('BUG: the self-host bundle on the site is stale - it lacks the "real algo orders are off" gate of src/service.ts', () => {
-  const bundle = readFileSync(join(REPO, 'apps/web/public/copier/valuedesk-copier.mjs'), 'utf8');
-  assert.ok(readFileSync(join(APP, 'src/service.ts'), 'utf8').includes("'paper-only'"));
-  assert.ok(bundle.includes("'paper-only'") || bundle.includes('"paper-only"'), 'the bundle accepts real (non-paper) algo orders');
+test('the site offers no self-hosted copier (owner 2026-11-10: only the browser and the executor)', () => {
+  assert.equal(existsSync(join(REPO, 'apps/web/public/copier/valuedesk-copier.mjs')), false, 'no bundle to download');
+  assert.ok(!readFileSync(join(REPO, 'apps/web/src/copy/CopySetupSheet.tsx'), 'utf8').includes('valuedesk-copier.mjs'), 'no download link');
 });
 
 test('BUG: the Dockerfile cannot build - tools/bundle.mjs imports apps/web/tools/licenses.mjs, which the image never copies', () => {

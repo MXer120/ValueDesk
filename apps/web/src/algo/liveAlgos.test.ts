@@ -21,8 +21,15 @@ test('the variable is read on a dev server only: its addresses, lower-case, and 
   assert.equal(LIVE_ALGOS_WALLETS.size, 0, 'outside Vite (no import.meta.env) there are none');
 });
 
-test('a listed wallet may start a real algo; every other one only practice runs, while real algos are off', () => {
-  assert.equal(LIVE_ALGOS, false);
+test('real algos are on for every wallet (owner 2026-11-29); a practice run always starts', () => {
+  assert.equal(LIVE_ALGOS, true);
+  assert.equal(liveAlgosFor('0x00000000000000000000000000000000000000cc', new Set()), true);
+  assert.equal(liveAlgosFor(null, new Set()), true, 'the switch, not the wallet: the ticket asks for a wallet itself');
+  assert.doesNotThrow(() => requirePaperAlgo({ kind: 'twap', paper: false }, B, new Set()));
+  assert.doesNotThrow(() => requirePaperAlgo({ kind: 'twap', paper: true }, null, new Set()));
+});
+
+test('with the switch off: a listed wallet may start a real algo; every other one only practice runs', { skip: LIVE_ALGOS ? 'real algos are on' : false }, () => {
   const listed = liveAlgoWalletsFrom(A, true);
   assert.equal(liveAlgosFor(A.toLowerCase(), listed), true);
   assert.equal(liveAlgosFor(B, listed), false);
@@ -46,7 +53,18 @@ test('real bots: the beta channel (its door lets in only listed wallets) or the 
   const { liveBotsFor } = await import('./liveAlgos');
   const w = '0x04fb000000000000000000000000000000000277';
   assert.equal(liveBotsFor(w, true, new Set()), true, 'beta');
-  assert.equal(liveBotsFor(w, false, new Set()), false, 'main site: practice only');
+  assert.equal(liveBotsFor(w, false, new Set()), LIVE_ALGOS, 'main site: real once real algos are on, else practice only');
   assert.equal(liveBotsFor(w, false, new Set([w])), true, 'the live-algo test wallet');
   assert.equal(liveBotsFor(null, true, new Set()), false);
+});
+
+test('a Bots page spec is a bot without the flag, so a real one is not refused as an algo order (2026-11-10)', async () => {
+  const { isBotSpecInput } = await import('./liveAlgos');
+  const { draftFor, specOf } = await import('../bots/presets');
+  const maker = specOf(draftFor('market', 'balanced', 'BTC-USD'), 70_000);
+  assert.equal((maker as { bot?: unknown }).bot, undefined, 'the page sends no flag');
+  assert.equal((maker as { paper?: unknown }).paper, false, 'real by default');
+  assert.ok(isBotSpecInput(maker), 'the engine reads it as a bot');
+  assert.ok(isBotSpecInput(specOf(draftFor('grid', 'balanced', 'BTC-USD'), 70_000)));
+  assert.ok(!isBotSpecInput({ kind: 'twap', symbol: 'BTC-USD', side: 'buy', totalQty: 1, durationMs: 600_000, slices: 5 }), 'an algo order is not');
 });

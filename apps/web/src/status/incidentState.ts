@@ -8,7 +8,7 @@
  * major, major to critical): that is news again. The data service not answering at all is
  * a card of its own, from this tab's polls (SiteNoticeBanner.tsx useHealthDown).
  */
-import { IMPACT_TEXT, fmtUtc, healthNoticesOf, type HealthNotice } from './statusData';
+import { fmtUtc, healthNoticesOf, incidentTitle, type HealthNotice } from './statusData';
 import { STATUS_SERVICES, type ServiceId } from '@sign/ops/statusModel.js';
 import { clockOf } from './maintState';
 
@@ -66,6 +66,8 @@ export interface IncidentView {
   rows: Array<{ id: ServiceId; name: string; state: string; impact: 'partial' | 'down' }>;
   /** Its latest words, when there is more than the first. */
   note: string | null;
+  /** About this device's connection, not a service: no status page link (it would not load either). */
+  local?: boolean;
 }
 
 const NAME = new Map<string, string>(STATUS_SERVICES.map((s) => [s.id, s.name]));
@@ -79,7 +81,7 @@ export function incidentView(n: HealthNotice, timeZone?: string): IncidentView {
   const utcClock = clockOf(n.startsAt, 'UTC');
   return {
     tone: impact === 'critical' ? 'down' : 'warn',
-    title: impact === 'critical' ? 'Outage' : `${IMPACT_TEXT[impact]} incident`,
+    title: incidentTitle(impact),
     line: n.title.length > 120 ? `${n.title.slice(0, 119)}…` : n.title,
     since: local === utcClock ? `Since ${utc}` : `Since ${utc} (${local} your time)`,
     rows: (n.components ?? []).map((id) => ({ id, name: NAME.get(id) ?? id, state: STATE_OF[impact], impact: impact === 'critical' ? 'down' : 'partial' })),
@@ -96,3 +98,56 @@ export const DOWN_VIEW: IncidentView = {
   rows: [],
   note: null,
 };
+
+/** The browser says it has no network: this device's connection, not ValueDesk's service. */
+export const OFFLINE_VIEW: IncidentView = {
+  tone: 'warn',
+  title: "You're offline",
+  line: "Figures may be out of date; they update when you're back.",
+  since: '',
+  rows: [],
+  note: 'Check Wi-Fi or mobile data.',
+  local: true,
+};
+
+/**
+ * ValueDesk's API and SoDEX's own socket have both stopped answering this device, while the browser still says it is
+ * online: a stalled mobile link far more often than two services down at once. A ValueDesk outage leaves SoDEX
+ * reachable, so its card stays DOWN_VIEW.
+ */
+export const LINK_VIEW: IncidentView = {
+  tone: 'warn',
+  title: 'Your connection looks slow or offline',
+  line: "Figures may be out of date; they update when it's back.",
+  since: '',
+  rows: [],
+  note: 'Neither ValueDesk nor SoDEX is reaching this device. If other sites load, see the status page.',
+};
+
+/**
+ * The connection card, if any: offline (the browser's own word) first; then the data service down for HEALTH_DOWN_MS,
+ * worded for this device's link when SoDEX's socket has failed too (`sodexDown`), else for the service.
+ */
+export function connectionView(s: { online: boolean; down: boolean; sodexDown: boolean }): IncidentView | null {
+  if (!s.online) return OFFLINE_VIEW;
+  if (!s.down) return null;
+  return s.sodexDown ? LINK_VIEW : DOWN_VIEW;
+}
+
+/**
+ * The indexer's automatic incidents open and close several times a day, each with a new id, so one X brought the next
+ * card straight back (owner 2026-11-16: "make it possible to press X on the indexer"). An X on a minor incident that
+ * touches the indexer alone quiets minor indexer-only incidents for QUIET_MS; anything major, or touching another
+ * service, still shows.
+ */
+export const QUIET_KEY = 'vs.incident.quiet.indexer';
+export const QUIET_MS = 24 * 3_600_000;
+export const indexerMinor = (n: Pick<HealthNotice, 'impact' | 'components'>): boolean =>
+  (n.impact ?? 'minor') === 'minor' && Array.isArray(n.components) && n.components.length > 0 && n.components.every((c) => c === 'indexer');
+/** An incident or maintenance of the indexer alone, whatever its impact. */
+export const indexerOnly = (n: { components?: readonly string[] | null }): boolean =>
+  Array.isArray(n.components) && n.components.length > 0 && n.components.every((c) => c === 'indexer');
+export function quietUntil(raw: string | null): number {
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}

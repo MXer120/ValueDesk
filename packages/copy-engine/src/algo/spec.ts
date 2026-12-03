@@ -10,14 +10,21 @@
 import { canonicalDecimal } from '../../../sodex-core/src/index.ts';
 import { DEFAULT_EXEC, withinLimit } from './math.ts';
 import { isOracleVenue } from '../oracle.ts';
+import { validZone } from './bots.ts';
 import {
   ALGO_KINDS,
   type AlgoBase,
   type AlgoKind,
   type AlgoSpec,
   type BotLimits,
+  type GridSpec,
   type MmSpec,
+  type FlowGate,
+  type QuietWindow,
+  type NewsGate,
   BOT_KINDS,
+  BOT_ENGINES,
+  type BotEngine,
   type ScaleSpec,
   type SweepSpec,
   type BoundAction,
@@ -58,9 +65,10 @@ export const ALGO_LIMITS = {
   trailing: { trailPct: { min: 0.001, max: 0.5 }, chaseMs: { min: 1_000, max: 10 * MIN } },
   basket: { legs: { min: 2, max: 10 }, legUsd: { min: 10, max: 10_000_000 } },
   sweep: { slippageBps: { min: 1, max: 1_000 }, roundMs: { min: 500, max: MIN }, timeoutMs: { min: 5_000, max: DAY } },
-  mm: { orderUsd: { min: 10, max: 100_000 }, maxInventoryUsd: { min: 10, max: 1_000_000 }, offsetTicks: { min: -1, max: 1_000 }, chaseTicks: { min: 1, max: 1_000 }, minRepriceMs: { min: 1_000, max: MIN }, skewTicks: { min: 0, max: 1_000 }, edgeBps: { min: 0, max: 100 }, queueGuard: { min: 0, max: 0.5 }, levels: { min: 1, max: 5 }, moveGuard: { min: 0, max: 100 }, refBps: { min: 0, max: 50 }, pullBps: { min: 0, max: 20 }, placeBps: { min: 0, max: 20 }, calmBps: { min: 0, max: 20 }, calmMs: { min: 50, max: 10_000 }, stillBps: { min: 0, max: 500 }, stillMs: { min: 1_000, max: 120_000 }, restMs: { min: 500, max: 120_000 } },
+  mm: { orderUsd: { min: 10, max: 100_000 }, maxInventoryUsd: { min: 10, max: 1_000_000 }, offsetTicks: { min: -1, max: 1_000 }, chaseTicks: { min: 1, max: 1_000 }, minRepriceMs: { min: 1_000, max: MIN }, skewTicks: { min: 0, max: 1_000 }, edgeBps: { min: 0, max: 100 }, queueGuard: { min: 0, max: 0.5 }, levels: { min: 1, max: 5 }, moveGuard: { min: 0, max: 100 }, refBps: { min: 0, max: 50 }, pullBps: { min: 0, max: 20 }, placeBps: { min: 0, max: 20 }, calmBps: { min: 0, max: 20 }, calmMs: { min: 50, max: 10_000 }, stillBps: { min: 0, max: 500 }, stillMs: { min: 1_000, max: 120_000 }, restMs: { min: 500, max: 120_000 }, flowMinUsd: { min: 1_000, max: 100_000_000 }, flowWindowMs: { min: MIN, max: HOUR }, flowShrink: { min: 0.1, max: 1 }, quietWindows: 6 },
   grid: { levels: { min: 3, max: 60 }, orderUsd: { min: 10, max: 100_000 } },
-  bot: { volumeTargetUsd: { min: 100, max: 1e10 }, maxLossUsd: { min: 1, max: 1e8 } },
+  hedge: { sizeUsd: { min: 10, max: 5_000_000 }, minLiqPct: { min: 0.5, max: 50 }, growLiqPct: { min: 1, max: 80 }, sliceUsd: { min: 10, max: 1_000_000 }, maxSlipBps: { min: 1, max: 100 }, marginUsd: { min: 1, max: 5_000_000 } },
+  bot: { volumeTargetUsd: { min: 100, max: 1e10 }, maxLossUsd: { min: 1, max: 1e8 }, takeProfitUsd: { min: 0.01, max: 1e8 } },
   exitPct: { min: 0.001, max: 10 },
   exec: { slippageBps: { min: 1, max: 500 }, offsetTicks: { min: -5, max: 10_000 }, chaseTicks: { min: 1, max: 10_000 }, makerShare: { min: 0.1, max: 0.95 } },
   jitter: { min: 0, max: 0.5 },
@@ -154,14 +162,123 @@ function oneOf<T extends string>(o: Obj, key: string, label: string, allowed: re
   return fallback;
 }
 
+/** MmSpec.flowGate: null when absent (or null). */
+function flowGate(o: Obj, e: Errors): FlowGate | null {
+  const raw = o.flowGate;
+  if (raw === undefined || raw === null) return null;
+  if (!isObj(raw)) {
+    e.flowGate = 'The patient-taker gate must be an object (minUsd, windowMs, action, shrink).';
+    return null;
+  }
+  const L = ALGO_LIMITS.mm;
+  const minUsd = num(raw, 'minUsd', 'Patient-taker volume', L.flowMinUsd, e, 'flowGate.minUsd');
+  const windowMs = raw.windowMs === undefined || raw.windowMs === null ? 600_000 : int(raw, 'windowMs', 'Patient-taker window', L.flowWindowMs, e, 'flowGate.windowMs');
+  const action = oneOf(raw, 'action', 'When it is quiet', ['pause', 'shrink'] as const, 'pause', e, 'flowGate.action');
+  const shrink = raw.shrink === undefined || raw.shrink === null ? 0.5 : num(raw, 'shrink', 'Smaller size', L.flowShrink, e, 'flowGate.shrink');
+  return { minUsd, windowMs, action, shrink };
+}
+
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** MmSpec.quiet: null when absent, null or empty. */
+function quietWindows(o: Obj, e: Errors): QuietWindow[] | null {
+  const raw = o.quiet;
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) {
+    e.quiet = 'Quiet windows must be a list.';
+    return null;
+  }
+  if (!raw.length) return null;
+  const most = ALGO_LIMITS.mm.quietWindows;
+  if (raw.length > most) {
+    e.quiet = `At most ${most} quiet windows.`;
+    return null;
+  }
+  const out: QuietWindow[] = [];
+  raw.forEach((w: unknown, i) => {
+    const path = `quiet.${i}`;
+    if (!isObj(w)) {
+      e[path] = `Quiet window ${i + 1} must be an object (from, to, zone, days).`;
+      return;
+    }
+    for (const k of ['from', 'to'] as const) if (typeof w[k] !== 'string' || !HHMM.test(w[k] as string)) e[`${path}.${k}`] = `Quiet window ${i + 1}: ${k === 'from' ? 'the start' : 'the end'} must be a time like 09:30 (24 h).`;
+    if (typeof w.from === 'string' && w.from === w.to) e[`${path}.to`] = `Quiet window ${i + 1}: the end must differ from the start.`;
+    // utc, new_york, london, or any IANA time zone (owner 2026-11-08: time zones everywhere).
+    const z = w.zone === undefined || w.zone === null || w.zone === '' ? 'utc' : w.zone;
+    if (!validZone(z)) e[`${path}.zone`] = `Quiet window ${i + 1}: the time zone must be utc, new_york, london or a time zone name such as Europe/Berlin.`;
+    const zone = validZone(z) ? z : 'utc';
+    const days = oneOf(w, 'days', `Quiet window ${i + 1}: the days`, ['all', 'weekdays', 'trading'] as const, 'all', e, `${path}.days`);
+    out.push({ from: String(w.from), to: String(w.to), zone, days });
+  });
+  return out;
+}
+
+/** MmSpec.news: null when absent or null. */
+function newsGate(o: Obj, e: Errors): NewsGate | null {
+  const raw = o.news;
+  if (raw === undefined || raw === null) return null;
+  if (!isObj(raw)) {
+    e.news = 'The news gate must be an object (beforeMin, afterMin, level).';
+    return null;
+  }
+  const beforeMin = int(raw, 'beforeMin', 'Minutes before a release', { min: 0, max: 240 }, e, 'news.beforeMin');
+  const afterMin = int(raw, 'afterMin', 'Minutes after a release', { min: 0, max: 240 }, e, 'news.afterMin');
+  if (beforeMin + afterMin <= 0) e['news.afterMin'] = 'The news gate needs some minutes before or after a release.';
+  const level = oneOf(raw, 'level', 'Which releases', ['high', 'medium'] as const, 'high', e, 'news.level');
+  return { beforeMin, afterMin, level };
+}
+
 const bool = (o: Obj, key: string, fallback = false): boolean => (typeof o[key] === 'boolean' ? (o[key] as boolean) : fallback);
 
 const SYMBOL = /^[A-Z0-9]{1,24}-USD$/;
 
-function symbol(o: Obj, key: string, e: Errors, path = key): string {
-  const s = typeof o[key] === 'string' ? (o[key] as string).trim().toUpperCase() : '';
+function symbol(o: Obj, key: string, e: Errors, path = key, spot = false): string {
+  const raw = typeof o[key] === 'string' ? (o[key] as string).trim() : '';
+  // A spot name keeps SoDEX's case ('vBTC_vUSDC'): only a volume maker or a grid may name one, and its spec checks it
+  // against its engine (botEngine).
+  if (isSpotMarket(raw)) {
+    if (!spot) e[path] = 'Only a volume maker or a grid trades a spot market: choose a SoDEX perps market (like BTC-USD).';
+    return raw;
+  }
+  const s = raw.toUpperCase();
   if (!SYMBOL.test(s)) e[path] = 'Choose a SoDEX perps market (like BTC-USD).';
   return s;
+}
+
+/**
+ * A SoDEX spot market's name, any pair ('vBTC_vUSDC', 'WSOSO_vUSDC', 'vUSDT_vUSDC'): base and quote joined by '_'.
+ * Perps names never have one ('BTC-USD'). How the runtime, the feed and the sink tell a spot market from a perps one.
+ */
+export const isSpotMarket = (s: string): boolean => typeof s === 'string' && /^[A-Za-z0-9.]{1,24}_[A-Za-z0-9.]{1,24}$/.test(s);
+
+/** The spot pairs a bot may trade: quoted in vUSDC, never the dollar pair vUSDT_vUSDC (web contract 2026-11-19). */
+const SPOT_BOT_SYMBOL = /^[A-Za-z0-9]{1,24}_vUSDC$/;
+export const isSpotBotSymbol = (s: string): boolean => SPOT_BOT_SYMBOL.test(s) && s !== 'vUSDT_vUSDC';
+
+/** The exchange a spec trades on: a bot's `engine` ('perps' when a spec from before 2026-11-19 has none); every other algo is perps. */
+export const engineOf = (s: (Pick<AlgoSpec, 'kind'> & { engine?: BotEngine; symbol?: string }) | null | undefined): BotEngine =>
+  !!s && (s.kind === 'mm' || s.kind === 'grid') && s.engine === 'spot' ? 'spot' : 'perps';
+
+/** Whether an algo trades a SoDEX spot market (a spot volume maker or grid). */
+export const isSpotSpec = (s: (Pick<AlgoSpec, 'kind'> & { engine?: BotEngine }) | null | undefined): boolean => engineOf(s) === 'spot';
+
+/**
+ * The engine of a volume maker or grid, checked against its symbol and the options spot does not have (field errors):
+ * leverage, margin mode, exits, reduce-only, the Binance-led reference (it reads Binance's futures for a perps market).
+ */
+function botEngine(o: Obj, b: AlgoBase, e: Errors): BotEngine {
+  const engine = oneOf<BotEngine>(o, 'engine', 'Exchange', BOT_ENGINES, 'perps', e);
+  const spotName = isSpotMarket(b.symbol);
+  if (engine === 'perps' && spotName) e.symbol = `${b.symbol} is a SoDEX spot market: set the exchange to spot, or choose a perps market (like BTC-USD).`;
+  if (engine === 'spot') {
+    if (!spotName) e.symbol = b.symbol ? `${b.symbol} is a SoDEX perps market: choose a spot market (like vBTC_vUSDC), or set the exchange to perps.` : 'Choose a SoDEX spot market (like vBTC_vUSDC).';
+    else if (!isSpotBotSymbol(b.symbol)) e.symbol = 'A spot bot trades a coin against vUSDC (like vBTC_vUSDC); vUSDT_vUSDC is not one.';
+    if (b.leverage !== null) e.leverage = 'Spot has no leverage: a spot bot buys with the vUSDC it holds.';
+    if (b.marginMode !== null) e.marginMode = 'Spot has no margin mode.';
+    if (b.exits) e.exits = 'Spot has no take-profit or stop-loss orders: set a loss limit instead.';
+    if (o.ref !== undefined && o.ref !== null) e.ref = 'The oracle maker quotes perps markets only (it reads Binance futures).';
+  }
+  return engine;
 }
 
 const BOUND_ACTIONS: readonly BoundAction[] = ['hold', 'stop', 'rush'];
@@ -218,7 +335,7 @@ function base(o: Obj, kind: AlgoKind, e: Errors): AlgoBase {
   const marginMode = o.marginMode === null || o.marginMode === undefined ? null : oneOf(o, 'marginMode', 'Margin mode', ['cross', 'isolated'] as const, 'cross', e);
   const b: AlgoBase = {
     kind,
-    symbol: symbol(o, 'symbol', e),
+    symbol: symbol(o, 'symbol', e, 'symbol', kind === 'mm' || kind === 'grid'),
     side: oneOf<Side>(o, 'side', 'Side', ['buy', 'sell'], 'buy', e),
     reduceOnly: bool(o, 'reduceOnly'),
     limitPrice: optPrice(o, 'limitPrice', 'Limit price', e),
@@ -247,14 +364,25 @@ function base(o: Obj, kind: AlgoKind, e: Errors): AlgoBase {
   return b;
 }
 
-/** A bot's limits: volume target, loss limit, end time, what happens to what it holds when it stops. */
-function botLimits(o: Obj, e: Errors): BotLimits {
+/**
+ * A bot's limits: volume target, loss limit, end time, what happens to what it holds when it stops. A real bot
+ * (not practice) must have a loss limit (audit 2026-11-08): it trades unattended with real money, and the loss
+ * limit is what stops it when the market runs against what it holds.
+ */
+function botLimits(o: Obj, e: Errors, paper: boolean): BotLimits {
   const L = ALGO_LIMITS.bot;
+  const maxLossUsd = opt(o, 'maxLossUsd', 'Loss limit', L.maxLossUsd, e);
+  if (!paper && maxLossUsd === null && !e.maxLossUsd) e.maxLossUsd = 'A real bot needs a loss limit: set the most it may lose before it stops.';
+  // Kept out of the spec when unset, so a spec from before reads the same.
+  const takeProfitUsd = opt(o, 'takeProfitUsd', 'Take profit', L.takeProfitUsd, e);
   return {
     volumeTargetUsd: opt(o, 'volumeTargetUsd', 'Volume target', L.volumeTargetUsd, e),
-    maxLossUsd: opt(o, 'maxLossUsd', 'Loss limit', L.maxLossUsd, e),
+    maxLossUsd,
+    ...(takeProfitUsd !== null ? { takeProfitUsd } : {}),
     endAt: time(o, 'endAt', 'End time', e),
     onStop: oneOf(o, 'onStop', 'When it stops', ['close', 'keep'] as const, 'close', e),
+    // Post-only unless switched off (kept out of the spec while on, so a spec from before reads the same).
+    ...(o.postOnly === false ? { postOnly: false as const } : o.postOnly === undefined || o.postOnly === true || o.postOnly === null ? {} : (e.postOnly = 'Post-only is on or off (true or false).', {})),
   };
 }
 
@@ -638,8 +766,9 @@ export function checkAlgoSpec(input: unknown, depth = 0): AlgoSpecCheck {
       if (b.reduceOnly) e.reduceOnly = 'A volume maker quotes both sides: it cannot be reduce-only.';
       spec = {
         ...b,
-        ...botLimits(o, e),
+        ...botLimits(o, e, b.paper),
         kind,
+        engine: botEngine(o, b, e),
         side: 'buy',
         orderUsd,
         maxInventoryUsd,
@@ -659,7 +788,7 @@ export function checkAlgoSpec(input: unknown, depth = 0): AlgoSpecCheck {
         if (o.ref !== 'binance') e.ref = 'The reference must be binance.';
         else {
           (spec as MmSpec).ref = 'binance';
-          if (o.refBps !== undefined && o.refBps !== null && Number(o.refBps) !== 0) (spec as MmSpec).refBps = num(o, 'refBps', 'Distance from the Binance price', L.refBps, e);
+          if (o.refBps !== undefined && o.refBps !== null && Number(o.refBps) !== 0) (spec as MmSpec).refBps = num(o, 'refBps', 'Distance from the oracle price', L.refBps, e);
           if (o.pullBps !== undefined && o.pullBps !== null && Number(o.pullBps) !== 0) (spec as MmSpec).pullBps = num(o, 'pullBps', 'Pull distance', L.pullBps, e);
           if (o.placeBps !== undefined && o.placeBps !== null && Number(o.placeBps) !== 0) (spec as MmSpec).placeBps = num(o, 'placeBps', 'Send distance', L.placeBps, e);
           if (o.calmBps !== undefined && o.calmBps !== null && Number(o.calmBps) !== 0) {
@@ -678,6 +807,18 @@ export function checkAlgoSpec(input: unknown, depth = 0): AlgoSpecCheck {
           }
         }
       }
+      // With or without ref; only when set, so a spec without them keeps its canonical text.
+      const gate = flowGate(o, e);
+      if (gate) (spec as MmSpec).flowGate = gate;
+      const quiet = quietWindows(o, e);
+      if (quiet) (spec as MmSpec).quiet = quiet;
+      // Trade only inside the windows: needs at least one.
+      if (o.quietOnly === true) {
+        if (quiet) (spec as MmSpec).quietOnly = true;
+        else e.quiet = 'Trading only in set hours needs at least one window.';
+      }
+      const news = newsGate(o, e);
+      if (news) (spec as MmSpec).news = news;
       break;
     }
     case 'grid': {
@@ -688,8 +829,9 @@ export function checkAlgoSpec(input: unknown, depth = 0): AlgoSpecCheck {
       if (b.reduceOnly) e.reduceOnly = 'A grid buys and sells: it cannot be reduce-only.';
       spec = {
         ...b,
-        ...botLimits(o, e),
+        ...botLimits(o, e, b.paper),
         kind,
+        engine: botEngine(o, b, e),
         side: 'buy',
         low,
         high,
@@ -698,6 +840,48 @@ export function checkAlgoSpec(input: unknown, depth = 0): AlgoSpecCheck {
         spacing: oneOf(o, 'spacing', 'Spacing', ['linear', 'geometric'] as const, 'geometric', e),
         outOfRange: oneOf(o, 'outOfRange', 'Out of the range', ['wait', 'stop'] as const, 'wait', e),
       };
+      {
+        const spot = (spec as GridSpec).engine === 'spot';
+        // A spot grid cannot go short: it is a long grid (buys first, sells only what it bought), set or not.
+        const direction = oneOf(o, 'direction', 'Direction', ['neutral', 'long', 'short'] as const, spot ? 'long' : 'neutral', e);
+        if (spot && direction !== 'long') e.direction = 'A spot grid only buys first and sells what it bought: its direction is long.';
+        if (direction !== 'neutral') (spec as GridSpec).direction = direction;
+      }
+      break;
+    }
+    case 'hedge': {
+      const L = ALGO_LIMITS.hedge;
+      const shape = oneOf(o, 'shape', 'Hedge with', ['pair', 'spot'] as const, 'pair', e);
+      const role = oneOf(o, 'role', 'Leg', ['main', 'partner'] as const, 'main', e);
+      if (b.reduceOnly) e.reduceOnly = 'A hedge opens its legs: it cannot be reduce-only.';
+      const pairId = typeof o.pairId === 'string' && /^[0-9a-z-]{8,64}$/i.test(o.pairId) ? o.pairId.toLowerCase() : null;
+      const partner = typeof o.partner === 'string' && /^0x[0-9a-fA-F]{40}$/.test(o.partner) ? o.partner.toLowerCase() : null;
+      if (shape === 'pair') {
+        if (!pairId) e.pairId = 'A pair needs its id (the same on both legs).';
+        if (!partner) e.partner = 'A pair needs the address of the second wallet.';
+      }
+      if (shape === 'spot' && role !== 'main') e.role = 'The spot hedge has one leg.';
+      const minLiqPct = num(o, 'minLiqPct', 'Liquidation buffer', L.minLiqPct, e);
+      const growLiqPct = num(o, 'growLiqPct', 'Grow-back buffer', L.growLiqPct, e);
+      if (Number.isFinite(minLiqPct) && Number.isFinite(growLiqPct) && growLiqPct <= minLiqPct) e.growLiqPct = 'The grow-back buffer must be wider than the liquidation buffer.';
+      spec = {
+        ...b,
+        ...botLimits(o, e, b.paper),
+        kind,
+        // The spot shape is always short (the coin is the long); a partner's side is the main's other side.
+        side: shape === 'spot' ? 'sell' : b.side,
+        shape,
+        role: shape === 'spot' ? 'main' : role,
+        pairId: shape === 'pair' ? pairId : null,
+        partner: shape === 'pair' ? partner : null,
+        sizeUsd: num(o, 'sizeUsd', 'Size per leg', L.sizeUsd, e),
+        minLiqPct,
+        growLiqPct,
+        sliceUsd: num(o, 'sliceUsd', 'Step size', L.sliceUsd, e),
+        maxSlipBps: num(o, 'maxSlipBps', 'Max slippage', L.maxSlipBps, e),
+        marginUsd: num(o, 'marginUsd', 'Margin per leg', L.marginUsd, e),
+      };
+      if (b.marginMode === 'isolated') e.marginMode = 'A hedge runs on cross margin (the spot shape needs it: SoDEX counts the coin as margin in cross only).';
       break;
     }
     case 'bracket': {
@@ -749,6 +933,7 @@ export function algoQuantity(s: AlgoSpec): number | null {
     case 'basket':
     case 'mm':
     case 'grid':
+    case 'hedge':
       return null;
     case 'twap':
       return s.closeShare !== null ? null : Number(s.quantity);
@@ -792,6 +977,7 @@ export const ALGO_NAMES: Readonly<Record<AlgoKind, string>> = {
   sweep: 'Fill fast',
   mm: 'Volume maker',
   grid: 'Grid',
+  hedge: 'Hedge',
 };
 
 /** Started from the Bots page: keeps a bot book and carries the bot builder fee (policy.ts BOT_FEE). */

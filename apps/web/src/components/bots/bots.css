@@ -107,6 +107,7 @@
 .bot-ic.is-maker { --bot-hue: #7aa7ff; }
 .bot-ic.is-lead { --bot-hue: #5fd1c1; }
 .bot-ic.is-grid { --bot-hue: #c79bff; }
+.bot-ic.is-hedge { --bot-hue: #6fb4ff; }
 
 /* State: a pill with a dot (running pulses, as the algo status does). */
 .bots-state {
@@ -138,9 +139,11 @@
 /* --- loading ------------------------------------------------------------------ */
 
 .bots-skel { display: flex; flex-direction: column; gap: 8px; }
-.bots-bone { height: 52px; border-radius: 10px; background: linear-gradient(90deg, color-mix(in srgb, var(--text) 4%, transparent), color-mix(in srgb, var(--text) 8%, transparent), color-mix(in srgb, var(--text) 4%, transparent)); background-size: 200% 100%; animation: bots-shimmer 1.4s ease-in-out infinite; }
-@keyframes bots-shimmer { to { background-position: -200% 0; } }
-@media (prefers-reduced-motion: reduce) { .bots-bone { animation: none; } }
+/* On the compositor: a layer of the same tiles slides by one tile (motion.css), as the background-position did. */
+.bots-bone { position: relative; overflow: hidden; height: 52px; border-radius: 10px; }
+.bots-bone::after { content: ''; position: absolute; top: 0; bottom: 0; left: -200%; width: 400%; background: linear-gradient(90deg, color-mix(in srgb, var(--text) 4%, transparent), color-mix(in srgb, var(--text) 8%, transparent), color-mix(in srgb, var(--text) 4%, transparent)) 0 0 / 50% 100% repeat-x; animation: bots-shimmer 1.4s ease-in-out infinite; pointer-events: none; }
+@keyframes bots-shimmer { from { transform: translate3d(0, 0, 0); } to { transform: translate3d(50%, 0, 0); } }
+@media (prefers-reduced-motion: reduce) { .bots-bone::after { animation: none; } }
 
 /* --- strategy cards ------------------------------------------------------------ */
 
@@ -245,7 +248,7 @@ button.bots-link { border: 0; background: none; padding: 0; color: var(--text); 
 .bots-key { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-left: 10px; }
 .bots-key:first-child { margin-left: 0; }
 .bots-key.is-vol { background: #5b6b80; }
-.bots-key.is-pnl { height: 2px; background: #f7f7f7; }
+.bots-key.is-pnl { height: 2px; background: var(--tf-fg, #f7f7f7); }
 .bots-split { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .bots-box { padding: 12px 14px; border: 1px solid var(--panel-line); border-radius: 10px; min-width: 0; }
 .bots-box h4 { margin: 0 0 8px; font-size: var(--fs-xs); font-weight: 500; color: var(--text); }

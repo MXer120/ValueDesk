@@ -1,17 +1,24 @@
 /**
- * The design system's pieces - Card, Group, Row, Stat, Tag - the equity curve
- * every chart surface draws through, and the two formatters they share.
+ * The design system's pieces - Card, Group, Row, Stat, Tag, PeriodSeg, Meter - the
+ * equity curve every chart surface draws through, and the two formatters they share.
  *
- * Moved here from components/Portfolio.tsx unchanged (2026-10-02). They have no
+ * Moved here from components/Portfolio.tsx unchanged (2026-10-02; PeriodSeg and Meter
+ * 2026-11-18, so /points no longer loads the Portfolio page for them). They have no
  * tie to the Portfolio page: only React, the privacy masks and the number
  * formatters. Styles: Portfolio.css.
  */
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { Private, useMask, usePrivacy, type PrivacyKey } from '../../privacy';
+import { Private, safeText, useMask, usePrivacy, type PrivacyKey, type PrivacyMode } from '../../privacy';
 import { DASH, MINUS, fmtUsd, signClass } from '../../format';
 import { dotGrid, timeTicks } from './timeTicks';
+import { pathOf, sampleLine, samplesFor, yExtent, type LineShape } from '../../chart/lineMorph';
+import { useLineMorph } from '../../chart/useLineMorph';
 import '../Portfolio.css';
 import { fmtFixed, fmtNum } from '../../numStyle';
+
+/** The portfolio's periods (Portfolio.tsx's period maths takes them). */
+export type Period = '24H' | '7D' | '14D' | '30D' | '90D' | 'ALL';
+const PERIODS: Period[] = ['7D', '30D', '90D', 'ALL'];
 
 export interface CurveWindow {
   /** Cumulative PnL points inside the period, oldest first. */
@@ -375,8 +382,26 @@ export function EquityCurve(props: Parameters<typeof EquityCurveInner>[0]) {
   return <Private k="charts"><EquityCurveInner {...props} /></Private>;
 }
 
-function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false, level = false, clean = false }: {
+/**
+ * One y-axis label under incognito (owner 2026-11-08: "privacy mode also needs to blurr/hide the y axis"). The axis
+ * says how much as plainly as a headline figure, so it is hidden with the figure's own category, in the chosen mode.
+ * As with `useMask`, the real value never reaches the page: blur and pixelate draw a stand-in, not the number.
+ */
+function MaskedTick({ x, y, sample, mode, mosaic }: { x: number; y: number; sample: string; mode: PrivacyMode; mosaic: string }) {
+  const w = Math.max(18, sample.length * 5.6);
+  if (mode === 'stars') return <text x={x} y={y} className="pf-chart__ylabel">{'*'.repeat(Math.min(8, Math.max(3, sample.replace(/[^\w]/g, '').length)))}</text>;
+  if (mode === 'blackout') return <rect x={x} y={y - 8} width={w} height={10} rx={2} className="pf-chart__mask" />;
+  if (mode === 'pixelate') return <rect x={x} y={y - 8} width={w} height={10} rx={2} fill={`url(#${mosaic})`} />;
+  return <text x={x} y={y} className="pf-chart__ylabel is-blur">{safeText(sample)}</text>;
+}
+
+function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false, level = false, clean = false, privacy }: {
   win: CurveWindow;
+  /**
+   * The category the curve's AMOUNTS belong to. Under it the y-axis labels and the hover value are hidden while the
+   * shape stays (the `charts` category hides the whole curve). Leave it out for a curve that is not the user's own.
+   */
+  privacy?: PrivacyKey;
   unit?: 'usd' | 'pct';
   /**
    * 'pnl' colours gains green. 'equity' draws them white instead - an account
@@ -406,6 +431,9 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
   clean?: boolean;
 }) {
   const pts = win.points;
+  const priv = usePrivacy();
+  const hidden = privacy !== undefined && priv.isHidden(privacy);
+  const maskTip = useMask(privacy ?? 'funds');
   const [hover, setHover] = useState<number | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ w: 0, h: 0 });
@@ -442,8 +470,7 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
   const uid = useId().replace(/:/g, '');
   const ID = { fillUp: `${uid}-fu`, fillDown: `${uid}-fd`, dotUp: `${uid}-du`, dotDown: `${uid}-dd`, dotGround: `${uid}-dg`, clipUp: `${uid}-cu`, clipDown: `${uid}-cd`, washUp: `${uid}-wu`, washDown: `${uid}-wd`, fadeUp: `${uid}-au`, fadeDown: `${uid}-ad`, maskUp: `${uid}-mu`, maskDown: `${uid}-md` };
 
-  if (pts.length < 2) return null;
-
+  const geo = pts.length < 2 ? null : (() => {
   const W = box.w || 600;
   const H = box.h || 110;
   /** Room for the y labels on the right, the x labels below, and headroom so
@@ -549,7 +576,73 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
       if (fits(cand)) { xTicks = cand; break; }
     }
   }
+  return { W, H, PAD_T, PLOT_W, PLOT_H, ys, y, tFrom, tTo, byTime, x, zeroY, runs, last, baseV, baseY, line, sideOf, dots, fmtV, niceStep, shown, lastIdx, xTicks };
+  })();
 
+  /*
+   * THE SWITCH (owner 2026-11-26: "make switching between all charts like type and timeframe ... smooth like the main
+   * chart on trade"). Another range, Value to PnL, another wallet: the line on screen reshapes into the new one on the
+   * trading chart's clock, its start level and fill with it, while the axis labels cross-fade (chart/lineMorph.ts).
+   * A new point or a resize redraws at once.
+   */
+  const target: LineShape | null = geo
+    ? { pts: sampleLine(pts.map((p, i) => [geo.x(i), geo.y(p.v)] as const), samplesFor(geo.PLOT_W), clean), base: clean ? geo.baseY : geo.zeroY }
+    : null;
+  const labelsOf = (g: NonNullable<typeof geo>): ReactNode => (
+    <>
+      {g.shown.map((t) => {
+        const label = clean && unit === 'usd' && g.niceStep >= 1 ? wholeUsd(t) : compactAxis && unit === 'usd' ? fmtCompactUsd(t) : g.fmtV(t);
+        return (
+          <g key={t}>
+            {!clean && (
+              <line
+                x1="0" y1={g.y(t)} x2={g.PLOT_W} y2={g.y(t)}
+                className={t === 0 && !level ? 'pf-chart__zero' : 'pf-chart__grid'}
+              />
+            )}
+            {hidden
+              ? <MaskedTick x={g.PLOT_W + 5} y={g.y(t) + 3} sample={label} mode={priv.mode} mosaic={`${uid}-mz`} />
+              : <text x={g.PLOT_W + 5} y={g.y(t) + 3} className="pf-chart__ylabel">{label}</text>}
+          </g>
+        );
+      })}
+      {/* One label per ~88px past the first: a week reads in days, not half days, on the page's wide chart, and a
+          phone's 250px still gets three (as at 72px a label before). */}
+      {g.byTime && timeTicks(g.tFrom, g.tTo, Math.max(2, Math.floor(g.PLOT_W / 88) + 1)).map((tick) => {
+        const px = ((tick.t - g.tFrom) / (g.tTo - g.tFrom)) * g.PLOT_W;
+        return (
+          <text key={`x${tick.t}`} x={px} y={g.PLOT_H + 11} className="pf-chart__xlabel" textAnchor={px < 24 ? 'start' : px > g.PLOT_W - 24 ? 'end' : 'middle'}>
+            {tick.label}
+          </text>
+        );
+      })}
+      {!g.byTime && g.xTicks.map((i) => (
+        <text
+          key={`i${i}`}
+          x={Math.min(g.PLOT_W, Math.max(0, g.x(i)))}
+          /* Just under the plot, not at the very bottom of the box - the rest
+             of PAD_B is the margin below the axis. */
+          y={g.PLOT_H + 11}
+          className="pf-chart__xlabel"
+          textAnchor={i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle'}
+        >
+          {fmtDay(pts[i]!.t)}
+        </text>
+      ))}
+    </>
+  );
+  const labels = geo ? labelsOf(geo) : null;
+  const morph = useLineMorph(target, `${pts[0]?.t ?? ''}|${level}|${clean}|${unit}|${tone}`, labels);
+  const frame = morph.frame;
+
+  if (!geo) return null;
+  const { W, H, PAD_T, PLOT_W, PLOT_H, ys, y, tFrom, tTo, byTime, x, zeroY, runs, last, lastIdx, sideOf, dots, fmtV } = geo;
+  // While morphing, the frame's line and start level stand in for the settled ones.
+  const baseY = frame ? frame.base : geo.baseY;
+  const line = frame ? pathOf(frame.pts) : geo.line;
+  const reach = frame ? yExtent(frame.pts) : { top: y(Math.max(...ys)), foot: y(Math.min(...ys)) };
+
+  // The pointer is followed during a morph too; its readout shows once the line has landed.
   const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     const px = e.clientX - r.left;
@@ -564,7 +657,7 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
     setHover(Math.min(pts.length - 1, Math.max(0, i)));
   };
 
-  const h = hover === null ? null : pts[hover]!;
+  const h = hover === null || frame || hover >= pts.length ? null : pts[hover]!;
 
   return (
     <div className="pf-chart" ref={boxRef}>
@@ -574,7 +667,7 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
         width={W}
         height={H}
         role="img"
-        aria-label={`${pts.length} points, ending at ${fmtV(last)} relative to the start of the period`}
+        aria-label={hidden ? `${pts.length} points` : `${pts.length} points, ending at ${fmtV(last)} relative to the start of the period`}
         onMouseMove={onMove}
         onMouseLeave={() => setHover(null)}
       >
@@ -587,6 +680,13 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
             <stop offset="0%" stopColor="var(--neg)" stopOpacity="0" />
             <stop offset="100%" stopColor="var(--neg)" stopOpacity="0.22" />
           </linearGradient>
+          {hidden && priv.mode === 'pixelate' && (
+            <pattern id={`${uid}-mz`} width="5" height="5" patternUnits="userSpaceOnUse">
+              <rect width="5" height="5" className="pf-chart__mosaic" />
+              <rect width="2.5" height="2.5" className="pf-chart__mosaic is-lit" />
+              <rect x="2.5" y="2.5" width="2.5" height="2.5" className="pf-chart__mosaic is-lit" />
+            </pattern>
+          )}
           {clean && (
             <>
               {([[ID.dotGround, 'none'], [ID.dotUp, 'pos'], [ID.dotDown, 'neg']] as const).map(([id, tone]) => (
@@ -595,19 +695,19 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
                 </pattern>
               ))}
               {/* The fill is strongest at the line's furthest reach and fades towards the start level. */}
-              <linearGradient id={ID.washUp} gradientUnits="userSpaceOnUse" x1="0" y1={y(Math.max(...ys))} x2="0" y2={baseY}>
+              <linearGradient id={ID.washUp} gradientUnits="userSpaceOnUse" x1="0" y1={reach.top} x2="0" y2={baseY}>
                 <stop offset="0%" stopColor="var(--pos)" stopOpacity="0.26" />
                 <stop offset="100%" stopColor="var(--pos)" stopOpacity="0.02" />
               </linearGradient>
-              <linearGradient id={ID.washDown} gradientUnits="userSpaceOnUse" x1="0" y1={y(Math.min(...ys))} x2="0" y2={baseY}>
+              <linearGradient id={ID.washDown} gradientUnits="userSpaceOnUse" x1="0" y1={reach.foot} x2="0" y2={baseY}>
                 <stop offset="0%" stopColor="var(--neg)" stopOpacity="0.26" />
                 <stop offset="100%" stopColor="var(--neg)" stopOpacity="0.02" />
               </linearGradient>
-              <linearGradient id={ID.fadeUp} gradientUnits="userSpaceOnUse" x1="0" y1={y(Math.max(...ys))} x2="0" y2={baseY}>
+              <linearGradient id={ID.fadeUp} gradientUnits="userSpaceOnUse" x1="0" y1={reach.top} x2="0" y2={baseY}>
                 <stop offset="0%" stopColor="#fff" stopOpacity="0.9" />
                 <stop offset="100%" stopColor="#fff" stopOpacity="0.2" />
               </linearGradient>
-              <linearGradient id={ID.fadeDown} gradientUnits="userSpaceOnUse" x1="0" y1={y(Math.min(...ys))} x2="0" y2={baseY}>
+              <linearGradient id={ID.fadeDown} gradientUnits="userSpaceOnUse" x1="0" y1={reach.foot} x2="0" y2={baseY}>
                 <stop offset="0%" stopColor="#fff" stopOpacity="0.9" />
                 <stop offset="100%" stopColor="#fff" stopOpacity="0.2" />
               </linearGradient>
@@ -615,6 +715,12 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
               <mask id={ID.maskDown} maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H}><rect x="0" y="0" width={W} height={H} fill={`url(#${ID.fadeDown})`} /></mask>
               <clipPath id={ID.clipUp}><rect x="-4" y="-4" width={PLOT_W + 8} height={Math.max(0, baseY + 4)} /></clipPath>
               <clipPath id={ID.clipDown}><rect x="-4" y={baseY} width={PLOT_W + 8} height={Math.max(0, PLOT_H - baseY + 4)} /></clipPath>
+            </>
+          )}
+          {!clean && frame && (
+            <>
+              <clipPath id={ID.clipUp}><rect x="-4" y="-4" width={PLOT_W + 8} height={Math.max(0, frame.base + 4)} /></clipPath>
+              <clipPath id={ID.clipDown}><rect x="-4" y={frame.base} width={PLOT_W + 8} height={Math.max(0, H - frame.base + 4)} /></clipPath>
             </>
           )}
         </defs>
@@ -632,30 +738,27 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
           </>
         )}
 
-        {shown.map((t) => (
-          <g key={t}>
-            {!clean && (
-              <line
-                x1="0" y1={y(t)} x2={PLOT_W} y2={y(t)}
-                className={t === 0 && !level ? 'pf-chart__zero' : 'pf-chart__grid'}
-              />
-            )}
-            <text x={PLOT_W + 5} y={y(t) + 3} className="pf-chart__ylabel">
-              {clean && unit === 'usd' && niceStep >= 1 ? wholeUsd(t) : compactAxis && unit === 'usd' ? fmtCompactUsd(t) : fmtV(t)}
-            </text>
-          </g>
-        ))}
+        {morph.prev && <g opacity={1 - morph.e}>{morph.prev}</g>}
+        <g opacity={morph.prev ? morph.e : undefined}>{labels}</g>
 
         {/* Fills first, then the strokes on top, so a run's own line is never
             dimmed by the next run's translucent area. */}
-        {!clean && runs.map((r, i) => (
+        {!clean && frame && (
+          <>
+            <path d={`${line} L${PLOT_W},${frame.base.toFixed(1)} L0,${frame.base.toFixed(1)} Z`} fill={`url(#${ID.fillUp})`} clipPath={`url(#${ID.clipUp})`} />
+            <path d={`${line} L${PLOT_W},${frame.base.toFixed(1)} L0,${frame.base.toFixed(1)} Z`} fill={`url(#${ID.fillDown})`} clipPath={`url(#${ID.clipDown})`} />
+            <path d={line} className={`pf-chart__line ${tone === 'equity' ? 'neutral' : 'pos'}`} clipPath={`url(#${ID.clipUp})`} />
+            <path d={line} className="pf-chart__line neg" clipPath={`url(#${ID.clipDown})`} />
+          </>
+        )}
+        {!clean && !frame && runs.map((r, i) => (
           <path
             key={`f${i}`}
             d={`${r.d} L${r.x1.toFixed(1)},${zeroY.toFixed(1)} L${r.x0.toFixed(1)},${zeroY.toFixed(1)} Z`}
             fill={`url(#${r.up ? ID.fillUp : ID.fillDown})`}
           />
         ))}
-        {!clean && runs.map((r, i) => (
+        {!clean && !frame && runs.map((r, i) => (
           <path
             key={`l${i}`}
             d={r.d}
@@ -663,31 +766,9 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
           />
         ))}
 
-        {byTime && timeTicks(tFrom, tTo, Math.max(2, Math.floor(PLOT_W / 72))).map((tick) => {
-          const px = ((tick.t - tFrom) / (tTo - tFrom)) * PLOT_W;
-          return (
-            <text key={tick.t} x={px} y={PLOT_H + 11} className="pf-chart__xlabel" textAnchor={px < 24 ? 'start' : px > PLOT_W - 24 ? 'end' : 'middle'}>
-              {tick.label}
-            </text>
-          );
-        })}
-        {!byTime && xTicks.map((i) => (
-          <text
-            key={i}
-            x={Math.min(PLOT_W, Math.max(0, x(i)))}
-            /* Just under the plot, not at the very bottom of the box - the rest
-               of PAD_B is the margin below the axis. */
-            y={PLOT_H + 11}
-            className="pf-chart__xlabel"
-            textAnchor={i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle'}
-          >
-            {fmtDay(pts[i]!.t)}
-          </text>
-        ))}
-
         {clean && !h && lastIdx > 0 && (
           <circle
-            cx={x(lastIdx)} cy={y(last)} r="3"
+            cx={frame ? frame.pts[frame.pts.length - 1]![0] : x(lastIdx)} cy={frame ? frame.pts[frame.pts.length - 1]![1] : y(last)} r="3"
             className={`pf-chart__dot ${sideOf(last)}`}
           />
         )}
@@ -712,9 +793,51 @@ function EquityCurveInner({ win, unit = 'usd', tone = 'pnl', compactAxis = false
           }}
         >
           <span className="pf-chart__tipday">{clean && tTo - tFrom <= 2 * 86_400_000 ? `${fmtDay(h.t)}, ${new Date(h.t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : fmtDay(h.t)}</span>
-          <span className={`pf-chart__tipval ${clean ? sideOf(h.v) : level ? '' : signClass(h.v)}`}>{fmtV(h.v)}</span>
+          <span className={`pf-chart__tipval ${clean ? sideOf(h.v) : level ? '' : signClass(h.v)}`}>{hidden ? maskTip(fmtV(h.v)) : fmtV(h.v)}</span>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * The period selector, in one place because three headers carry it and they
+ * must not drift apart. Selection is amber text on a filled control - the
+ * label never changes weight, so the group cannot re-flow under the cursor.
+ */
+export function PeriodSeg({ period, onPeriod, label }: {
+  period: Period; onPeriod: (p: Period) => void; label: string;
+}) {
+  return (
+    <div className="pf-seg" role="tablist" aria-label={label}>
+      {PERIODS.map((p) => (
+        <button
+          key={p}
+          type="button"
+          role="tab"
+          aria-selected={p === period}
+          className={`pf-ctl ${p === period ? 'is-on' : ''}`}
+          onClick={() => onPeriod(p)}
+        >
+          {p}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * A meter, animated by TRANSFORM.
+ *
+ * Never width. A width transition re-runs layout on every frame of every tick of
+ * the mark feed, and on this page there can be fifty of these on screen at once;
+ * a transform is composited and costs nothing. `--pf-v` is the 0..1 fraction.
+ */
+export function Meter({ value, tone, label }: { value: number; tone: string; label?: string }) {
+  const v = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
+  return (
+    <div className="pf-meter" role="img" aria-label={label ?? `${fmtFixed(v * 100, 1)}%`}>
+      <span className={`pf-meter__fill pf-meter__fill--${tone}`} style={{ transform: `scaleX(${v})` }} />
     </div>
   );
 }

@@ -24,9 +24,10 @@ import { CONFIRM_READS, CONFIRM_GAP_MS, confirmRead, sizeView } from '../confirm
 import { randomId, sleep, timers, type Logger, type WebSocketFactory } from '../io.ts';
 import { MarketBook, notListedLine, snapPrice } from '../markets.ts';
 import type { RegionPolicy } from '../policy.ts';
-import type { SodexClient } from '../sodex.ts';
+import type { SodexClient, VenueHold } from '../sodex.ts';
 import type { MarketInfo } from '../types.ts';
-import { AlgoFeed, type AlgoMarket, type OrderUpdate, type Print } from './feed.ts';
+import { drawLatency, gapBps, PrintBasis, queueChance, takeRate, type FillCurve } from './paperFill.ts';
+import { AlgoFeed, BOT_QUOTE_MAX_AGE_MS, type AlgoMarket, type OrderUpdate, type Print } from './feed.ts';
 import {
   DAY_MS,
   adaptiveShare,
@@ -54,17 +55,23 @@ import {
   type TrailState,
 } from './math.ts';
 import { combineOracle, type OracleVenue, type VenueQuote } from '../oracle.ts';
-import { algoClosedNotice, algoNotice, type EngineNotice } from '../notices.ts';
+import { algoClosedNotice, algoName, algoNotice, type EngineNotice } from '../notices.ts';
 import { SWEEP_MAX_AGE_MS, sweepRefFor, sweepStep } from './sweep.ts';
 import { bandRefused, exitLevels, scaleLadder, swarmClips, twapSchedule, vwapSchedule } from './plan.ts';
 import { checkLimits, limitLeverage, oiHeadroom, oiRoomWords, positionCapUsd, limitRefusal, type AlgoLimitNotice, type LimitRefusal } from './limits.ts';
 import { checkSizes, coins, maxWords, minWords, money } from './sizes.ts';
 import type { AlgoSink, ChildRequest, ChildResult, StopRequest } from './sink.ts';
-import { ALGO_NAMES, algoClosesOnly, algoQuantity, algoSymbols, opensPosition, parseAlgoSpec } from './spec.ts';
+import { GONE } from './sink.ts';
+import { ALGO_NAMES, algoClosesOnly, algoQuantity, algoSymbols, isSpotSpec, isSpotMarket, opensPosition, parseAlgoSpec } from './spec.ts';
+import { countsAsFailure, refusalKind, refusalWords } from './refusals.ts';
 import type { AlgoStore } from './store.ts';
 import type { AlgoUpdatePatch } from '../api.ts';
-import { bookFill, bookGross, bookInventory, bookNet, bookVolume, costPerMillion, emptyBook, gridAfterFill, gridPrices, gridQty, gridStart, mmQuotes, pastFair, sampleBook, type GridSide } from './bots.ts';
-import { FairBasis, REF_MAX_AGE_MS, type ReferenceSource } from './reference.ts';
+import { BOT_FEE_LADDER } from '../policy.ts';
+import { WIND_DOWN_MS, lossMarginUsd, pauseAhead, bookFill, bookGross, bookInventory, bookNet, bookVolume, botQuoteUsd, costPerMillion, emptyBook, gridPrices, gridQty, gridStart, mmQuotes, pastFair, PATIENT_TAKER_ACCOUNT, INFORMED_TAKER_ACCOUNT, newsAt, quietWindowAt, quietWords, sampleBook, usdWords, windowWords, type GridSide } from './bots.ts';
+import { FairBasis, REF_GRACE_MS, REF_MAX_AGE_MS, type ReferenceSource } from './reference.ts';
+import type { BotBook, BotHealth, BotHealthCheck, HedgeLegView, HedgeSpec, HedgeView } from './types.ts';
+import { firstMmr, hedgeClose, hedgePlan, liqDistance, spotHedgeMove, type HedgeLeg, type HedgeMove } from './hedge.ts';
+import type { RefusalKind } from './refusals.ts';
 import {
   FINAL_STATUSES,
   SLIP_FROM_NAMES,
@@ -80,10 +87,49 @@ import {
   type Condition,
   type ExecSpec,
   type Side,
+  type NewsEvent,
 } from './types.ts';
 
 export const ALGO_TICK_MS = 500;
+/** A bot is stepped on an update at most this often (stepSoon); the tick still steps it every ALGO_TICK_MS. */
+export const BOT_EVENT_MIN_MS = 50;
 const FLUSH_MS = 2_000;
+/** A hedge leg's account is read again after this (SoDEX's perps state; 2 legs x 20 reads a minute per pair stays inside the per-IP weight). */
+const HEDGE_READ_MS = 3_000;
+
+/** The part of SoDEX's perps state a hedge leg reads (sodex-core PerpsAccountState). */
+interface RawHedgeState {
+  av?: string;
+  mm?: string;
+  P?: Array<{ s: string; sz: string; lp?: string | null }> | null;
+  B?: Array<{ a: string; wb: string }> | null;
+}
+
+/** One hedge leg from SoDEX's perps state: the position on `symbol`, its liquidation price, the account, the coin held. */
+export function hedgeLegFromState(st: RawHedgeState | null, symbol: string, base: string): HedgeLeg & { coin: number } {
+  const p = (st?.P ?? []).find((x) => x.s === symbol);
+  const lp = Number(p?.lp);
+  const mmv = Number(st?.mm);
+  const coinRow = (st?.B ?? []).find((b) => String(b.a).toUpperCase() === base.toUpperCase());
+  return {
+    qty: Number(p?.sz) || 0,
+    equity: Number(st?.av) || 0,
+    maintenance: st?.mm !== undefined && Number.isFinite(mmv) ? mmv : null,
+    liq: p?.lp === undefined || p?.lp === null || p?.lp === '' ? null : Number.isFinite(lp) ? lp : null,
+    coin: Number(coinRow?.wb) || 0,
+  };
+}
+
+const shortAddr = (x: string) => (x.length > 10 ? `${x.slice(0, 6)}…${x.slice(-4)}` : x);
+
+function hedgeWords(mv: HedgeMove, base: string, shape: 'pair' | 'spot', leg: 0 | 1 = 0): string {
+  const who = shape === 'spot' ? 'The short' : leg === 0 ? 'This leg' : 'The second leg';
+  const what = mv.why === 'grow' ? 'grew' : mv.why === 'trim' ? 'got smaller (liquidation buffer)' : mv.why === 'balance' ? 'evened out' : 'closed';
+  return `${who} ${what}: ${mv.side} ${Number(mv.qty.toPrecision(6))} ${base}`;
+}
+
+/** How long after its update a booked fill still claims its public print (bookOwnPrint). */
+const PRINT_MATCH_MS = 30_000;
 const MARKETS_REFRESH_MS = 10 * 60_000;
 /** On stop, how long a step that is placing or cancelling an order is waited for. */
 const STOP_DRAIN_MS = 8_000;
@@ -91,6 +137,18 @@ const STOP_DRAIN_MS = 8_000;
 const STOP_PULL_MS = 4_000;
 /** While a bot is held with quotes that would not cancel (a key SoDEX refuses), how often it tries again. */
 const HELD_PULL_MS = 5_000;
+/**
+ * A bot pulls its quotes and sends nothing that opens this long before its trading key expires (AlgoHost
+ * keyExpiresAt): the cancels must go out while the key still signs. Reduce-only closes still go until it expires.
+ */
+const KEY_EXPIRY_PULL_MS = 10 * 60_000;
+/** A bot's close SoDEX refused waits this long before the next (doubling to BOT_CLOSE_RETRY_MAX_MS): no refusal per step. */
+const BOT_CLOSE_RETRY_MS = 1_000;
+const BOT_CLOSE_RETRY_MAX_MS = 30_000;
+/** A close refused this many times for the position (reduce-only: nothing left to reduce) ends the close. */
+const BOT_CLOSE_MAX_REFUSALS = 3;
+/** A refusal that says the position is not there to reduce (as opposed to a post-only price that would take). */
+const POSITION_REFUSAL = /reduce[ -]?only|no position|position (is )?(not|does not|doesn't)|exceeds? (the )?position|position size|position.*(zero|empty|closed)/i;
 /** An IOC with no final update after this is looked up on SoDEX. */
 const STALE_IOC_MS = 8_000;
 /** A request with no answer after this is `unknown`. */
@@ -109,10 +167,26 @@ const UNLISTED_CANCEL_MS = 120_000;
  * order can ever have. Until then it counts as live in full (pendingQty): nothing is sent in its place.
  */
 const UNLISTED_SETTLE_MS = 20 * 60_000;
+/**
+ * ...except a child whose send SoDEX's gateway turned away (HTTP 503, or no answer while SoDEX was in maintenance:
+ * ChildOrder.maint). It is cancelled by its id as soon as SoDEX, back, lists it nowhere (open orders and history read
+ * after the maintenance), and settled this long after that cancel once CONFIRM_READS more trades reads agree - minutes,
+ * not UNLISTED_SETTLE_MS: an order SoDEX lists nowhere after its maintenance was not placed (owner 2026-11-11).
+ */
+const MAINT_SETTLE_MS = 30_000;
 /** The trades read for unlisted children: a full page may have left fills out, so it confirms nothing. */
 const FILLS_PAGE = 100;
 const DONE_KEPT = 60;
 const MAX_CONSEC_REJECTS = 25;
+/** A bot whose unknown refusals reached MAX_CONSEC_REJECTS this many times (each followed by a wait) closes what it holds and stops: the last resort. */
+const BOT_FAIL_ROUNDS = 4;
+/** A bot's wait after MAX_CONSEC_REJECTS unknown refusals: this, doubling, at most BOT_FAIL_WAIT_MAX_MS. */
+const BOT_FAIL_WAIT_MS = 60_000;
+const BOT_FAIL_WAIT_MAX_MS = 15 * 60_000;
+/** A bot's side that adds waits this long after a margin refusal (the reducing side goes on). */
+const BOT_MARGIN_WAIT_MS = 30_000;
+/** A refused leverage change is asked again no sooner than this, doubling to 15 min (it was re-sent every step). */
+const LEVERAGE_RETRY_MS = 60_000;
 /** A refusal by SoDEX's open-interest cap, position limit or open-order cap holds the algo this long (doubling, at most 15 min)... */
 const LIMIT_RETRY_MS = 60_000;
 /** ...and stops it at the this-many-th with no fill in between: no retry storm against a limit. */
@@ -122,6 +196,12 @@ const LIMIT_WORDS_MS = 10 * 60_000;
 const PROBLEM_RECHECK_MS = 60_000;
 /** pollOrders: at most one REST read of open orders this often for the whole runtime (60 a minute, a fraction of the per-IP budget)... */
 const ORDER_POLL_SPACING_MS = 1_000;
+/** After a restart or a drop (resync), orders are read this often instead, so 20 bots are known again in seconds. */
+const ORDER_RESYNC_SPACING_MS = 200;
+/** A real bot's holding is checked against the account's position this often (positionConfirmed: reads that agree). */
+const BOT_POSITION_CHECK_MS = 5_000;
+/** A handled event of one kind is said at most this often per bot; the ones in between are counted into it (saidOnce). */
+const SAID_EVERY_MS = 10_000;
 /** ...each algo at most this often... */
 const ORDER_POLL_MIN_MS = 3_000;
 /** ...and the socket's places are given out again (by what each wallet has on the book) this often. */
@@ -183,6 +263,18 @@ export interface AlgoHost {
   sinkFor(a: AlgoRecord): AlgoSink | null;
   /** The builder fee on this algo's orders, as a fraction of the notional (for the fee estimate). */
   builderRate?(a: AlgoRecord): number;
+  /** A real fill of a live algo: its notional (USD) and when. What a budgeted lower fee is counted against. */
+  onFill?(a: AlgoRecord, notionalUsd: number, at: number): void;
+  /**
+   * SoDEX's maker fee for this wallet on this market, bp (its fee tier), or null when not known. Booked on every
+   * resting fill instead of the market's base maker fee. Absent: the market's base rate.
+   */
+  makerFeeFor?(owner: string, symbol: string): number | null;
+  /**
+   * When the wallet's trading key expires (ms), or null (no expiry known). KEY_EXPIRY_PULL_MS before it a live bot
+   * pulls its quotes while the key still signs, sends nothing that opens, and warns the trader once to renew it.
+   */
+  keyExpiresAt?(owner: string): number | null;
   /** Why a live algo cannot trade right now (key, region, approval), or null. It waits while there is one. */
   problem?(a: AlgoRecord): Promise<string | null>;
   /**
@@ -192,6 +284,13 @@ export interface AlgoHost {
    * they only ever reduce a position. Released, it goes on by itself.
    */
   brake?(a: AlgoRecord): string | null;
+  /**
+   * SoDEX in maintenance (the executor's watch): while it returns one, a live algo or bot is held ('waiting', the
+   * reason in its words) and sends nothing - no child, no close, no exit, no cancel (SoDEX answers every one 503).
+   * Nothing it meets then counts as a refusal (MAX_CONSEC_REJECTS, a bot's stop rounds). Once SoDEX is back it goes on
+   * by itself, and a child sent into the maintenance is settled as soon as SoDEX lists it nowhere (MAINT_SETTLE_MS).
+   */
+  venue?(): VenueHold | null;
   /** The owner's signed position on `symbol` (default: read from SoDEX). */
   position?(a: AlgoRecord, symbol: string): Promise<number | null>;
   /** The owner's positions: signed size and entry per market (default: read from SoDEX). Position conditions read these. */
@@ -204,11 +303,18 @@ export interface AlgoHost {
    * the account's gross exposure its opening children may reach. null = none.
    */
   policyFor?(a: AlgoRecord): RegionPolicy | null;
+  /**
+   * A hedge leg's account (default: SoDEX's perps state): equity, maintenance margin, the position and its liquidation
+   * price on `symbol`, and the coin `base` held as futures margin (the spot hedge).
+   */
+  margin?(a: AlgoRecord, symbol: string, base: string): Promise<{ qty: number; equity: number; maintenance: number | null; liq: number | null; coin: number }>;
   /** Equity and gross notional of the owner's account (default: read from SoDEX), for the leverage ceiling. */
   account?(a: AlgoRecord): Promise<{ equity: number; gross: number }>;
   /** Volume candles (default: SoDEX REST). */
   candles?(symbol: string, interval: string, startTime: number, endTime: number): Promise<Candle[]>;
   /** Order lookups (default: SoDEX REST). `history` reads are drip-limited; the runtime asks rarely. */
+  /** The economic calendar's releases around now (cached by the host, read every tick), for MmSpec.news; absent: none. */
+  events?(): readonly NewsEvent[] | null;
   lookup?(a: AlgoRecord, symbol: string, history: boolean): Promise<Array<{ clOrdID: string; orderId: string; status: string; executedQty: number; executedValue: number }>>;
   /**
    * A sweep's outside reference: every oracle venue's quote for the coin
@@ -223,6 +329,12 @@ export interface AlgoHost {
    * Absent: such a maker holds.
    */
   reference?: ReferenceSource;
+  /** Measured fills for practice bots, per market (paperFill.ts paperCurve). Absent or null: only a print through the price fills. */
+  paperCurve?: (symbol: string) => FillCurve | null;
+  /** 0..1 draws for practice fills (tests); Math.random otherwise. */
+  paperRandom?: () => number;
+  /** Extra sockets for SoDEX account channels, each from its own address (AlgoFeedOptions.accountFactories). */
+  accountFactories?: WebSocketFactory[];
   log: Logger;
   onChange?(id: string): void;
   /** An algo failed, ended, finished, or was stopped or held without the follower asking (notices.ts): the bell, the inbox. */
@@ -242,6 +354,18 @@ export interface NewAlgo {
   id?: string;
   country?: string | null;
   observedCountry?: string | null;
+  /**
+   * A bot's restart (executor: algo-start with `restart`). `after`: it waits until that bot (the old one) has ended,
+   * then starts fresh. `takeOver`: the same wait (the old one only pulls its orders), then it carries what the old one
+   * held (BotBook.carryQty) and trades it on. Both name a bot of the same wallet; the executor checks that.
+   */
+  after?: string;
+  takeOver?: string;
+  /**
+   * What was checked before it started (the executor's start checks, owner 2026-11-08: the user sees a bot's checks
+   * in its activity, as one line each): written to its log right after "placed".
+   */
+  checks?: readonly string[];
 }
 
 const LIVE: ReadonlySet<ChildOrder['state']> = new Set(['sending', 'open', 'unknown']);
@@ -263,16 +387,23 @@ const EXITS_MAX_REFUSALS = 5;
 /** What update() may change on a running algo. */
 const UPDATABLE: ReadonlySet<string> = new Set(['limitPrice', 'upper', 'lower', 'maxSpreadBps', 'label', 'quantity']);
 /** ...and on a running bot (its market, range and levels are what it is: a different one is a new bot). */
-const BOT_UPDATABLE: Readonly<Record<'mm' | 'grid', ReadonlySet<string>>> = {
-  mm: new Set(['label', 'maxSpreadBps', 'upper', 'lower', 'orderUsd', 'maxInventoryUsd', 'offsetTicks', 'chaseTicks', 'minRepriceMs', 'skewTicks', 'edgeBps', 'queueGuard', 'levels', 'moveGuard', 'refBps', 'pullBps', 'placeBps', 'calmBps', 'calmMs', 'stillBps', 'stillMs', 'restMs', 'volumeTargetUsd', 'maxLossUsd', 'endAt', 'onStop']),
-  grid: new Set(['label', 'maxSpreadBps', 'upper', 'lower', 'orderUsd', 'volumeTargetUsd', 'maxLossUsd', 'endAt', 'onStop', 'outOfRange']),
+const BOT_UPDATABLE: Readonly<Record<'mm' | 'grid' | 'hedge', ReadonlySet<string>>> = {
+  // Everything but the market, the kind and practice or real (owner 2026-11-08: every setting saves in place, no restart).
+  mm: new Set(['ref', 'noFair', 'placeBps', 'calmBps', 'calmMs', 'pauseAfter', 'pauseMs', 'leverage', 'marginMode', 'postOnly', 'label', 'maxSpreadBps', 'upper', 'lower', 'orderUsd', 'maxInventoryUsd', 'offsetTicks', 'chaseTicks', 'minRepriceMs', 'skewTicks', 'edgeBps', 'queueGuard', 'levels', 'moveGuard', 'refBps', 'pullBps', 'placeBps', 'calmBps', 'calmMs', 'stillBps', 'stillMs', 'restMs', 'flowGate', 'quiet', 'quietOnly', 'news', 'volumeTargetUsd', 'maxLossUsd', 'takeProfitUsd', 'endAt', 'onStop']),
+  grid: new Set(['low', 'high', 'levels', 'spacing', 'direction', 'leverage', 'marginMode', 'postOnly', 'label', 'maxSpreadBps', 'upper', 'lower', 'orderUsd', 'volumeTargetUsd', 'maxLossUsd', 'takeProfitUsd', 'endAt', 'onStop', 'outOfRange']),
+  // Its sizes, buffers and limits save in place; the shape, the pair and the side never (a new hedge).
+  hedge: new Set(['sizeUsd', 'minLiqPct', 'growLiqPct', 'sliceUsd', 'maxSlipBps', 'leverage', 'label', 'maxSpreadBps', 'upper', 'lower', 'volumeTargetUsd', 'maxLossUsd', 'takeProfitUsd', 'endAt', 'onStop']),
 };
+/** How long the patient taker's prints are kept per market (the longest flowGate window). */
+const FLOW_KEEP_MS = 3_600_000;
 /** A bot closing what it holds rests at the touch this long before it takes... */
 const BOT_CLOSE_REST_MS = 60_000;
 /** ...and then takes with at most this slippage. */
 const BOT_CLOSE_SLIP_BPS = 30;
 /** A grid level SoDEX refused (a post-only that would take) is tried again no sooner than this. */
 const GRID_RETRY_MS = 3_000;
+/** A grid's orders in one signed batch: under the account's order rate a second, with room for its other bots. */
+export const GRID_BATCH = 12;
 /** A volume maker side SoDEX refused waits this long first (doubling to a minute while it keeps being refused). */
 const MM_RETRY_MS = 500;
 
@@ -287,10 +418,25 @@ interface BotClosing {
   status: AlgoStatus;
   reason: string;
   at: number;
+  /** Refusals in a row that said the position is not there to reduce (POSITION_REFUSAL); an accepted close resets it. */
   rejects?: number;
+  /** After any refusal of the close, the next one waits until then (doubling: `backMs`). */
+  retryAt?: number;
+  backMs?: number;
+  /** "Close the rest" (closeRest): first this much more on the same side, so the whole is over SoDEX's minimum order. */
+  topUp?: number;
 }
 
+/**
+ * What a bot left on SoDEX when it ended: under SoDEX's minimum order, it could not be closed alone (owner 2026-11-09:
+ * "make sure the user is aware ... and has the option to increase position size to then close it fully").
+ */
+export interface BotLeftover { qty: number; side: 'long' | 'short'; usd: number; minUsd: number; at: number }
+
 const dec = (n: number): string => canonicalDecimal(numberToPlainString(Number(n.toPrecision(12))));
+
+/** '2026-11-08 14:30 UTC'. */
+const utcWords = (ms: number): string => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 /** A price on the tick: as it is when it is on it (float dust aside), else rounded the trader's way (a buy down, a sell up). */
 function onTick(p: number, side: Side, tickSize: string): number {
@@ -298,6 +444,9 @@ function onTick(p: number, side: Side, tickSize: string): number {
   if (Math.abs(k - Math.round(k)) < 1e-6) return snapNearest(p, tickSize);
   return side === 'buy' ? snapDown(p, tickSize) || Number(tickSize) : snapUp(p, tickSize);
 }
+
+/** Practice orders with measured fills are looked at this often besides every oracle tick and print. */
+const PAPER_TAKE_MS = 100;
 
 interface PaperOrder {
   algoId: string;
@@ -308,6 +457,8 @@ interface PaperOrder {
   left: number;
   filled: number;
   value: number;
+  /** A practice bot's order on a market with measured fills (paperFill.ts): when it landed, its queue draw, its last look. */
+  m?: { curve: FillCurve; landedAt: number; u: number; at: number };
 }
 
 export class AlgoRuntime {
@@ -333,14 +484,30 @@ export class AlgoRuntime {
   private socketWasUp = false;
   /** Algos that raised a hold in the step now running (steps of one algo never overlap). */
   private heldNow = new Set<string>();
+  /** Live algos held by SoDEX's maintenance: told once it is back. */
+  private venueHeldIds = new Set<string>();
+  /** SoDEX was in maintenance at the last look (venueNow): its end resets the unlisted reads of children sent into it. */
+  private venueWas = false;
   /** When an account a bot pauses after last took: market:account -> ms. */
   private takerAt = new Map<string, number>();
-  /** When a held bot last tried to pull its quotes (pullHeldQuotes). */
+  /**
+   * What the patient taker (PATIENT_TAKER_ACCOUNT) took per market, for MmSpec.flowGate: USD per second, oldest first,
+   * an hour at most (the longest window), and since when it is watched. Kept only while a running or held volume
+   * maker on that market has a gate (onPrint drops it otherwise).
+   */
+  private flow = new Map<string, { since: number; b: Array<[number, number]> }>();
+  /** When a held bot last tried to pull its quotes (pullHeldQuotes), or an ended one its stray quotes (sweepEnded). */
   private heldPullAt = new Map<string, number>();
+  /** When a cancel without a key here was last said in an algo's log (once every 10 min, not per try). */
+  private noSinkSaid = new Map<string, number>();
+  /** The last reason SoDEX gave refusing an algo's child (a bot's close tells a post-only refusal from a position one). */
+  private lastRefusal = new Map<string, string>();
   private eventSeq = 0;
   /** Each owner's positions and account, read at most every few seconds (conditions, closes, the leverage ceiling); `from`: when that read left. */
   private positionsOf = new Map<string, { at: number; from?: number; data: Record<string, { size: number; entry: number; leverage?: number }>; loading: boolean }>();
   private accounts = new Map<string, { at: number; equity: number; gross: number }>();
+  /** A hedge leg's account, read at most every HEDGE_READ_MS (both legs of a pair are read every step). */
+  private readonly hedgeReads = new Map<string, { at: number; v: HedgeLeg & { coin: number } }>();
   /** Algos whose exits are being placed or resized right now. */
   private exitsBusy = new Set<string>();
   /** Algos whose final exits were asked for while a placement was out: placed again once it is back. */
@@ -353,13 +520,37 @@ export class AlgoRuntime {
   private exitsFlatSince = new Map<string, number>();
   /** Algos whose position reads disagreed: not read again for a decision before this (positionConfirmed). */
   private confirmRetryAt = new Map<string, number>();
+  /** Bots whose position read runs now (checkOutside), and the gaps those reads confirmed, for the step to act on. */
+  private posReading = new Set<string>();
+  private posGaps = new Map<string, { pos: number; inv: number; busy: boolean }>();
+  /** Bots whose refused reduce-only order is being checked against the account's position (reduceRefused). */
+  private reduceChecks = new Set<string>();
   private paper = new Map<string, PaperOrder>();
+  /** The fair price practice fills are judged by, per market: the basis from prints, and the price in force since. */
+  private paperBasis = new Map<string, PrintBasis>();
+  private paperFair = new Map<string, { fair: number; move: number }>();
+  private paperTimer = false;
   private timers: unknown[] = [];
   private running = false;
   /** The sweep oracle's last quotes per coin, and the read in flight. */
   private oracleQuotes = new Map<string, { quotes: VenueQuote[]; at: number; busy: boolean; first: number }>();
   /** The Binance-led makers' basis per market (reference.ts). */
   private fairs = new Map<string, FairBasis>();
+  /** The Watchdog's figures per bot: its last step, how late SoDEX's order updates arrive, the last hour's refusals by kind. */
+  private wd = new Map<string, { stepAt: number; lagMs: number | null; fillLagMs: number | null; refusals: Array<[number, RefusalKind]> }>();
+  private wdOf(id: string): { stepAt: number; lagMs: number | null; fillLagMs: number | null; refusals: Array<[number, RefusalKind]> } {
+    let w = this.wd.get(id);
+    if (!w) this.wd.set(id, (w = { stepAt: 0, lagMs: null, fillLagMs: null, refusals: [] }));
+    return w;
+  }
+  /** A fill booked `lag` ms after SoDEX's trade (the Watchdog's "fills booked" line), smoothed. */
+  private fillLag(a: AlgoRecord, lag: number): void {
+    if (!(lag >= 0) || lag > 120_000) return;
+    const w = this.wdOf(a.id);
+    w.fillLagMs = w.fillLagMs === null ? lag : w.fillLagMs * 0.8 + lag * 0.2;
+  }
+  /** When each market last had a fair price (fairFor): a gap under REF_GRACE_MS keeps the quotes resting. */
+  private fairAt = new Map<string, number>();
   /** The reference's mids of the last seconds per market, oldest first, for calmBps. */
   private refTrail = new Map<string, Array<[number, number]>>();
 
@@ -367,7 +558,8 @@ export class AlgoRuntime {
     if (host.market) this.market = host.market;
     else {
       if (!host.factory) throw new Error('an algo runtime needs a market feed or a WebSocket factory');
-      this.market = new AlgoFeed({ network: host.network, factory: host.factory, log: host.log });
+      // A still market's quote is kept fresh by REST (bots hold on a quote older than BOT_QUOTE_MAX_AGE_MS).
+      this.market = new AlgoFeed({ network: host.network, factory: host.factory, log: host.log, bookTickers: () => host.sodex.get<unknown>('/api/v1/perps/markets/bookTickers'), spotBookTickers: () => host.sodex.get<unknown>('/api/v1/spot/markets/bookTickers'), ...(host.accountFactories?.length ? { accountFactories: host.accountFactories } : {}) });
     }
     this.market.onOrder((u) => this.onOrderUpdate(u));
     this.market.onPrint((p) => this.onPrint(p));
@@ -394,6 +586,17 @@ export class AlgoRuntime {
       if (FINAL_STATUSES.has(a.status)) {
         // A child it left resting on purpose (a conditional's limit, a chase left at its price) still fills: its fills still count and move its exits.
         for (const c of this.keptLive(a)) this.byClOrd.set(c.clOrdID, a.id);
+        // A bot's quote its end could not cancel (no key here, a cancel that failed) may still rest: followed, asked
+        // of SoDEX and cancelled again (sweepEnded) - a paper one rests nowhere and is over.
+        for (const c of this.strayLive(a)) {
+          if (a.spec.paper) {
+            c.state = 'done';
+            c.cancelling = false;
+            continue;
+          }
+          this.byClOrd.set(c.clOrdID, a.id);
+          c.state = 'unknown';
+        }
         continue;
       }
       for (const c of a.children) {
@@ -404,7 +607,8 @@ export class AlgoRuntime {
         if (a.spec.paper && LIVE.has(c.state)) {
           if (c.tif !== 'ioc' && !c.cancelling) {
             c.state = 'open';
-            this.paper.set(c.clOrdID, { algoId: a.id, clOrdID: c.clOrdID, symbol: a.spec.symbol, side: c.side, price: c.price, left: Math.max(0, c.quantity - c.filled), filled: c.filled, value: c.value });
+            this.paper.set(c.clOrdID, { algoId: a.id, clOrdID: c.clOrdID, symbol: a.spec.symbol, side: c.side, price: c.price, left: Math.max(0, c.quantity - c.filled), filled: c.filled, value: c.value, ...this.paperMeasured(a, Date.now()) });
+            this.armPaper();
           } else {
             c.state = 'done';
             c.cancelling = false;
@@ -412,8 +616,12 @@ export class AlgoRuntime {
         }
       }
     }
+    // A spot bot's market is on SoDEX's spot list: read once there is one (the first read above knew no algo yet).
+    if (!this.spotLoaded && [...this.algos.values()].some((a) => isSpotSpec(a.spec))) await this.loadMarkets(true);
     this.market.start();
     this.host.reference?.onQuote((market) => this.onReference(market));
+    // Bots act on every update (owner 2026-11-09): a change of their market's best prices steps them at once.
+    this.market.onQuote?.((symbol) => this.stepBotsOn(symbol));
     this.syncWatch();
     if (this.host.autoTick !== false) {
       this.timers.push(
@@ -427,6 +635,8 @@ export class AlgoRuntime {
   async stop(): Promise<void> {
     this.running = false;
     for (const t of this.timers) timers.cancel(t);
+    for (const t of this.stepTimers.values()) timers.cancel(t);
+    this.stepTimers.clear();
     this.timers = [];
     // A step may be placing or cancelling an order right now: let it finish and
     // record what it did, so the next start resumes from the truth (bounded: the
@@ -439,10 +649,30 @@ export class AlgoRuntime {
     await this.flush();
   }
 
-  private async loadMarkets(): Promise<void> {
+  /** Spot markets were read (a spot bot ran here): every later reload reads them too. */
+  private spotLoaded = false;
+
+  /**
+   * SoDEX's markets: perps always; spot too once a spot bot is here (`withSpot`, or one loaded before). A spot list that
+   * fails keeps the spot markets read last time. Only spot names ('vBTC_vUSDC') are taken from the spot list.
+   */
+  private async loadMarkets(withSpot = false): Promise<void> {
     try {
       const list = await this.host.sodex.markets();
-      if (list.length) this.markets.load(list);
+      let spot = this.markets.all().filter((x) => x.engine === 'spot');
+      const sodex = this.host.sodex as Partial<Pick<SodexClient, 'spotMarkets'>>;
+      if ((withSpot || this.spotLoaded || [...this.algos.values()].some((a) => isSpotSpec(a.spec))) && typeof sodex.spotMarkets === 'function') {
+        try {
+          const rows = (await sodex.spotMarkets()).filter((x) => x.engine === 'spot' && isSpotMarket(x.name));
+          if (rows.length) {
+            spot = rows;
+            this.spotLoaded = true;
+          }
+        } catch (e) {
+          this.host.log.warn('algo: spot market list failed', { error: String(e) });
+        }
+      }
+      if (list.length || spot.length) this.markets.load([...list.filter((x) => x.engine !== 'spot'), ...spot]);
     } catch (e) {
       this.host.log.warn('algo: market list failed', { error: String(e) });
     }
@@ -454,16 +684,19 @@ export class AlgoRuntime {
     // How much each wallet has on SoDEX's book: the socket's few places (feed.ts ACCOUNT_USERS_PER_IP) go to the most first.
     const weight = new Map<string, number>();
     for (const a of this.algos.values()) {
-      const exits = this.liveExits(a).length > 0 || this.keptLive(a).length > 0;
+      const exits = this.liveExits(a).length > 0 || this.keptLive(a).length > 0 || this.strayLive(a).length > 0;
       if (FINAL_STATUSES.has(a.status) && !exits) continue;
       for (const s of algoSymbols(a.spec)) symbols.add(s);
       if (a.spec.paper) continue;
       const live = this.live(a);
       const resting = live.filter((c) => c.tif !== 'ioc').length + this.liveExits(a).length;
-      weight.set(a.owner, (weight.get(a.owner) ?? 0) + 1 + live.length * 10 + resting * 100);
+      // A real bot's wallet always comes first (owner 2026-11-09: "our bots always need to be connected via ws").
+      weight.set(a.owner, (weight.get(a.owner) ?? 0) + 1 + live.length * 10 + resting * 100 + (a.spec.bot && !FINAL_STATUSES.has(a.status) ? 1e9 : 0));
     }
     const owners = [...weight.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).map(([o]) => o);
-    this.market.watch([...symbols], owners);
+    // The wallets of real spot bots: their order updates come on SoDEX's spot socket.
+    const spotOwners = owners.filter((o) => [...this.algos.values()].some((a) => a.owner === o && !a.spec.paper && isSpotSpec(a.spec) && !FINAL_STATUSES.has(a.status)));
+    this.market.watch([...symbols], owners, spotOwners);
     if (this.host.reference) {
       const refs = new Set<string>();
       for (const a of this.algos.values()) if (!FINAL_STATUSES.has(a.status) && a.spec.kind === 'mm' && a.spec.ref) refs.add(a.spec.symbol);
@@ -482,7 +715,22 @@ export class AlgoRuntime {
     if (!b) this.fairs.set(symbol, (b = new FairBasis()));
     const refMid = (r.bid + r.ask) / 2;
     b.update(mid(q), refMid, now);
+    this.fairAt.set(symbol, now);
     return b.fair(refMid);
+  }
+
+  /** How far the reference stands from where it was `ms` ago (the last quote by then), bp (+ up). 0 with too little history. */
+  private refMoveOver(market: string, midNow: number, ms: number, now: number): number {
+    const trail = this.refTrail.get(market);
+    if (!trail?.length) return 0;
+    let from = trail[0]!;
+    for (let i = trail.length - 1; i >= 0; i--) {
+      if (trail[i]![0] <= now - ms) {
+        from = trail[i]!;
+        break;
+      }
+    }
+    return ((midNow - from[1]) / from[1]) * 10_000;
   }
 
   /** How far the reference moved over the last `ms`, bp (+ up). 0 with too little history. */
@@ -504,11 +752,44 @@ export class AlgoRuntime {
   private refPath(market: string, ms: number, now: number): number | null {
     const trail = this.refTrail.get(market);
     if (!trail?.length || trail[0]![0] > now - ms) return null;
+    // The sum of |per-second moves| of the mid (owner 2026-11-09, HYPE: summed tick by tick, the bid/ask bounce of a
+    // busy book added up to far more than the backtest's per-second path the 12 bp limit came from): the last mid of
+    // each second, from the second before the window.
     let path = 0;
-    for (let i = 1; i < trail.length; i++) {
-      if (trail[i]![0] >= now - ms) path += Math.abs(trail[i]![1] - trail[i - 1]![1]) / trail[i]![1];
+    let prev: number | null = null;
+    let sec = -1;
+    let last = 0;
+    for (const [t, m] of trail) {
+      if (t < now - ms - 1_000) { prev = m; continue; }
+      const s = Math.floor(t / 1_000);
+      if (s !== sec) {
+        if (sec !== -1) { if (prev !== null && prev > 0) path += Math.abs(last - prev) / prev; prev = last; }
+        sec = s;
+      }
+      last = m;
     }
+    if (sec !== -1 && prev !== null && prev > 0) path += Math.abs(last - prev) / prev;
     return path * 10_000;
+  }
+
+  /**
+   * The calm-market gate's limit on a market (owner 2026-11-09: the HYPE bot placed no order in an hour - a 12 bp
+   * limit tuned on BTC never opens on a coin that moves 20-60 bp a minute): the higher of the bot's stillBps and the
+   * market's own median 60 s path over the last hour, sampled every 5 s. So the gate sits out a market's busier
+   * minutes, not all of them. Until 5 minutes are sampled, the bot's own limit.
+   */
+  private pathSamples = new Map<string, Array<[number, number]>>();
+  private calmLimit(market: string, stillBps: number, ms: number, now: number): number {
+    let a = this.pathSamples.get(market);
+    if (!a) this.pathSamples.set(market, (a = []));
+    if (!a.length || now - a[a.length - 1]![0] >= 5_000) {
+      const p = this.refPath(market, ms, now);
+      if (p !== null) a.push([now, p]);
+      while (a.length && a[0]![0] < now - 3_600_000) a.shift();
+    }
+    if (a.length < 60) return stillBps;
+    const v = a.map((x) => x[1]).sort((x, y) => x - y);
+    return Math.max(stillBps, v[Math.floor(v.length / 2)]!);
   }
 
   /**
@@ -516,6 +797,84 @@ export class AlgoRuntime {
    * price came past its line (bots.ts pastFair) - before the next step, and before SoDEX's takers who watch Binance
    * reach it. Only cancels: new quotes go out with the steps.
    */
+  /** A leftover under SoDEX's minimum: kept on the bot (its page offers to close it), said in its log and the bell. */
+  private noteLeftover(a: AlgoRecord, m: MarketInfo, inv: number, mk: number): void {
+    const qty = Math.abs(inv);
+    const lo: BotLeftover = { qty, side: inv > 0 ? 'long' : 'short', usd: qty * mk, minUsd: minChildQty(m, mk) * mk, at: Date.now() };
+    a.k.leftover = lo;
+    this.dirty.add(a.id);
+    const text = `${dec(qty)} ${m.base} (about $${lo.usd.toFixed(2)}, ${lo.side}) is left on SoDEX: under its minimum order ($${lo.minUsd.toFixed(2)}), it cannot be closed by itself. "Close the rest" on the bot's page adds to it and closes it all.`;
+    void this.event(a, 'info', text);
+    this.host.onNotice?.({ id: `algo:${a.id}:leftover:${lo.at}`, owner: a.owner, source: 'algo', ref: a.id, kind: 'closed', grade: 'warn', title: `${algoName(a)}: a small position is left`, body: text, at: lo.at, paper: !!a.spec.paper });
+  }
+
+  /**
+   * Close what an ended bot left under SoDEX's minimum (BotLeftover): the bot closes again - first a top-up on the same
+   * side so the whole is over the minimum (a taker order), then the whole at once (a capped taker, reduce-only).
+   */
+  async closeRest(id: string): Promise<AlgoRecord> {
+    const a = this.need(id);
+    const lo = a.k.leftover as BotLeftover | undefined;
+    if (!a.spec.bot || !lo || !FINAL_STATUSES.has(a.status)) throw new Error('This bot has nothing left to close.');
+    const m = this.markets.get(a.spec.symbol);
+    const mk = this.market.mark(a.spec.symbol)?.mark ?? null;
+    if (!m || mk === null) throw new Error('No price for this market right now: try again in a moment.');
+    // The top-up: the minimum order and one step more, so the whole closes in one order.
+    const topUp = minChildQty(m, mk) + Number(m.stepSize);
+    delete a.k.leftover;
+    a.k.closing = { status: a.status, reason: 'The rest is closed.', at: Date.now() - BOT_CLOSE_REST_MS, topUp } satisfies BotClosing;
+    a.status = 'running';
+    a.statusReason = null;
+    a.endedAt = null;
+    a.updatedAt = Date.now();
+    await this.save(a);
+    await this.event(a, 'info', `Closing the rest: ${dec(topUp)} ${m.base} more on the same side (about $${(topUp * mk).toFixed(2)}), then all of it at once.`);
+    this.syncWatch();
+    this.host.onChange?.(a.id);
+    return a;
+  }
+
+  /** Every running bot on a market, stepped soon (stepSoon): its book or its oracle moved. */
+  private stepBotsOn(symbol: string): void {
+    if (!this.running) return;
+    for (const a of this.algos.values()) if (a.spec.bot && a.spec.symbol === symbol && a.status === 'running') this.stepSoon(a);
+  }
+
+  /**
+   * A bot's step now, on an update rather than on the next tick (owner 2026-11-09: "run on every update, as latency
+   * optimized as possible"). Coalesced: one step per BOT_EVENT_MIN_MS at most, and an update during a step steps again
+   * right after it. Its re-pricing interval (minRepriceMs) still decides how often its orders actually change. Not in
+   * tests that drive the clock themselves (autoTick false).
+   */
+  private stepTimers = new Map<string, unknown>();
+  private stepAgain = new Set<string>();
+  private eventStepAt = new Map<string, number>();
+  private stepSoon(a: AlgoRecord): void {
+    if (this.host.autoTick === false || FINAL_STATUSES.has(a.status) || a.status === 'paused') return;
+    if (this.busy.has(a.id)) {
+      this.stepAgain.add(a.id);
+      return;
+    }
+    if (this.stepTimers.has(a.id)) return;
+    const wait = Math.max(0, BOT_EVENT_MIN_MS - (Date.now() - (this.eventStepAt.get(a.id) ?? 0)));
+    const t = timers.after(wait, () => {
+      this.stepTimers.delete(a.id);
+      if (!this.running || this.busy.has(a.id) || FINAL_STATUSES.has(a.status)) return;
+      this.eventStepAt.set(a.id, Date.now());
+      this.busy.add(a.id);
+      void this.step(a, Date.now())
+        .catch((e) => this.host.log.error('algo: an event step failed', { algo: a.id, error: String(e) }))
+        .finally(() => this.stepDone(a));
+    });
+    this.stepTimers.set(a.id, t);
+  }
+
+  /** A step ended: an update that came during it steps the bot again now. */
+  private stepDone(a: AlgoRecord): void {
+    this.busy.delete(a.id);
+    if (this.stepAgain.delete(a.id)) this.stepSoon(a);
+  }
+
   private onReference(market: string): void {
     if (!this.running) return;
     const rq = this.host.reference?.quote(market);
@@ -525,6 +884,7 @@ export class AlgoRuntime {
       trail.push([rq.at, (rq.bid + rq.ask) / 2]);
       while (trail.length > 2 && trail[1]![0] < rq.at - 120_000) trail.shift();
     }
+    if (this.paper.size) this.paperTakes(market);
     const q = this.market.quote(market);
     const m = this.markets.get(market);
     if (!q || !m) return;
@@ -541,6 +901,8 @@ export class AlgoRuntime {
       if (stale.length) pulls.push([a, stale]);
     }
     for (const [a, stale] of shuffled(pulls)) void this.cancelChildren(a, m, stale).catch((e) => this.host.log.warn('algo: fast pull failed', { algo: a.id, error: String(e) }));
+    // And the makers that quote off the oracle re-price on its tick, not on the next tick of the loop.
+    for (const a of this.algos.values()) if (a.spec.bot && a.spec.kind === 'mm' && a.spec.ref && a.spec.symbol === market && a.status === 'running') this.stepSoon(a);
   }
 
   /**
@@ -554,7 +916,7 @@ export class AlgoRuntime {
    * (settleStale), so no fill is lost.
    */
   async pollOrders(now = Date.now()): Promise<void> {
-    if (this.polling || now - this.lastPollAt < ORDER_POLL_SPACING_MS) return;
+    if (this.polling || now - this.lastPollAt < (this.resync.size ? ORDER_RESYNC_SPACING_MS : ORDER_POLL_SPACING_MS)) return;
     if (now - this.watchedAt >= ORDER_WATCH_EVERY_MS) {
       this.watchedAt = now;
       this.syncWatch();
@@ -564,7 +926,7 @@ export class AlgoRuntime {
       if (a.spec.paper || this.busy.has(a.id)) return false;
       const open = [...this.live(a), ...this.liveExits(a)].filter((c) => c.state === 'open');
       if (!open.length) return false;
-      if (!this.resync.has(a.id) && (!follows || follows(a.owner))) return false;
+      if (!this.resync.has(a.id) && (!follows || follows(a.owner, isSpotSpec(a.spec)))) return false;
       return now - (this.polledAt.get(a.id) ?? 0) >= ORDER_POLL_MIN_MS;
     });
     if (!due.length) return;
@@ -618,6 +980,17 @@ export class AlgoRuntime {
     return kept.length ? a.children.filter((c) => kept.includes(c.clOrdID) && LIVE.has(c.state)) : [];
   }
 
+  /**
+   * An ended bot's children still live that it did not leave on purpose: quotes its end could not cancel (no key
+   * here, a cancel SoDEX refused or that threw) or whose fate SoDEX has not told. Nothing steps an ended bot, so
+   * they are asked of SoDEX and cancelled again on a timer (sweepEnded) until none is left.
+   */
+  private strayLive(a: AlgoRecord): ChildOrder[] {
+    if (!a.spec.bot || !FINAL_STATUSES.has(a.status)) return [];
+    const kept = (a.k.kept as string[] | undefined) ?? [];
+    return a.children.filter((c) => LIVE.has(c.state) && !kept.includes(c.clOrdID));
+  }
+
   /** Paused or ended: nothing new may be sent for it. */
   private stopped(a: AlgoRecord): boolean {
     return FINAL_STATUSES.has(a.status) || a.status === 'paused';
@@ -627,6 +1000,11 @@ export class AlgoRuntime {
 
   get(id: string): AlgoRecord | null {
     return this.algos.get(id) ?? null;
+  }
+
+  /** A market's SoDEX id, from the listed markets (null when not listed or not read yet). */
+  marketId(symbol: string): number | null {
+    return this.markets.get(symbol)?.id ?? null;
   }
 
   list(owner?: string): AlgoRecord[] {
@@ -643,6 +1021,7 @@ export class AlgoRuntime {
   async add(n: NewAlgo): Promise<AlgoRecord> {
     const spec = parseAlgoSpec(n.spec);
     if (!this.markets.size) await this.loadMarkets();
+    if (isSpotSpec(spec) && !this.markets.get(spec.symbol)) await this.loadMarkets(true);
     if (!this.markets.size) throw new Error("SoDEX's market list could not be read, so the market cannot be checked. Try again in a moment.");
     for (const sym of algoSymbols(spec)) {
       const m = this.markets.get(sym);
@@ -681,6 +1060,8 @@ export class AlgoRuntime {
       observedCountry: n.observedCountry ?? null,
       k: {},
     };
+    if (n.takeOver) { a.k.after = n.takeOver; a.k.takeOver = n.takeOver; }
+    else if (n.after) a.k.after = n.after;
     // Every child an order SoDEX takes, as the ticket said (sizes.ts): under its smallest or over its largest is refused, never merged or split.
     await this.startSizes(a);
     await this.startLimits(a);
@@ -691,8 +1072,10 @@ export class AlgoRuntime {
     this.algos.set(a.id, a);
     await this.host.store.saveAlgo(a);
     this.syncWatch();
-    const what = spec.kind === 'basket' ? `Basket of ${spec.legs.length} markets` : `${ALGO_NAMES[spec.kind]} ${spec.side === 'buy' ? 'buy' : 'sell'} on ${spec.symbol}`;
+    // A bot has no side of its own: "Market maker on BTC-USD", never "Volume maker buy" (audit 2026-11-08).
+    const what = spec.kind === 'basket' ? `Basket of ${spec.legs.length} markets` : spec.kind === 'mm' ? `Market maker on ${spec.symbol}` : spec.kind === 'grid' ? `Grid on ${spec.symbol}` : spec.kind === 'hedge' ? `Hedge on ${spec.symbol}` : `${ALGO_NAMES[spec.kind]} ${spec.side === 'buy' ? 'buy' : 'sell'} on ${spec.symbol}`;
     await this.event(a, 'status', `${what} placed${spec.paper ? ' (paper: nothing is sent)' : ''}.`);
+    for (const c of n.checks ?? []) await this.event(a, 'info', `Check passed: ${c}`);
     this.host.onChange?.(a.id);
     return a;
   }
@@ -764,10 +1147,61 @@ export class AlgoRuntime {
     const a = this.need(id);
     if (FINAL_STATUSES.has(a.status)) throw new Error('This algo has ended.');
     if (a.status === 'paused') return a;
+    // A close is what stands between what it holds and an unmanaged position: it is not paused (stop it again to
+    // leave the position as it is).
+    if (a.k.closing) throw new Error('It is closing what it holds: a close cannot be paused. Stop it again to leave the position as it is.');
     a.k.pausedFrom = a.status;
     await this.setStatus(a, 'paused', 'Paused by you.');
     await this.pullResting(a);
     for (const c of this.linkedOf(a)) if (!FINAL_STATUSES.has(c.status)) await this.pause(c.id);
+    return a;
+  }
+
+  /**
+   * VIP move, the receiving side: an algo another executor of ours ran (its record, book and children as they were,
+   * paused with its quotes pulled), taken in under the same id. Live children it still names are asked about on
+   * SoDEX, as after a restart. Resume it to go on.
+   */
+  async adopt(rec: AlgoRecord, note = 'Moved to the VIP servers: it goes on from here with the same book.'): Promise<AlgoRecord> {
+    const here = this.algos.get(rec.id);
+    // A bot this side handed over earlier (a move up, then back, or back and up again) comes home: the record that
+    // arrives carries everything since, so it replaces the ended one. Any other record here refuses.
+    if (here && !(FINAL_STATUSES.has(here.status) && here.k.handedOver === true)) throw new Error('This algo is here already.');
+    const a = JSON.parse(JSON.stringify(rec)) as AlgoRecord;
+    for (const c of a.children) {
+      this.byClOrd.set(c.clOrdID, a.id);
+      if (LIVE.has(c.state) && !a.spec.paper) c.state = 'unknown';
+      if (a.spec.paper && LIVE.has(c.state)) {
+        c.state = 'done';
+        c.cancelling = false;
+      }
+    }
+    delete a.k.handedOver;
+    this.algos.set(a.id, a);
+    await this.save(a);
+    await this.event(a, 'info', note);
+    this.syncWatch();
+    this.host.onChange?.(a.id);
+    return a;
+  }
+
+  /**
+   * VIP move, the sending side: the algo now runs on the VIP executor. Its quotes are pulled (it was paused for the
+   * move) and it ends here without closing anything: what it holds is the new one's.
+   */
+  async handOver(id: string, reason: string): Promise<AlgoRecord> {
+    const a = this.need(id);
+    if (FINAL_STATUSES.has(a.status)) return a;
+    await this.pullResting(a);
+    a.status = 'cancelled';
+    a.statusReason = reason;
+    a.k.handedOver = true;
+    a.endedAt = Date.now();
+    a.updatedAt = a.endedAt;
+    await this.save(a);
+    await this.event(a, 'status', reason);
+    this.syncWatch();
+    this.host.onChange?.(a.id);
     return a;
   }
 
@@ -799,7 +1233,7 @@ export class AlgoRuntime {
    * stays filled, and its exits stay on SoDEX to protect that (the log says so).
    * `pullAll` (the kill switch) pulls its exits and anything it left resting too.
    */
-  async cancel(id: string, o: { pullAll?: boolean } = {}): Promise<AlgoRecord> {
+  async cancel(id: string, o: { pullAll?: boolean; now?: boolean; keep?: boolean; close?: boolean } = {}): Promise<AlgoRecord> {
     const a = this.need(id);
     if (FINAL_STATUSES.has(a.status)) {
       // An ended algo keeps only what protects or finishes what it filled (its exits, a child left resting): cancelling it pulls those.
@@ -808,7 +1242,19 @@ export class AlgoRuntime {
     }
     for (const c of this.linkedOf(a)) if (!FINAL_STATUSES.has(c.status)) await this.cancel(c.id, o);
     // A bot set to close what it holds stops by closing it first (the next steps); a second stop, or the kill switch, ends it at once.
-    if (!o.pullAll && !a.k.closing && (await this.stopBot(a, 'cancelled', 'Stopped by you.'))) return a;
+    // `now` (Instant stop): the close takes at once (a capped taker) instead of resting at the touch first.
+    // `keep` / `close`: this stop's choice over the bot's On stop setting (the stop menu), with no settings change
+    // first - a stop never waits behind the brake, the terms or a move (audit 2026-11-09).
+    if (a.spec.bot && (o.keep || o.close) && (a.spec.kind === 'mm' || a.spec.kind === 'grid' || a.spec.kind === 'hedge')) {
+      const want = o.keep ? 'keep' : 'close';
+      if (a.spec.onStop !== want) {
+        (a.spec as { onStop: string }).onStop = want;
+        await this.save(a);
+      }
+    }
+    // A bot already closing that is stopped again with `close` keeps closing (a second Clean stop never orphans it).
+    if (a.k.closing && o.close && !o.pullAll) return a;
+    if (!o.pullAll && !a.k.closing && (await this.stopBot(a, 'cancelled', 'Stopped by you.', o.now === true))) return a;
     await this.end(a, 'cancelled', a.k.closing ? 'Stopped by you; what it still holds is left as it is.' : a.spec.bot ? 'Stopped by you.' : 'Cancelled by you.');
     if (o.pullAll) {
       for (const c of this.linkedOf(a)) if (this.hasLeftovers(c)) await this.pullLeftovers(c);
@@ -836,7 +1282,7 @@ export class AlgoRuntime {
 
   /** Whether an ended algo still has something on SoDEX (or the paper book): live exits, or a child it left resting. */
   private hasLeftovers(a: AlgoRecord): boolean {
-    return this.liveExits(a).some((x) => !x.cancelling) || this.keptLive(a).some((c) => !c.cancelling);
+    return this.liveExits(a).some((x) => !x.cancelling) || this.keptLive(a).some((c) => !c.cancelling) || this.strayLive(a).some((c) => !c.cancelling);
   }
 
   /** Cancel an ended algo's live exits and kept children; its exits are not placed again. Its final status stays. */
@@ -897,7 +1343,7 @@ export class AlgoRuntime {
     const a = this.need(id);
     if (FINAL_STATUSES.has(a.status)) throw new Error('This algo has ended.');
     // Only these: what the algo is (its kind, market, side, practice or live, reduce-only...) was signed and checked when it started.
-    const allowed = a.spec.kind === 'mm' || a.spec.kind === 'grid' ? BOT_UPDATABLE[a.spec.kind] : UPDATABLE;
+    const allowed = a.spec.kind === 'mm' || a.spec.kind === 'grid' || a.spec.kind === 'hedge' ? BOT_UPDATABLE[a.spec.kind] : UPDATABLE;
     const other = Object.keys(patch).filter((k) => !allowed.has(k) && (patch as Record<string, unknown>)[k] !== undefined);
     if (other.length) {
       throw new Error(a.spec.kind === 'grid'
@@ -917,14 +1363,43 @@ export class AlgoRuntime {
       const taking = this.live(a).filter((c) => c.tif === 'ioc' || c.cancelling || c.state === 'unknown').reduce((x, c) => x + Math.max(0, c.quantity - c.filled), 0);
       if (a.filled + taking >= want - 1e-12) throw new Error(`An order is filling right now: the new size must be more than ${dec(a.filled + taking)}.`);
     }
-    const spec = parseAlgoSpec(next);
+    let spec: AlgoSpec;
+    try {
+      spec = parseAlgoSpec(next);
+    } catch (e) {
+      // A real bot started before the loss limit was required (audit 2026-11-08) is still changed - and stopped, and
+      // restarted - without one, as it ran; the rule binds new bots and any change that sets a limit (audit 2026-11-09).
+      const legacy = a.spec.bot && !a.spec.paper && (a.spec as { maxLossUsd?: number | null }).maxLossUsd == null && next.maxLossUsd == null && /loss limit/i.test(String(e instanceof Error ? e.message : e));
+      if (!legacy) throw e;
+      spec = { ...parseAlgoSpec({ ...next, paper: true }), paper: false } as AlgoSpec;
+    }
     a.spec = spec;
+    // A grid's new order size applies to every level: the per-level sizes its fills set are dropped (audit 2026-11-09:
+    // they kept the old size for good after the first fill).
+    if (spec.kind === 'grid' && 'orderUsd' in patch) delete a.k.gz;
+    // A grid's new range, levels or spacing: laid out again around the price now (what it holds stays in its book);
+    // every level resting is pulled below and placed again (owner 2026-11-08: no restart for any setting).
+    const relayout = spec.kind === 'grid' && ['low', 'high', 'levels', 'spacing', 'direction'].some((k) => k in patch);
+    if (relayout && spec.kind === 'grid') {
+      const m = this.markets.get(spec.symbol);
+      if (m) {
+        const prices = gridPrices(spec, m.tickSize);
+        const q = this.market.quote(spec.symbol);
+        const px = this.market.mark(spec.symbol)?.mark ?? (q ? mid(q) : (spec.low + spec.high) / 2);
+        a.k.gp = prices;
+        a.k.gs = gridStart(prices, px, spec.direction);
+        delete a.k.gz;
+        delete a.k.gretry;
+      }
+    }
     // A bot's new sizes and distances apply at once: what rests is pulled, and placed again as they say.
-    if ((spec.kind === 'mm' || spec.kind === 'grid') && ['orderUsd', 'offsetTicks', 'skewTicks', 'maxInventoryUsd', 'edgeBps'].some((k) => k in patch)) {
+    if ((spec.kind === 'mm' || spec.kind === 'grid') && (relayout || ['orderUsd', 'offsetTicks', 'skewTicks', 'maxInventoryUsd', 'edgeBps', 'postOnly', 'ref', 'noFair', 'refBps', 'leverage'].some((k) => k in patch))) {
       const m = this.markets.get(spec.symbol);
       const resting = this.live(a).filter((c) => c.tif !== 'ioc' && !c.cancelling);
       if (m && resting.length) await this.cancelChildren(a, m, resting);
     }
+    // A bot switched to or from the oracle watches (or stops watching) the Binance feed for its market now.
+    if ('ref' in patch) this.syncWatch();
     const after = this.targetOf(a);
     if (patch.quantity !== undefined && before !== null && after !== null && a.startedAt !== null && (spec.kind === 'twap' || spec.kind === 'vwap')) {
       // A schedule spreads the change over what is still to come (from the next slice on): nothing extra is due at once.
@@ -978,8 +1453,8 @@ export class AlgoRuntime {
     return base * share + due;
   }
 
-  async events(id: string, q: { limit?: number; before?: number } = {}): Promise<AlgoEvent[]> {
-    return this.host.store.algoEvents({ algoId: id, limit: q.limit ?? 200, before: q.before });
+  async events(id: string, q: { limit?: number; before?: number; after?: number } = {}): Promise<AlgoEvent[]> {
+    return this.host.store.algoEvents({ algoId: id, limit: q.limit ?? 200, before: q.before, after: q.after });
   }
 
   /* ---------------------------------------------------------------- views ----- */
@@ -995,7 +1470,7 @@ export class AlgoRuntime {
     const marketVwap = a.marketQty > 0 ? a.marketValue / a.marketQty : null;
     let progress = target ? Math.min(1, a.filled / target) : 0;
     if (s.kind === 'dca') progress = Math.min(1, (Number(a.k.done ?? 0) + Number(a.k.skipped ?? 0)) / s.orders);
-    if ((s.kind === 'mm' || s.kind === 'grid') && a.book) progress = s.volumeTargetUsd ? Math.min(1, bookVolume(a.book) / s.volumeTargetUsd) : 0;
+    if ((s.kind === 'mm' || s.kind === 'grid' || s.kind === 'hedge') && a.book) progress = s.volumeTargetUsd ? Math.min(1, bookVolume(a.book) / s.volumeTargetUsd) : 0;
     // A basket's progress is its legs' filled value against what each leg is to trade.
     const legs = this.legsOf(a);
     if (s.kind === 'basket') {
@@ -1025,7 +1500,7 @@ export class AlgoRuntime {
     else if ((s.kind === 'chase' || s.kind === 'sweep') && a.startedAt !== null && s.timeoutMs) endsAt = a.startedAt + s.timeoutMs;
     else if (s.kind === 'swarm') nextAt = (a.k.waveAt as number | undefined) ?? null;
     else if (s.kind === 'conditional') endsAt = s.expiresAt;
-    else if (s.kind === 'mm' || s.kind === 'grid') endsAt = s.endAt;
+    else if (s.kind === 'mm' || s.kind === 'grid' || s.kind === 'hedge') endsAt = s.endAt;
     if (s.startAt && a.status === 'scheduled') nextAt = s.startAt;
     const live = a.children.filter((c) => LIVE.has(c.state));
     const working = live.length
@@ -1033,6 +1508,7 @@ export class AlgoRuntime {
         ? `${live[0]!.tif === 'ioc' ? 'Taking' : 'Resting'} ${live[0]!.quantity - live[0]!.filled} at ${live[0]!.price}`
         : `${live.length} orders working`
       : null;
+    const gate = a.spec.kind === 'mm' && !FINAL_STATUSES.has(a.status) ? (a.k.mgate as string | undefined) : undefined;
     return {
       algo: a,
       target,
@@ -1043,7 +1519,7 @@ export class AlgoRuntime {
       marketVwap,
       nextAt,
       endsAt,
-      working,
+      working: gate ? (working ? `${working} \u00b7 ${gate}` : gate) : working,
       triggerPrice: s.kind === 'trailing' ? ((a.k.stop as number | undefined) ?? null) : null,
       conditions: s.kind === 'conditional' ? s.conditions.map((c, i) => ({ text: this.describeCondition(c), ok: Boolean((a.k.ok as boolean[] | undefined)?.[i]) })) : null,
       exits: (a.exitOrders ?? []).length
@@ -1055,10 +1531,129 @@ export class AlgoRuntime {
   }
 
   /** A bot's figures at the mark now (the mid, else its average fill, while no mark is known). */
+  /**
+   * Orders SoDEX answered "not found" on cancel: filled or cancelled already. Said in the activity (owner 2026-11-09:
+   * "don't just hide errors if they exist"), settled from SoDEX's own record of them at once, never cancelled again.
+   */
+  private async saidGone(a: AlgoRecord, list: ChildOrder[]): Promise<void> {
+    if (!list.length) return;
+    for (const c of list) c.updatedAt = Date.now() - STALE_IOC_MS - 1;
+    this.dirty.add(a.id);
+    await this.saidOnce(a, 'gone', 'info', `SoDEX had already filled or cancelled ${list.map((c) => c.tag).join(' and ')} when the cancel arrived: its fills are taken from SoDEX's record, nothing is cancelled again.`, list[0]);
+  }
+
+  /**
+   * One activity line per kind of thing a bot handles, at most every SAID_EVERY_MS: what happened in between is
+   * counted into the next line ("and N more like it"), so a busy market shows what happens without a wall of lines.
+   */
+  private saidAt = new Map<string, { at: number; more: number }>();
+  private async saidOnce(a: AlgoRecord, key: string, kind: AlgoEventKind, text: string, c?: Partial<ChildOrder>): Promise<void> {
+    const k = `${a.id}|${key}`;
+    const now = Date.now();
+    const last = this.saidAt.get(k);
+    if (last && now - last.at < SAID_EVERY_MS) {
+      last.more++;
+      return;
+    }
+    const more = last?.more ?? 0;
+    this.saidAt.set(k, { at: now, more: 0 });
+    if (this.saidAt.size > 5_000) this.saidAt.delete(this.saidAt.keys().next().value!);
+    await this.event(a, kind, more ? `${text} (and ${more} more like it in the ${Math.round((now - last!.at) / 1000)} s before)` : text, c);
+  }
+
+  /**
+   * A bot's refusal in its activity (owner 2026-11-09: users see no error that is ours to handle). What the bot handles
+   * itself - a post-only price that moved, SoDEX asking to slow down, an out-of-order nonce, a send held back here, a
+   * reduce with nothing left - is counted for the Watchdog and logged, not shown. What the user can act on (margin,
+   * a limit, the key, a halted market) is an info line; only what nothing handles stays an error.
+   */
+  private async botRefusalEvent(a: AlgoRecord, c: ChildOrder, verb: 'refused' | 'rejected', reason: string): Promise<void> {
+    const k = refusalKind(reason);
+    const w = this.wdOf(a.id);
+    const now = Date.now();
+    w.refusals.push([now, k]);
+    while (w.refusals.length && w.refusals[0]![0] < now - 3_600_000) w.refusals.shift();
+    if (w.refusals.length > 2_000) w.refusals.splice(0, w.refusals.length - 2_000);
+    // Handled by the bot itself (a price that moved under a post-only quote, SoDEX asking to slow down, an out-of-order
+    // nonce, a send held back here, nothing left to reduce): said as what it is - an info line, never hidden - and
+    // folded when it repeats. What the user can act on is an info line too; what nothing handles stays an error.
+    if (k === 'post-only' || k === 'rate' || k === 'nonce' || k === 'local' || k === 'position' || k === 'maintenance') {
+      await this.saidOnce(a, `refusal:${k}`, 'info', `SoDEX ${verb} ${c.tag}: ${refusalWords(k)}.`, c);
+      return;
+    }
+    await this.event(a, countsAsFailure(k) ? 'error' : 'info', `SoDEX ${verb} ${c.tag}: ${refusalWords(k)}.`, c);
+  }
+
+  /** The Watchdog (owner 2026-11-09): every part that keeps the bot running, checked now. */
+  private botHealth(a: AlgoRecord): BotHealth {
+    const now = Date.now();
+    const s = a.spec;
+    const ended = FINAL_STATUSES.has(a.status);
+    const w = this.wd.get(a.id);
+    const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
+    const checks: BotHealthCheck[] = [];
+    const add = (c: BotHealthCheck) => checks.push(c);
+    if (ended) {
+      add({ id: 'loop', label: 'Bot loop', state: 'off', value: 'stopped' });
+      return { at: now, checks };
+    }
+    // Its own loop: stepped about every second while it runs.
+    const stepAge = w?.stepAt ? now - w.stepAt : null;
+    add({ id: 'loop', label: 'Bot loop', state: stepAge === null ? 'off' : stepAge < 5_000 ? 'ok' : stepAge < 30_000 ? 'warn' : 'bad', value: stepAge === null ? 'starting' : `last step ${secs(stepAge)} ago` });
+    // The service: the operator's brake (a release, an incident).
+    const brake = s.paper ? null : this.host.brake?.(a) ?? null;
+    const venue = s.paper ? null : this.host.venue?.() ?? null;
+    add({ id: 'service', label: 'ValueDesk service', state: brake || venue ? 'warn' : 'ok', value: brake ? `paused: ${brake}` : venue ? `waiting: ${venue.reason}` : 'running' });
+    // SoDEX's book on its market.
+    const q = this.market.quote(s.symbol);
+    const qAge = q ? now - q.at : null;
+    add({ id: 'book', label: 'SoDEX price', state: qAge === null ? 'bad' : qAge <= BOT_QUOTE_MAX_AGE_MS ? 'ok' : 'warn', value: qAge === null ? 'no price yet' : `live, last change ${secs(qAge)} ago` });
+    // The oracle, for the makers that quote off it.
+    if (s.kind === 'mm' && s.ref) {
+      const r = this.host.reference?.quote(s.symbol) ?? null;
+      const rAge = r ? now - r.at : null;
+      // A still market (the book confirmed unchanged) is healthy: said as still, not as an old price.
+      const still = !!r?.still && rAge !== null && rAge <= REF_MAX_AGE_MS;
+      add({
+        id: 'oracle', label: 'Oracle price',
+        state: !this.host.reference || rAge === null ? 'bad' : rAge <= REF_MAX_AGE_MS ? 'ok' : rAge <= REF_GRACE_MS ? 'warn' : 'bad',
+        value: !this.host.reference ? 'not available here' : rAge === null ? 'no price yet' : still ? `live, still market (no change for ${secs(now - (r!.stillSince ?? r!.at))})` : rAge <= REF_GRACE_MS ? `live, last change ${secs(rAge)} ago` : `feed stale: no price for ${secs(rAge)}`,
+      });
+    } else add({ id: 'oracle', label: 'Oracle price', state: 'off', value: 'not used by this bot' });
+    // Its orders: SoDEX's socket (pushed) or read by REST, and how late the updates arrive.
+    if (!s.paper) {
+      const follows = this.market.followsOrders?.(a.owner, isSpotSpec(a.spec)) ?? true;
+      const lag = w?.lagMs ?? null;
+      const fl = w?.fillLagMs ?? null;
+      add({ id: 'fills', label: 'Fills booked', state: fl === null ? 'off' : fl <= 1_000 ? 'ok' : fl <= 5_000 ? 'warn' : 'bad', value: fl === null ? 'no fill yet' : `${Math.round(fl)} ms after the trade` });
+      add({ id: 'orders', label: 'Order updates', state: !follows ? 'warn' : lag !== null && lag > 3_000 ? 'warn' : 'ok', value: `${follows ? 'live from SoDEX' : 'read every few seconds (live slots full)'}${lag !== null ? `, ${Math.round(lag)} ms late` : ''}` });
+      // Its holding against SoDEX's position.
+      const matched = typeof a.k.posOkAt === 'number' ? a.k.posOkAt : null;
+      add({ id: 'position', label: 'Holding = SoDEX', state: matched === null ? 'off' : now - matched < 3 * BOT_POSITION_CHECK_MS ? 'ok' : 'warn', value: matched === null ? 'first check within a minute' : `matched ${secs(now - matched)} ago` });
+      // The trading key.
+      const key = this.host.keyExpiresAt?.(a.owner) ?? null;
+      const left = key !== null ? key - now : null;
+      add({ id: 'key', label: 'Trading key', state: left === null ? 'off' : left <= 0 ? 'bad' : left < 14 * 86_400_000 ? 'warn' : 'ok', value: left === null ? 'not known' : left <= 0 ? 'expired' : `${Math.max(1, Math.floor(left / 86_400_000))} days left` });
+      // Refusals in the last hour: those it handles itself, and any it does not.
+      const hour = (w?.refusals ?? []).filter((x) => x[0] >= now - 3_600_000);
+      const bad = hour.filter((x) => countsAsFailure(x[1])).length;
+      const handled = hour.length - bad;
+      add({ id: 'refusals', label: 'SoDEX refusals (1 h)', state: bad > 0 ? 'warn' : 'ok', value: hour.length ? `${handled} handled${bad ? `, ${bad} unexpected` : ''}` : 'none' });
+    }
+    // Waiting on something (a hold): said as it is.
+    if (a.status === 'waiting' || (a.statusReason ?? '').startsWith('Held')) add({ id: 'hold', label: 'Quoting', state: 'warn', value: a.statusReason ?? 'waiting' });
+    else if (a.status === 'running' && typeof a.k.calm === 'string') add({ id: 'hold', label: 'Quoting', state: 'warn', value: a.k.calm });
+    else if (a.status === 'running') add({ id: 'hold', label: 'Quoting', state: 'ok', value: a.k.closing ? 'closing what it holds' : 'quoting' });
+    else add({ id: 'hold', label: 'Quoting', state: 'off', value: a.status === 'paused' ? 'paused by you' : a.status });
+    return { at: now, checks };
+  }
+
   private botView(a: AlgoRecord): BotView {
     const b = a.book ?? emptyBook();
     const q = this.market.quote(a.spec.symbol);
-    const mark = this.market.mark(a.spec.symbol)?.mark ?? (q ? mid(q) : a.filled > 0 ? a.filledValue / a.filled : null);
+    // An ended bot at the mark it ended at (BotBook.endMark): what it kept no longer moves its figures.
+    const ended = FINAL_STATUSES.has(a.status) && b.endMark !== undefined ? b.endMark : null;
+    const mark = ended ?? this.market.mark(a.spec.symbol)?.mark ?? (q ? mid(q) : a.filled > 0 ? a.filledValue / a.filled : null);
     const px = mark ?? 0;
     const volume = bookVolume(b);
     return {
@@ -1073,8 +1668,15 @@ export class AlgoRuntime {
       costPerMillion: costPerMillion(b, px),
       fills: b.fills,
       mark,
+      // SoDEX's minimum order at the mark now (USD): the page counts margin on it as the executor does (audit 2026-11-09).
+      minOrderUsd: (() => { const m = this.markets.get(a.spec.symbol); return m && px > 0 ? minChildQty(m, px) * px : null; })(),
+      matchedAt: typeof a.k.posOkAt === 'number' ? a.k.posOkAt : null,
+      ...(a.k.leftover ? { leftover: a.k.leftover as BotLeftover } : {}),
+      health: this.botHealth(a),
       orders: this.live(a).filter((c) => c.tif !== 'ioc' && !c.cancelling).map((c) => ({ side: c.side, price: c.price, quantity: c.quantity - c.filled, tag: c.tag })),
       closing: !!a.k.closing,
+      ...(b.takers ? { takers: { ...b.takers } } : {}),
+      ...(a.spec.kind === 'hedge' ? { hedge: this.hedgeView(a) } : {}),
     };
   }
 
@@ -1094,14 +1696,23 @@ export class AlgoRuntime {
     this.checkPaperExits();
     // A fresh order every step: bots at one price queue in the order their orders leave, so a fixed order would keep the
     // earliest-added users at the front of the queue for good.
+    const venue = this.venueNow();
     for (const a of shuffled([...this.algos.values()])) {
       // An ended algo is not stepped, but its exits still follow what it filled (a resize whose cancel came late, a refusal tried
       // again), and are held against its position: gone, closed outside it, they are cancelled instead (watchExits).
-      if (FINAL_STATUSES.has(a.status)) {
+      // Not while SoDEX is in maintenance: every one of those would meet a 503 (they go on once it is back).
+      if (FINAL_STATUSES.has(a.status) && !(venue && !a.spec.paper)) {
         const m = this.markets.get(a.spec.symbol);
         if (m && this.exitsWatchDue(a, now)) void this.watchExits(a, m, now).catch((e) => this.host.log.error('algo: exits watch failed', { algo: a.id, error: String(e) }));
         else if (m && !this.exitsWatching.has(a.id) && !this.exitsUnchecked(a) && this.exitsDue(a, now)) {
           void this.syncExits(a, m, true).catch((e) => this.host.log.error('algo: exits failed', { algo: a.id, error: String(e) }));
+        }
+        if (this.sweepDue(a, now)) {
+          this.heldPullAt.set(a.id, now);
+          this.busy.add(a.id);
+          void this.sweepEnded(a, now)
+            .catch((e) => this.host.log.warn('algo: ended bot sweep failed', { algo: a.id, error: String(e) }))
+            .finally(() => this.busy.delete(a.id));
         }
       }
       if (FINAL_STATUSES.has(a.status) || this.busy.has(a.id)) continue;
@@ -1111,10 +1722,25 @@ export class AlgoRuntime {
           this.host.log.error('algo: a step failed', { algo: a.id, error: String(e) });
           await this.event(a, 'error', `Step failed: ${e instanceof Error ? e.message : String(e)}`).catch(() => {});
         })
-        .finally(() => this.busy.delete(a.id));
+        .finally(() => this.stepDone(a));
     }
-    // Wallets beyond the socket's places, and all of them after a drop: their orders by REST.
-    void this.pollOrders(now).catch((e) => this.host.log.warn('algo: order poll failed', { error: String(e) }));
+    // Wallets beyond the socket's places, and all of them after a drop: their orders by REST. Not into SoDEX's maintenance.
+    if (!venue) void this.pollOrders(now).catch((e) => this.host.log.warn('algo: order poll failed', { error: String(e) }));
+  }
+
+  /**
+   * SoDEX's maintenance now (host.venue), or null. At its end every child sent into it (ChildOrder.maint) is read
+   * afresh: only reads after the maintenance may show it unlisted.
+   */
+  private venueNow(): VenueHold | null {
+    const v = this.host.venue?.() ?? null;
+    if (!v && this.venueWas) {
+      for (const a of this.algos.values()) {
+        for (const c of [...a.children, ...(a.exitOrders ?? [])]) if (c.maint && c.unlisted && c.unlisted.cancelAt === undefined) delete c.unlisted;
+      }
+    }
+    this.venueWas = !!v;
+    return v;
   }
 
   /** Run one step of one algo and wait for it (tests). */
@@ -1133,12 +1759,27 @@ export class AlgoRuntime {
 
   private async step(a: AlgoRecord, now: number): Promise<void> {
     const s = a.spec;
+    if (s.bot) this.wdOf(a.id).stepAt = now;
     const m = this.markets.get(s.symbol);
     if (!m) {
-      if (this.markets.size) await this.end(a, 'failed', `${s.symbol} is no longer listed on SoDEX perps.`);
+      if (this.markets.size) await this.endBot(a, 'failed', `${s.symbol} is no longer listed on SoDEX perps.`);
       return;
     }
+    // SoDEX in maintenance: nothing is read or sent (every request meets a 503) - not its limits, not its close, not a
+    // pull. Held with the reason; it goes on by itself once SoDEX is back. A paused algo stays paused.
+    if (!s.paper) {
+      const venue = this.venueNow();
+      if (venue) {
+        this.venueHeldIds.add(a.id);
+        if (a.status !== 'paused') await this.hold(a, `Held: ${venue.reason}`);
+        return;
+      }
+      if (this.venueHeldIds.delete(a.id) && !this.stopped(a)) await this.event(a, 'info', 'SoDEX is back from maintenance; it goes on.');
+    }
     await this.settleStale(a, m, now);
+    // A bot's own limits (loss limit, end time, volume target) and its close come before every hold below: a held bot
+    // still holds a position, and the reduce-only close only makes it smaller (audit 2026-11-08).
+    if (s.bot && a.status !== 'scheduled' && (await this.botGuard(a, m, now))) return;
     if (a.status === 'paused') {
       await this.pullResting(a);
       return;
@@ -1168,18 +1809,33 @@ export class AlgoRuntime {
         await this.hold(a, `Held: ${policy.reason ?? 'not available in your region.'}`);
         return;
       }
+      // The trading key runs out soon: the quotes come off while it still signs, and nothing new opens.
+      const expires = s.bot ? this.keyExpiring(a, now) : null;
+      if (expires !== null) {
+        await this.pullHeldQuotes(a, now);
+        await this.keyExpiryWarn(a, expires);
+        await this.hold(a, `Held: the trading key expires at ${utcWords(expires)}. Renew it to go on.`);
+        return;
+      }
     }
-    // SoDEX refused it at one of its limits (onLimit): nothing goes out until the wait is over.
-    if (typeof a.k.limitUntil === 'number' && now < a.k.limitUntil) {
+    // SoDEX refused it at one of its limits (onLimit): nothing goes out until the wait is over. A bot keeps quoting the
+    // side that reduces what it holds; only what opens waits (send).
+    if (typeof a.k.limitUntil === 'number' && now < a.k.limitUntil && !a.spec.bot) {
       await this.pullHeldQuotes(a, now);
       await this.hold(a, String(a.k.limitReason ?? 'Held: a SoDEX limit is reached.'));
+      return;
+    }
+    // A bot that kept being refused for reasons nothing here handles waits a while (sendOutcome), quotes pulled.
+    if (a.spec.bot && !a.k.closing && typeof a.k.failUntil === 'number' && now < a.k.failUntil) {
+      await this.pullHeldQuotes(a, now);
+      await this.hold(a, `Held: SoDEX kept refusing its orders; it tries again at ${utcWords(a.k.failUntil)}.`);
       return;
     }
     if (m.status !== 'TRADING') {
       await this.hold(a, `SoDEX is not trading ${m.name} right now.`);
       return;
     }
-    const q = this.market.quote(s.symbol);
+    const q = this.quoteOf(a, now);
     if (!q) {
       await this.pullHeldQuotes(a, now);
       await this.hold(a, 'Waiting for a price from SoDEX.');
@@ -1197,7 +1853,7 @@ export class AlgoRuntime {
     if (b) {
       const words = `the price is ${b.which === 'upper' ? 'at or above' : 'at or below'} your ${b.which} bound of ${b.price}`;
       if (b.then === 'stop' || s.kind === 'scale') {
-        await this.end(a, this.isDone(a, m) ? 'done' : 'expired', `Stopped: ${words}.`);
+        await this.endBot(a, this.isDone(a, m) ? 'done' : 'expired', `Stopped: ${words}.`);
         return;
       }
       if (b.then === 'hold') {
@@ -1255,6 +1911,8 @@ export class AlgoRuntime {
         return this.stepMm(a, m, q, mk, now);
       case 'grid':
         return this.stepGrid(a, m, q, mk, now);
+      case 'hedge':
+        return this.stepHedge(a, m, q, mk, now);
     }
   }
 
@@ -1373,6 +2031,20 @@ export class AlgoRuntime {
   private async ready(a: AlgoRecord, now: number): Promise<boolean> {
     const s = a.spec;
     if (s.startAt !== null && now < s.startAt) return false;
+    // A restart: the bot it replaces ends first (closing what it holds, or only pulling its orders for a take-over).
+    if (typeof a.k.after === 'string') {
+      const old = this.algos.get(a.k.after);
+      // Not before the old one has nothing live on SoDEX either: a late fill of its quotes would be missing from what
+      // a take-over carries (a snapshot of its book taken now).
+      if (old && (!FINAL_STATUSES.has(old.status) || this.live(old).length)) {
+        if (!a.k.afterSaid) {
+          a.k.afterSaid = true;
+          this.dirty.add(a.id);
+          await this.event(a, 'info', a.k.takeOver ? 'Waits for the old bot to pull its orders, then takes over what it holds.' : 'Waits for the old bot to close what it holds, then starts.');
+        }
+        return false;
+      }
+    }
     if (s.triggerPrice !== null) {
       const mk = this.market.mark(s.symbol)?.mark ?? null;
       if (mk === null) return false;
@@ -1440,7 +2112,7 @@ export class AlgoRuntime {
     } else if (s.kind === 'grid') {
       const prices = gridPrices(s, m.tickSize);
       a.k.gp = prices;
-      a.k.gs = gridStart(prices, a.arrival ?? (s.low + s.high) / 2);
+      a.k.gs = gridStart(prices, a.arrival ?? (s.low + s.high) / 2, s.direction);
     } else if (s.kind === 'swarm') {
       a.k.clips = swarmClips(s, m, a.seed);
       a.k.next = 0;
@@ -1448,6 +2120,18 @@ export class AlgoRuntime {
       a.k.waveAt = now;
     }
     if (s.bot) a.book ??= emptyBook();
+    // A take-over restart: what the old bot holds now becomes this one's, valued at the price now (its PnL starts at 0).
+    if (s.bot && typeof a.k.takeOver === 'string') {
+      const old = this.algos.get(a.k.takeOver);
+      const qty = old?.book ? bookInventory(old.book) : 0;
+      const px = this.market.mark(s.symbol)?.mark ?? a.arrival;
+      if (old && old.spec.symbol === s.symbol && qty !== 0 && px !== null && px > 0) {
+        a.book!.carryQty = qty;
+        a.book!.carryValue = qty * px;
+        await this.event(a, 'info', `Took over ${qty > 0 ? 'a long' : 'a short'} of ${Math.abs(qty)} from the old bot, at ${px}.`);
+      }
+      delete a.k.takeOver;
+    }
     if (FINAL_STATUSES.has(a.status)) return false;
     if (a.status === 'paused') {
       // Paused while it was starting: it is set up, and resumes as running.
@@ -1591,19 +2275,230 @@ export class AlgoRuntime {
    */
   /* ------------------------------------------------------------- the bots ----- */
 
+  /** The book quote a step works from: a bot's no older than BOT_QUOTE_MAX_AGE_MS (it rests at the touch), other algos' the feed's. */
+  private quoteOf(a: AlgoRecord, now: number): Quote | null {
+    const q = this.market.quote(a.spec.symbol);
+    if (q && a.spec.bot && now - q.at > BOT_QUOTE_MAX_AGE_MS) return null;
+    return q;
+  }
+
+  /** When a live bot's trading key expires, once that is KEY_EXPIRY_PULL_MS away or less; else null. */
+  private keyExpiring(a: AlgoRecord, now: number): number | null {
+    if (a.spec.paper || !this.host.keyExpiresAt) return null;
+    const at = this.host.keyExpiresAt(a.owner);
+    return at !== null && Number.isFinite(at) && now >= at - KEY_EXPIRY_PULL_MS ? at : null;
+  }
+
+  /** Told once per expiry time (a renewed key that runs out again is told again): the bell and the log. */
+  private async keyExpiryWarn(a: AlgoRecord, at: number): Promise<void> {
+    if (a.k.keyWarned === at) return;
+    a.k.keyWarned = at;
+    this.dirty.add(a.id);
+    const text = `The trading key expires at ${utcWords(at)}: renew it. Its quotes are pulled and nothing new opens; a close of what it holds still goes out until then.`;
+    await this.event(a, a.spec.bot ? 'info' : 'error', text);
+    try {
+      this.host.onNotice?.({ id: `algo:${a.id}:key-expiry:${at}`, owner: a.owner, source: 'algo', ref: a.id, kind: 'key-expiry', grade: 'warn', title: `${algoName(a)}: the trading key expires soon`, body: text, at: Date.now(), paper: !!a.spec.paper });
+    } catch (e) {
+      this.host.log.warn('algo: notice not taken', { error: String(e) });
+    }
+  }
+
+  /**
+   * Every step of a bot that has begun, before any hold: its limits on every step (a held bot still holds what it
+   * holds), and its close - reduce-only, so it runs under the holds that stop new quotes (the brake, a key problem,
+   * the region, a SoDEX limit wait). Only what makes a close impossible waits: no price, a market not trading, an
+   * expired key - and the trader's own pause. true: the step is handled here (closing, or ended).
+   */
+  private async botGuard(a: AlgoRecord, m: MarketInfo, now: number): Promise<boolean> {
+    const q = this.quoteOf(a, now);
+    const mk = this.market.mark(a.spec.symbol)?.mark ?? (q ? mid(q) : null);
+    const b = (a.book ??= emptyBook());
+    if (mk !== null && sampleBook(b, mk, now)) this.dirty.add(a.id);
+    if (!a.k.closing && mk !== null) await this.checkOutside(a, m, mk, now);
+    if (!a.k.closing) await this.botLimitsHit(a, mk, now);
+    if (FINAL_STATUSES.has(a.status)) return true;
+    if (!a.k.closing) return false;
+    if (a.status === 'paused') {
+      await this.pullResting(a);
+      return true;
+    }
+    const expires = this.keyExpiring(a, now);
+    if (expires !== null && now >= expires) {
+      await this.hold(a, 'Held: the trading key expired. Renew it so it can close what it holds.');
+      return true;
+    }
+    if (m.status !== 'TRADING') {
+      await this.hold(a, `SoDEX is not trading ${m.name} right now; it closes what it holds once it does.`);
+      return true;
+    }
+    if (!q || mk === null) {
+      await this.hold(a, 'Waiting for a price from SoDEX to close what it holds.');
+      return true;
+    }
+    this.heldNow.delete(a.id);
+    if (a.spec.kind === 'hedge') await this.stepHedgeClose(a, m, q, mk);
+    else await this.stepBotClose(a, m, q, mk, now);
+    if (!this.heldNow.has(a.id) && !FINAL_STATUSES.has(a.status)) await this.run(a);
+    return true;
+  }
+
+  /**
+   * The bot's holding against the account's position on its market (owner 2026-11-08: "position closed outside it -
+   * handle it well"). A bot runs only where nothing else of the wallet trades, so the two agree unless something
+   * outside it moved the position: a close by hand, a liquidation, a stop. Every BOT_POSITION_CHECK_MS, when nothing
+   * of its own is in flight, the position is read until the reads agree (positionConfirmed), then:
+   *   - closed outside (flat): the bot's holding is booked closed at the mark (its PnL stays what it was at that price),
+   *     and it quotes on from flat - its resting quotes are pulled and placed again;
+   *   - reduced outside (same side, smaller): booked down to what the account holds;
+   *   - grown or turned outside (a trade by hand): left alone - that position is yours, the bot manages its own part
+   *     only (said once).
+   * Each case is in its log and a notice.
+   */
+  private async checkOutside(a: AlgoRecord, m: MarketInfo, mk: number, now: number): Promise<void> {
+    if (a.spec.paper || !a.book || a.status !== 'running') return;
+    // A gap the background read confirmed (readPosition) is acted on here, in the step: it changes the book.
+    const got = this.posGaps.get(a.id);
+    if (got) {
+      this.posGaps.delete(a.id);
+      await this.actOnGap(a, m, mk, now, got);
+    }
+    if (now - Number(a.k.posCheckAt ?? 0) < BOT_POSITION_CHECK_MS || this.posReading.has(a.id)) return;
+    // The read runs beside the step, never in it (owner 2026-11-09: "Bot loop: last step 5.3 s ago", "matched minutes
+    // ago"): two REST reads 2 s apart held the step - and so the quotes - for seconds every check.
+    a.k.posCheckAt = now;
+    this.posReading.add(a.id);
+    void this.readPosition(a, m)
+      .catch((e) => this.host.log.warn('algo: position check failed', { algo: a.id, error: String(e) }))
+      .finally(() => this.posReading.delete(a.id));
+  }
+
+  /** Busy: its own orders in flight or a fill seconds ago - a gap then may be those, not something outside it. */
+  private posBusy(a: AlgoRecord, now = Date.now()): boolean {
+    return this.live(a).some((c) => c.state !== 'open' || c.cancelling) || now - Number(a.k.lastFillAt ?? 0) < 5_000;
+  }
+
+  /**
+   * One read of SoDEX's position: equal to the bot's holding as it stood before or after the read = matched (a stale
+   * backend reads a different size, not the same one). A gap is read again until the reads agree (positionConfirmed)
+   * and handed to the step (posGaps), which acts on it only if nothing of its own moved the holding meanwhile.
+   */
+  private async readPosition(a: AlgoRecord, m: MarketInfo): Promise<void> {
+    if (!a.book) return;
+    const step = Number(m.stepSize);
+    const inv0 = bookInventory(a.book);
+    const busy0 = this.posBusy(a);
+    const first = await this.positionOf(a, a.spec.symbol);
+    if (first === null || a.status !== 'running' || !a.book) return;
+    const inv1 = bookInventory(a.book);
+    if (Math.abs(first - inv0) < step / 2 || Math.abs(first - inv1) < step / 2) return this.posMatched(a);
+    const pos = await this.positionConfirmed(a, a.spec.symbol);
+    if (pos === null || pos === 'disagree' || a.status !== 'running' || !a.book) return;
+    const inv2 = bookInventory(a.book);
+    if (Math.abs(pos - inv2) < step / 2) return this.posMatched(a);
+    this.posGaps.set(a.id, { pos, inv: inv2, busy: busy0 || this.posBusy(a) || Math.abs(inv2 - inv0) >= step / 2 });
+  }
+
+  private posMatched(a: AlgoRecord): void {
+    delete a.k.outsideSaid;
+    a.k.posOkAt = Date.now();
+    this.dirty.add(a.id);
+  }
+
+  private async actOnGap(a: AlgoRecord, m: MarketInfo, mk: number, now: number, got: { pos: number; inv: number; busy: boolean }): Promise<void> {
+    if (!a.book) return;
+    const pos = got.pos;
+    let inv = bookInventory(a.book);
+    const step = Number(m.stepSize);
+    if (Math.abs(pos - inv) < step / 2) return this.posMatched(a);
+    // Its own orders were in flight, or the holding moved since the read: the gap may be those - the next check sees.
+    if (got.busy || this.posBusy(a, now) || Math.abs(inv - got.inv) >= step / 2) return;
+    if (Math.abs(pos - inv) >= step / 2) {
+      // A gap: first SoDEX's trades of the bot's own orders (by client id) - a fill its updates missed is booked, so
+      // only what is left is outside it (owner 2026-11-09: the bot's inventory is SoDEX's).
+      await this.reconcileOwnFills(a, m);
+      inv = bookInventory(a.book);
+    }
+    if (Math.abs(pos - inv) < step / 2) return this.posMatched(a);
+    const same =Math.sign(pos) === Math.sign(inv) || Math.abs(pos) < step / 2;
+    if (Math.abs(inv) >= step / 2 && same && Math.abs(pos) < Math.abs(inv)) {
+      // Closed or reduced outside: book the difference closed at the mark.
+      const gone = inv - pos;
+      a.book.carryQty = (a.book.carryQty ?? 0) - gone;
+      a.book.carryValue = (a.book.carryValue ?? 0) - gone * mk;
+      this.dirty.add(a.id);
+      await this.pullResting(a);
+      const flat = Math.abs(pos) < step / 2;
+      const text = flat
+        ? `Its ${m.name} position (${dec(Math.abs(inv))} ${m.base}) was closed outside it (by hand, a stop or a liquidation): booked closed at ${dec(mk)}. It quotes on from flat.`
+        : `Its ${m.name} position was reduced outside it, from ${dec(inv)} to ${dec(pos)} ${m.base}: the difference is booked closed at ${dec(mk)}.`;
+      await this.event(a, 'info', text);
+      this.host.onNotice?.({ id: `algo:${a.id}:closed:${now}`, owner: a.owner, source: 'algo', ref: a.id, kind: 'closed', grade: 'warn', title: `${algoName(a)}: position ${flat ? 'closed' : 'reduced'} outside it`, body: text, at: now, paper: false });
+      return;
+    }
+    if (!a.k.outsideSaid) {
+      a.k.outsideSaid = true;
+      this.dirty.add(a.id);
+      await this.event(a, 'info', `Your ${m.name} position (${dec(pos)} ${m.base}) is more than this bot holds (${dec(inv)}): the rest is yours, and the bot manages only its own part.`);
+    }
+  }
+
+  /** SoDEX's trades of the bot's children (those it still keeps), booked where they show more than it has. */
+  private async reconcileOwnFills(a: AlgoRecord, m: MarketInfo): Promise<void> {
+    if (!a.children.length) return;
+    const since = Math.min(...a.children.map((c) => c.placedAt)) - EXITS_FILLS_SLACK_MS;
+    let fills: Awaited<ReturnType<SodexClient['fills']>>;
+    try {
+      fills = await this.host.sodex.fills(a.owner, m.name, since);
+    } catch (e) {
+      this.host.log.warn('algo: fills read for the position check failed', { algo: a.id, error: String(e) });
+      return;
+    }
+    for (const c of a.children) {
+      const own = fills.filter((f) => f.clOrdID === c.clOrdID);
+      if (!own.length) continue;
+      const qty = own.reduce((x, f) => x + f.qty, 0);
+      if (qty > c.filled + 1e-12) {
+        this.applyFill(a, c, Math.min(qty, c.quantity), own.reduce((x, f) => x + f.qty * f.price, 0), null);
+        await this.event(a, 'info', `SoDEX's trades show ${c.tag} filled ${dec(c.filled)}: booked (its update had not come).`, c);
+      }
+    }
+  }
+
+  /**
+   * How a bot ends when it is not the trader's stop: its limits, a refusal limit, a bound, a delisting. Through
+   * its own close setting (stopBot) like any other stop - ended directly it left what it holds without a loss limit.
+   * A bot already closing goes on closing (its close ends it).
+   */
+  private async endBot(a: AlgoRecord, status: AlgoStatus, reason: string): Promise<void> {
+    if (a.spec.bot && a.k.closing) return;
+    if (a.spec.bot && (await this.stopBot(a, status, reason))) return;
+    await this.end(a, status, reason);
+  }
+
   /**
    * A bot reached one of its limits, or was stopped: with `onStop: 'close'` and something held, it pulls its
    * quotes and closes that first (stepBotClose). Returns whether it is now closing (false: end it here).
    */
-  private async stopBot(a: AlgoRecord, status: AlgoStatus, reason: string): Promise<boolean> {
+  private async stopBot(a: AlgoRecord, status: AlgoStatus, reason: string, now = false, force = false): Promise<boolean> {
     const s = a.spec;
-    if (!(s.kind === 'mm' || s.kind === 'grid') || s.onStop !== 'close' || !a.book) return false;
+    if (s.kind === 'hedge') return this.hedgeStop(a, status, reason, force);
+    // `force`: the last resort (tooManyRefusals, a delisting) closes whatever On stop says.
+    if (!(s.kind === 'mm' || s.kind === 'grid') || (s.onStop !== 'close' && !force) || !a.book) return false;
     const m = this.markets.get(s.symbol);
     const held = Math.abs(bookInventory(a.book));
     const px = this.market.mark(s.symbol)?.mark ?? null;
-    if (!m || held < Number(m.stepSize) || (px !== null && held < minChildQty(m, px) - 1e-12)) return false;
-    const closing: BotClosing = { status, reason, at: Date.now() };
+    if (!m || held < Number(m.stepSize) || (px !== null && held < minChildQty(m, px) - 1e-12)) {
+      if (m && px !== null && held >= Number(m.stepSize)) this.noteLeftover(a, m, bookInventory(a.book), px);
+      return false;
+    }
+    const closing: BotClosing = { status, reason, at: now ? Date.now() - BOT_CLOSE_REST_MS : Date.now() };
     a.k.closing = closing;
+    // Paused, it would never close (nothing is sent for a paused algo): the close is what runs now.
+    if (a.status === 'paused') {
+      delete a.k.pausedFrom;
+      a.status = 'running';
+      a.statusReason = null;
+    }
     await this.pullResting(a);
     await this.save(a);
     await this.event(a, 'info', `${reason} Closing what it holds: ${dec(held)} ${m.base}.`);
@@ -1611,17 +2506,42 @@ export class AlgoRuntime {
     return true;
   }
 
+  /** What closing what `a` holds at the market costs, as a fraction of it: SoDEX's taker fee and ours (its own rate so far). */
+  private exitRate(a: AlgoRecord, b: BotBook): number {
+    const vol = bookVolume(b);
+    const own = vol > 0 ? b.builderFees / vol : BOT_FEE_LADDER[0]!.fee / 100_000;
+    return (this.markets.get(a.spec.symbol)?.takerFee ?? 0.0004) + own;
+  }
+
+  /** The loss limit's safety margin now (USD): 0 when nothing is held or its stop keeps the position. */
+  private lossMargin(a: AlgoRecord, b: BotBook, mk: number, now: number): number {
+    const s = a.spec;
+    if (!(s.kind === 'mm' || s.kind === 'grid' || s.kind === 'hedge') || s.maxLossUsd === null || s.onStop !== 'close') return 0;
+    // A hedge closes both legs: their sum, not their difference.
+    const legs = s.kind === 'hedge' ? Math.abs(a.book ? bookInventory(a.book) : 0) + Math.abs(this.hedgeOther(a)?.book ? bookInventory(this.hedgeOther(a)!.book!) : 0) : Math.abs(bookInventory(b));
+    if (!(legs > 0)) return 0;
+    const q = this.quoteOf(a, now);
+    const ago = this.market.priceAgo(s.symbol, 'mid', 60_000);
+    const minuteBps = q && ago && ago > 0 ? (Math.abs(mid(q) - ago) / ago) * 10_000 : 0;
+    // A hedge's legs move against each other: the minute's move costs it nothing.
+    return lossMarginUsd({ limitUsd: s.maxLossUsd, heldUsd: legs * mk, feeRate: this.exitRate(a, b), spreadBps: q ? spreadBps(q) : 0, minuteBps: s.kind === 'hedge' ? 0 : minuteBps });
+  }
+
   /** A bot's limits, checked every step: true when it stopped (or began closing). */
-  private async botLimitsHit(a: AlgoRecord, mk: number, now: number): Promise<boolean> {
-    const s = a.spec as Extract<AlgoSpec, { kind: 'mm' | 'grid' }>;
-    const b = (a.book ??= emptyBook());
+  private async botLimitsHit(a: AlgoRecord, mk: number | null, now: number): Promise<boolean> {
+    const s = a.spec;
+    if (s.kind !== 'mm' && s.kind !== 'grid' && s.kind !== 'hedge') return false;
+    if (s.kind === 'hedge' && s.role === 'partner') return false; // the main leg checks the pair's limits
+    const b = s.kind === 'hedge' ? this.hedgeBook(a) : (a.book ??= emptyBook());
     let hit: { status: AlgoStatus; reason: string } | null = null;
     if (s.volumeTargetUsd !== null && bookVolume(b) >= s.volumeTargetUsd) hit = { status: 'done', reason: `Reached its volume target of ${money(s.volumeTargetUsd)}.` };
-    else if (s.maxLossUsd !== null && bookNet(b, mk) <= -s.maxLossUsd) hit = { status: 'expired', reason: `Stopped at its loss limit: net PnL ${money(bookNet(b, mk))} (limit -${money(s.maxLossUsd)}).` };
+    // The loss limit needs a price: with none (no mark, no book) it is checked on the next step that has one.
+    // Before it by the margin of what closing costs (bots.ts lossMarginUsd), so the close itself does not take it past the limit.
+    else if (s.maxLossUsd !== null && mk !== null && bookNet(b, mk) <= -(s.maxLossUsd - this.lossMargin(a, b, mk, now))) hit = { status: 'expired', reason: `Stopped at its loss limit: net PnL ${money(bookNet(b, mk))} (limit -${money(s.maxLossUsd)}).` };
+    else if (s.takeProfitUsd != null && mk !== null && bookNet(b, mk) >= s.takeProfitUsd) hit = { status: 'done', reason: `Took its profit: net PnL ${money(bookNet(b, mk))} (target ${money(s.takeProfitUsd)}).` };
     else if (s.endAt !== null && now >= s.endAt) hit = { status: 'expired', reason: 'Its end time came.' };
     if (!hit) return false;
-    sampleBook(b, mk, now, true);
-    if (!(await this.stopBot(a, hit.status, hit.reason))) await this.end(a, hit.status, hit.reason);
+    await this.endBot(a, hit.status, hit.reason);
     return true;
   }
 
@@ -1629,8 +2549,286 @@ export class AlgoRuntime {
    * Closing what a stopping bot holds (its own fills, never more: reduce-only): post-only at the touch,
    * re-priced as it moves, for BOT_CLOSE_REST_MS; then a taker within BOT_CLOSE_SLIP_BPS. It ends with the
    * status it was stopping for once what is left is under SoDEX's minimum, or once SoDEX refused the close
-   * three times (the position is not there any more: closed outside the bot).
+   * BOT_CLOSE_MAX_REFUSALS times in a row for the position (reduce-only with nothing to reduce: closed outside the
+   * bot). A post-only close the touch moved under, a rate limit or a margin answer is no sign of that: it only
+   * waits a moment (retryAt) and goes again.
    */
+  /* ---------------------------------------------------------------- hedge ----- */
+
+  /** The other leg of a pair: the partner's record for a main, the main's for a partner (null: not on this executor). */
+  private hedgeOther(a: AlgoRecord): AlgoRecord | null {
+    const s = a.spec as HedgeSpec;
+    if (s.shape !== 'pair' || !s.pairId || !s.partner) return null;
+    let best: AlgoRecord | null = null;
+    for (const r of this.algos.values()) {
+      const t = r.spec;
+      if (r.id === a.id || t.kind !== 'hedge' || t.pairId !== s.pairId || t.role === s.role || r.owner !== s.partner || t.partner !== a.owner || t.symbol !== s.symbol || t.paper !== s.paper) continue;
+      // A live leg first; else the latest one that ended (it says why the pair stopped).
+      const bestEnded = best ? FINAL_STATUSES.has(best.status) : true;
+      const ended = FINAL_STATUSES.has(r.status);
+      if (!best || (bestEnded && !ended) || (bestEnded === ended && r.createdAt > best.createdAt)) best = r;
+    }
+    return best;
+  }
+
+  /** Both legs' books as one (the pair's volume and net PnL; the spot shape: its own). */
+  private hedgeBook(a: AlgoRecord): BotBook {
+    const own = (a.book ??= emptyBook());
+    const o = this.hedgeOther(a);
+    if (!o?.book) return own;
+    const x = o.book;
+    return {
+      ...own,
+      buyQty: own.buyQty + x.buyQty,
+      buyValue: own.buyValue + x.buyValue,
+      sellQty: own.sellQty + x.sellQty,
+      sellValue: own.sellValue + x.sellValue,
+      makerValue: own.makerValue + x.makerValue,
+      takerValue: own.takerValue + x.takerValue,
+      tradeFees: own.tradeFees + x.tradeFees,
+      builderFees: own.builderFees + x.builderFees,
+      fills: own.fills + x.fills,
+      carryQty: (own.carryQty ?? 0) + (x.carryQty ?? 0),
+      carryValue: (own.carryValue ?? 0) + (x.carryValue ?? 0),
+    };
+  }
+
+  /** One leg as the plan needs it: SoDEX's account for a real leg, the bot's own book for a practice one. */
+  private async hedgeLeg(r: AlgoRecord, m: MarketInfo, mk: number): Promise<(HedgeLeg & { coin: number }) | null> {
+    const s = r.spec as HedgeSpec;
+    if (s.paper) {
+      const b = (r.book ??= emptyBook());
+      const ref = r.arrival ?? mk;
+      return { qty: bookInventory(b), equity: s.marginUsd + bookNet(b, mk), maintenance: null, liq: null, coin: s.shape === 'spot' && ref > 0 ? s.sizeUsd / ref : 0 };
+    }
+    const hit = this.hedgeReads.get(r.id);
+    if (hit && Date.now() - hit.at < HEDGE_READ_MS) return hit.v;
+    try {
+      const v = this.host.margin
+        ? await this.host.margin(r, s.symbol, m.base)
+        : hedgeLegFromState((await this.host.sodex.perpsState(r.owner)) as RawHedgeState | null, s.symbol, m.base);
+      this.hedgeReads.set(r.id, { at: Date.now(), v });
+      return v;
+    } catch (e) {
+      this.host.log.warn('algo: hedge leg read failed', { owner: r.owner, error: String(e) });
+      return null;
+    }
+  }
+
+  /** One plan move on its leg's account: a taker within the slippage limit, never into another user's bot. */
+  private async hedgeSend(r: AlgoRecord, m: MarketInfo, q: Quote, mk: number, mv: HedgeMove): Promise<boolean> {
+    const s = r.spec as HedgeSpec;
+    const qty = floorStep(mv.qty, m);
+    // Under SoDEX's minimum: nothing can be sent; it waits until the difference grows.
+    if (qty < minChildQty(m, mk) - 1e-12) return false;
+    let price = takerPrice(mv.side, q, s.maxSlipBps, m, mk, null);
+    if (price === null) return false;
+    const wall = this.otherBotWall(r, m.name, mv.side);
+    if (wall !== null) {
+      const tick = Number(m.tickSize);
+      price = mv.side === 'sell' ? Math.max(price, wall + tick) : Math.min(price, wall - tick);
+      // Nothing to take short of another user's bot: it waits for the book to move rather than rest (a resting leg
+      // could meet the other leg's taker, and the two accounts would trade with each other).
+      if (mv.side === 'sell' ? price > q.bid : price < q.ask) return false;
+    }
+    const sent = await this.send(r, m, [{ side: mv.side, price, quantity: qty, tif: 'ioc', tag: `hedge ${mv.why}`, reduceOnly: mv.reduceOnly }]);
+    return sent.length > 0;
+  }
+
+  /** The pair's state for the view, kept on the main (k.hv). */
+  private hedgeNote(a: AlgoRecord, legs: Array<{ r: AlgoRecord; l: HedgeLeg & { coin: number } }>, mk: number, mmr: number, room: number | null, last: string | null): void {
+    const s = a.spec as HedgeSpec;
+    const lv: HedgeLegView[] = legs.map(({ r, l }) => {
+      const d = liqDistance(l, mk, mmr);
+      return {
+        owner: r.owner,
+        qty: l.qty,
+        usd: l.qty * mk,
+        equity: l.equity,
+        liq: l.liq,
+        liqDistance: d === null || !Number.isFinite(d) ? null : d,
+        ...(s.shape === 'spot' ? { coin: l.coin } : {}),
+      };
+    });
+    const prev = a.k.hv as { last?: string | null; at?: number | null } | undefined;
+    a.k.hv = { legs: lv, room, last: last ?? prev?.last ?? null, at: last ? Date.now() : prev?.at ?? null };
+    this.dirty.add(a.id);
+  }
+
+  private hedgeView(a: AlgoRecord): HedgeView {
+    const s = a.spec as HedgeSpec;
+    const other = s.shape === 'pair' ? this.hedgeOther(a) : null;
+    const main = s.role === 'main' ? a : other;
+    const hv = (main?.k.hv as { legs?: HedgeLegView[]; room?: number | null; last?: string | null; at?: number | null } | undefined) ?? {};
+    const q = this.market.quote(s.symbol);
+    const mk = this.market.mark(s.symbol)?.mark ?? (q ? mid(q) : 0);
+    const book = main ? this.hedgeBook(main) : (a.book ?? emptyBook());
+    return {
+      shape: s.shape,
+      role: s.role,
+      paired: s.shape === 'spot' || (!!other && !FINAL_STATUSES.has(other.status) && !FINAL_STATUSES.has(a.status)),
+      legs: hv.legs ?? [],
+      pairNet: bookNet(book, mk),
+      pairVolume: bookVolume(book),
+      room: hv.room ?? null,
+      last: hv.last ?? null,
+      at: hv.at ?? null,
+    };
+  }
+
+  /** Both legs of the pair have run together here once: from then on, a missing other leg is a broken pair. */
+  private notePaired(a: AlgoRecord, other: AlgoRecord): void {
+    if (a.k.paired || other.status !== 'running') return;
+    a.k.paired = true;
+    this.dirty.add(a.id);
+  }
+
+  /**
+   * The other leg of a pair that ran together is not on this executor any more (a VIP move took one wallet's bots to
+   * other servers, found live 2026-11-27): nothing here can trade it, so this leg must not stay open on its own at the
+   * pair's leverage with nobody keeping it from its liquidation. It closes, whatever On stop says.
+   */
+  private async hedgeLost(a: AlgoRecord, who: string): Promise<void> {
+    const reason = `${who}'s leg is no longer on these servers, so this leg closed rather than stay open unhedged.`;
+    if (!(await this.stopBot(a, 'cancelled', reason, false, true))) await this.end(a, 'cancelled', reason);
+  }
+
+  /**
+   * A hedge's step. The main leg drives: both legs read, one plan (hedge.ts), its orders sent on each leg's own account.
+   * The partner leg only watches its main; once that has stopped, the partner stops too (closing its own leg).
+   */
+  private async stepHedge(a: AlgoRecord, m: MarketInfo, q: Quote, mk: number, now: number): Promise<void> {
+    const s = a.spec as HedgeSpec;
+    if (s.role === 'partner') {
+      const main = this.hedgeOther(a);
+      if (!main) {
+        if (a.k.paired) return this.hedgeLost(a, 'The main wallet');
+        return this.hold(a, `Waiting for the main wallet (${shortAddr(s.partner ?? '')}) to start its leg.`);
+      }
+      if (FINAL_STATUSES.has(main.status) || main.k.closing) {
+        if (main.k.handedOver) return this.hedgeLost(a, 'The main wallet');
+        if (!(await this.stopBot(a, 'cancelled', 'The main wallet stopped the hedge.'))) await this.end(a, 'cancelled', 'The main wallet stopped the hedge.');
+        return;
+      }
+      this.notePaired(a, main);
+      return this.run(a);
+    }
+    const other = s.shape === 'pair' ? this.hedgeOther(a) : null;
+    if (s.shape === 'pair') {
+      if (!other) {
+        if (a.k.paired) return this.hedgeLost(a, 'The second wallet');
+        return this.hold(a, `Waiting for the second wallet (${shortAddr(s.partner ?? '')}) to start its leg.`);
+      }
+      if (FINAL_STATUSES.has(other.status) || other.k.closing) {
+        if (other.k.handedOver) return this.hedgeLost(a, 'The second wallet');
+        if (!(await this.stopBot(a, 'cancelled', 'The second wallet stopped its leg.'))) await this.end(a, 'cancelled', 'The second wallet stopped its leg.');
+        return;
+      }
+      this.notePaired(a, other);
+    }
+    // Takers still settling on either leg: their fills move the positions the plan reads.
+    if (this.live(a).length || (other && this.live(other).length)) return;
+    if (s.maxSpreadBps !== null && spreadBps(q) > s.maxSpreadBps) return this.hold(a, `Held: the spread (${spreadBps(q).toFixed(1)} bp) is wider than your ${s.maxSpreadBps} bp.`);
+    const mmr = firstMmr(null, m.marginTiers?.[0]?.maxLeverage ?? m.maxLeverage);
+    const ref = a.arrival ?? mk;
+    const cfg = { targetQty: s.sizeUsd / ref, minLiq: s.minLiqPct / 100, growLiq: s.growLiqPct / 100, sliceQty: s.sliceUsd / mk, tolQty: minChildQty(m, mk), mmr };
+    const mine = await this.hedgeLeg(a, m, mk);
+    if (!mine) return this.hold(a, 'Waiting to read the account from SoDEX.');
+    if (s.shape === 'spot') {
+      const room = Math.min(cfg.targetQty, mine.coin);
+      this.hedgeNote(a, [{ r: a, l: mine }], mk, mmr, room, null);
+      if (mine.coin <= 0 && mine.qty === 0) return this.hold(a, `Waiting for ${m.base} in this account's futures balance: buy it on spot and move it to Futures; the short follows it.`);
+      const mv = spotHedgeMove(mine.qty, mine.coin, cfg, mine, mk, mmr, cfg.minLiq);
+      if (mv && (await this.hedgeSend(a, m, q, mk, mv))) {
+        this.hedgeReads.delete(a.id);
+        this.hedgeNote(a, [{ r: a, l: mine }], mk, mmr, room, hedgeWords(mv, m.base, s.shape));
+      }
+      return this.run(a);
+    }
+    const theirs = await this.hedgeLeg(other!, m, mk);
+    if (!theirs) return this.hold(a, 'Waiting to read the second account from SoDEX.');
+    const plan = hedgePlan([mine, theirs], mk, s.side, cfg);
+    this.hedgeNote(a, [{ r: a, l: mine }, { r: other!, l: theirs }], mk, mmr, plan.room, null);
+    if (plan.wrong !== null) {
+      const who = plan.wrong === 0 ? 'This wallet' : 'The second wallet';
+      return this.end(a, 'failed', `${who} holds ${m.name} the same way as the other leg: that is not a hedge. Stopped without trading; check both accounts.`);
+    }
+    // Nothing that opens goes out while the second leg cannot trade (its key, the brake, a region): only what shrinks.
+    const partnerUp = other!.status === 'running';
+    let did: string | null = null;
+    // A trim: the leg closest to its liquidation first.
+    const dist = (leg: 0 | 1) => liqDistance(leg === 0 ? mine : theirs, mk, mmr) ?? Infinity;
+    const order = [...plan.moves].sort((x, y) => (x.reduceOnly === y.reduceOnly ? dist(x.leg) - dist(y.leg) : x.reduceOnly ? -1 : 1));
+    for (const mv of order) {
+      if (!mv.reduceOnly && !partnerUp) continue;
+      if (await this.hedgeSend(mv.leg === 0 ? a : other!, m, q, mk, mv)) did = hedgeWords(mv, m.base, s.shape, mv.leg);
+    }
+    if (did) {
+      this.hedgeReads.delete(a.id);
+      this.hedgeReads.delete(other!.id);
+      this.hedgeNote(a, [{ r: a, l: mine }, { r: other!, l: theirs }], mk, mmr, plan.room, did);
+      if (plan.moves.some((x) => x.why === 'trim') && now - Number(a.k.htrimNote ?? 0) > 60_000) {
+        a.k.htrimNote = now;
+        const d = Math.min(dist(0), dist(1));
+        await this.event(a, 'info', `A leg's liquidation came within ${(d * 100).toFixed(2)}% (buffer ${s.minLiqPct}%): both legs got smaller.`);
+      }
+    }
+    if (!partnerUp) return this.hold(a, `Held: the second wallet's leg is not trading (${other!.statusReason ?? other!.status}).`);
+    return this.run(a);
+  }
+
+  /** A hedge's stop: both legs closed together, a slice at a time (or left as they are with On stop: keep). */
+  private async hedgeStop(a: AlgoRecord, status: AlgoStatus, reason: string, force: boolean): Promise<boolean> {
+    const s = a.spec as HedgeSpec;
+    if (a.k.closing) return true;
+    if (s.onStop !== 'close' && !force) return false;
+    a.k.closing = { status, reason, at: Date.now() } satisfies BotClosing;
+    if (a.status === 'paused') {
+      delete a.k.pausedFrom;
+      a.status = 'running';
+      a.statusReason = null;
+    }
+    await this.save(a);
+    const what = s.shape === 'spot' ? 'Closing the short (the coin stays in your account).' : s.role === 'main' ? 'Closing both legs.' : 'The main wallet closes both legs.';
+    await this.event(a, 'info', `${reason} ${what}`);
+    this.host.onChange?.(a.id);
+    return true;
+  }
+
+  private async stepHedgeClose(a: AlgoRecord, m: MarketInfo, q: Quote, mk: number): Promise<void> {
+    const s = a.spec as HedgeSpec;
+    const closing = a.k.closing as BotClosing;
+    const other = s.shape === 'pair' ? this.hedgeOther(a) : null;
+    const otherAlive = !!other && !FINAL_STATUSES.has(other.status);
+    // A partner whose main is still there: the main closes both legs (told to, if it does not know yet).
+    if (s.role === 'partner' && otherAlive) {
+      if (!other!.k.closing) await this.stopBot(other!, 'cancelled', 'The second wallet stopped its leg.', false, true);
+      return;
+    }
+    if (this.live(a).length || (otherAlive && this.live(other!).length)) return;
+    const tol = minChildQty(m, mk);
+    const slice = Math.max(s.sliceUsd / mk, tol);
+    const mine = await this.hedgeLeg(a, m, mk);
+    if (!mine) return;
+    const theirs = s.role === 'main' && otherAlive ? await this.hedgeLeg(other!, m, mk) : null;
+    let moves: HedgeMove[];
+    if (!theirs) {
+      const held = Math.abs(mine.qty);
+      moves = held >= tol - 1e-12 ? [{ leg: 0, side: mine.qty > 0 ? 'sell' : 'buy', qty: Math.min(held, slice), reduceOnly: true, why: 'close' }] : [];
+    } else moves = hedgeClose([mine, theirs], s.side, slice, tol).filter((x) => x.qty >= tol - 1e-12);
+    if (!moves.length) {
+      delete a.k.closing;
+      if (theirs && other) {
+        delete other.k.closing;
+        await this.end(other, closing.status, closing.reason);
+      }
+      return this.end(a, closing.status, closing.reason);
+    }
+    for (const mv of moves) await this.hedgeSend(mv.leg === 0 ? a : other!, m, q, mk, mv);
+    this.hedgeReads.delete(a.id);
+    if (other) this.hedgeReads.delete(other.id);
+  }
+
   private async stepBotClose(a: AlgoRecord, m: MarketInfo, q: Quote, mk: number, now: number): Promise<void> {
     const closing = a.k.closing as BotClosing;
     const b = (a.book ??= emptyBook());
@@ -1640,15 +2838,29 @@ export class AlgoRuntime {
     if (stray.length) await this.cancelChildren(a, m, stray);
     const qty = floorStep(Math.abs(inv), m);
     const rejects = closing.rejects ?? 0;
-    if (!live.length && (qty < minChildQty(m, mk) - 1e-12 || rejects >= 3)) {
-      const left = qty >= Number(m.stepSize) ? ` ${dec(qty)} ${m.base} is left${rejects >= 3 ? ' (SoDEX shows nothing more to close)' : ' (under SoDEX\'s minimum order)'}.` : '';
+    const gone = rejects >= BOT_CLOSE_MAX_REFUSALS;
+    if (!live.length && (qty < minChildQty(m, mk) - 1e-12 || gone) && !closing.topUp) {
+      const left = qty >= Number(m.stepSize) ? ` ${dec(qty)} ${m.base} is left${gone ? ' (SoDEX refused to reduce it: the position is not there any more)' : ' (under SoDEX\'s minimum order)'}.` : '';
       delete a.k.closing;
-      sampleBook(b, mk, now, true);
+      if (!gone && qty >= Number(m.stepSize)) this.noteLeftover(a, m, inv, mk);
       return this.end(a, closing.status, `${closing.reason}${left}`);
+    }
+    // "Close the rest": the top-up first (same side, so the whole is over the minimum), then the close as usual.
+    if (closing.topUp && !live.length) {
+      const up = floorStep(closing.topUp, m);
+      const side: Side = inv >= 0 ? 'buy' : 'sell';
+      const px = takerPrice(side, q, BOT_CLOSE_SLIP_BPS, m, mk, null);
+      delete closing.topUp;
+      this.dirty.add(a.id);
+      if (px !== null && up > 0) await this.send(a, m, [{ side, price: px, quantity: up, tif: 'ioc', tag: 'close-topup', reduceOnly: false }]);
+      return;
     }
     if (live.length && !live.some((c) => c.tag.startsWith('close'))) return;
     const side: Side = inv > 0 ? 'sell' : 'buy';
-    const taking = now - closing.at >= BOT_CLOSE_REST_MS;
+    // At the touch first; at the market after a minute, or at once where the loss and what taking costs reach the loss limit.
+    const s = a.spec as { maxLossUsd?: number | null };
+    const taking = now - closing.at >= BOT_CLOSE_REST_MS
+      || (s.maxLossUsd != null && bookNet(b, mk) - Math.abs(inv) * mk * (this.exitRate(a, b) + spreadBps(q) / 20_000) <= -s.maxLossUsd);
     const mine = live.find((c) => c.tag.startsWith('close'));
     if (mine) {
       if (mine.state !== 'open' || mine.cancelling || mine.tif === 'ioc') return;
@@ -1656,6 +2868,7 @@ export class AlgoRuntime {
       if (taking || (Math.abs(mine.price - want) / Number(m.tickSize) >= 1 && !this.atOwnTouch(side, mine.price, q) && now - mine.placedAt >= 2_000)) await this.cancelChildren(a, m, [mine]);
       return;
     }
+    if (now < (closing.retryAt ?? 0)) return;
     let price = taking ? takerPrice(side, q, BOT_CLOSE_SLIP_BPS, m, mk, null) : makerPrice(side, q, 0, null, m, null);
     if (price === null) return;
     let take = taking;
@@ -1672,19 +2885,83 @@ export class AlgoRuntime {
         }
       }
     }
-    const before = a.rejects;
+    // A refusal (in the answer: send; later on the socket: onOrderUpdate) is booked by botRefused.
     await this.send(a, m, [{ side, price, quantity: qty, tif: take ? 'ioc' : 'gtx', tag: take ? 'close (take)' : 'close', reduceOnly: true }]);
-    if (a.rejects > before && a.k.closing) (a.k.closing as BotClosing).rejects = rejects + 1;
   }
 
   /**
-   * The nearest price another user's bot rests at, on the side a taker `side` of this bot would fill against (the
-   * highest bid for a sell, the lowest ask for a buy), live bots against live, practice against practice; null: none.
+   * A bot's order SoDEX refused. A reduce-only one refused for the position ("nothing to reduce"): the account's
+   * position is read (confirmed) - none there, the bot's holding was closed outside it (a close counts that toward
+   * giving up, as before); one there, it is a position the bot did not open (yours, or what is left of one), so from
+   * now on the bot unwinds without SoDEX's flag, its own book bounding the size, and never touches the rest
+   * (owner 2026-11-08). Any other refused close just waits a moment (closeRefused).
+   */
+  private botRefused(a: AlgoRecord, c: ChildOrder, reason: string): void {
+    if (!a.spec.bot) return;
+    const closing = a.k.closing as BotClosing | undefined;
+    const isClose = !!closing && c.tag.startsWith('close');
+    if (!a.spec.paper && c.reduceOnly && c.exchReduceOnly !== false && POSITION_REFUSAL.test(reason)) {
+      if (isClose) closing!.retryAt = Date.now() + BOT_CLOSE_RETRY_MS;
+      void this.reduceRefused(a, isClose, reason);
+      return;
+    }
+    if (isClose) this.closeRefused(closing!, reason);
+  }
+
+  private async reduceRefused(a: AlgoRecord, isClose: boolean, reason: string): Promise<void> {
+    if (this.reduceChecks.has(a.id)) return;
+    this.reduceChecks.add(a.id);
+    try {
+      const pos = await this.positionConfirmed(a, a.spec.symbol);
+      const closing = a.k.closing as BotClosing | undefined;
+      if (pos === null || pos === 'disagree' || Math.abs(pos) <= 1e-12) {
+        if (isClose && closing) this.closeRefused(closing, reason);
+        return;
+      }
+      if (a.k.plainReduce !== true) {
+        a.k.plainReduce = true;
+        this.dirty.add(a.id);
+        await this.event(a, 'info', `Your ${a.spec.symbol} position (${dec(pos)}) is not only this bot's: from now on it unwinds only what it bought or sold itself and leaves the rest of the position alone.`);
+      }
+      if (isClose && closing) this.closeTaken(closing);
+    } finally {
+      this.reduceChecks.delete(a.id);
+    }
+  }
+
+  /** Whether another of the wallet's running algos or bots (real with real, practice with practice) trades this bot's market. */
+  private sharesMarket(a: AlgoRecord): boolean {
+    for (const x of this.algos.values()) {
+      if (x.id === a.id || x.owner !== a.owner || !!x.spec.paper !== !!a.spec.paper || FINAL_STATUSES.has(x.status)) continue;
+      if (algoSymbols(x.spec).includes(a.spec.symbol)) return true;
+    }
+    return false;
+  }
+
+  /** SoDEX took a close (it rests or filled): the refusal count and the wait start over. */
+  private closeTaken(c: BotClosing): void {
+    delete c.rejects;
+    delete c.retryAt;
+    delete c.backMs;
+  }
+
+  /** A refused close: counted toward giving up only when SoDEX said the position is not there to reduce; it waits a moment either way. */
+  private closeRefused(c: BotClosing, reason: string): void {
+    if (POSITION_REFUSAL.test(reason)) c.rejects = (c.rejects ?? 0) + 1;
+    c.backMs = Math.min(BOT_CLOSE_RETRY_MAX_MS, (c.backMs ?? BOT_CLOSE_RETRY_MS / 2) * 2);
+    c.retryAt = Date.now() + c.backMs;
+  }
+
+  /**
+   * The nearest price another bot rests at - another user's (never into their bot, terms 2026-11-02) or another of
+   * this wallet's on the same market (never trading with itself, owner 2026-11-08) - on the side a taker `side` of this
+   * bot would fill against (the highest bid for a sell, the lowest ask for a buy), live bots against live, practice
+   * against practice; null: none.
    */
   otherBotWall(a: AlgoRecord, symbol: string, side: Side): number | null {
     let wall: number | null = null;
     for (const x of this.algos.values()) {
-      if (x.owner === a.owner || !x.spec.bot || x.spec.symbol !== symbol || x.spec.paper !== a.spec.paper || FINAL_STATUSES.has(x.status)) continue;
+      if (x.id === a.id || !x.spec.bot || x.spec.symbol !== symbol || x.spec.paper !== a.spec.paper || FINAL_STATUSES.has(x.status)) continue;
       for (const c of x.children) {
         if (!LIVE.has(c.state) || c.tif === 'ioc' || c.side === side) continue;
         if (wall === null || (side === 'sell' ? c.price > wall : c.price < wall)) wall = c.price;
@@ -1696,36 +2973,111 @@ export class AlgoRuntime {
   /** Volume maker: one post-only bid and one post-only ask where mmQuotes puts them (bots.ts). */
   private async stepMm(a: AlgoRecord, m: MarketInfo, q: Quote, mk: number, now: number): Promise<void> {
     const s = a.spec as Extract<AlgoSpec, { kind: 'mm' }>;
-    if (await this.botLimitsHit(a, mk, now)) return;
-    if (s.maxSpreadBps !== null && spreadBps(q) > s.maxSpreadBps) {
+    // The calm-market gate's state this step (stillBps): set where it closes, said when it starts (owner 2026-11-09).
+    const hadCalm = typeof a.k.calm === 'string';
+    if (hadCalm) { delete a.k.calm; this.dirty.add(a.id); }
+    // Its limits were checked before the holds (botGuard).
+    // `winding`: reduce-only, and why - before a planned pause, and over the first minutes of one nobody saw coming
+    // (bots.ts WIND_DOWN_MS): only the side that takes off what it holds is quoted, then the pause pulls everything.
+    let winding: string | null = null;
+    const wide = s.maxSpreadBps !== null && spreadBps(q) > s.maxSpreadBps;
+    if (this.unwinding(a, m, 'spread', wide, mk, now)) winding = `Reduce only: the spread (${spreadBps(q).toFixed(1)} bp) is wider than your ${s.maxSpreadBps} bp`;
+    else if (wide) {
       await this.pullResting(a);
       return this.hold(a, `Held: the spread (${spreadBps(q).toFixed(1)} bp) is wider than your ${s.maxSpreadBps} bp.`);
     }
+    // A quiet window: pulled and held; when it ends the hold ends and it quotes again. With quietOnly the windows are
+    // the hours it trades in, and it holds outside all of them.
+    const qw = quietWindowAt(s.quiet, now);
+    if (s.quietOnly ? !qw : qw) {
+      this.setGateNote(a, undefined);
+      await this.pullResting(a);
+      return this.hold(a, s.quietOnly ? `Paused: outside your trading hours (${(s.quiet ?? []).map(quietWords).join(', ')}).` : `Paused: quiet window ${quietWords(qw!)}.`);
+    }
+    // The news gate: held around each timed release of its level (the host's calendar). No calendar here: it stays open.
+    if (s.news) {
+      const events = this.host.events?.() ?? null;
+      if (events === null) await this.noteOnce(a, 'newsnone', 'News gate: no economic calendar on this host, so it stays open.');
+      else {
+        const ev = newsAt(s.news, events, now);
+        if (ev) {
+          this.setGateNote(a, undefined);
+          await this.pullResting(a);
+          return this.hold(a, `Paused: ${ev.short} at ${new Date(ev.time).toISOString().slice(11, 16)} UTC (news gate).`, 'Paused: news gate');
+        }
+      }
+    }
+    const ahead = pauseAhead(s, this.host.events?.() ?? null, now);
+    if (ahead) winding ??= `Reduce only: it pauses at ${new Date(ahead.at).toISOString().slice(11, 16)} UTC (${ahead.why})`;
+    // The patient-taker gate: closed while what PATIENT_TAKER_ACCOUNT took here over its window is under minUsd.
+    let shrink = 1;
+    let gateNote: string | undefined;
+    if (s.flowGate) {
+      const g = s.flowGate;
+      const took = this.flowTook(s.symbol, g.windowMs, now);
+      if (took === null) {
+        gateNote = `Patient-taker gate open while it watches its first ${windowWords(g.windowMs)}`;
+        await this.noteOnce(a, 'flowfresh', `Patient-taker gate: watching this market from now; it stays open until it has ${windowWords(g.windowMs)} of history.`);
+      } else if (took < g.minUsd) {
+        const why = `the patient taker traded ${usdWords(took)} here in the last ${windowWords(g.windowMs)} (under your ${usdWords(g.minUsd)})`;
+        if (g.action === 'pause') {
+          if (!this.unwinding(a, m, 'flow', true, mk, now)) {
+            this.setGateNote(a, undefined);
+            await this.pullResting(a);
+            return this.hold(a, `Paused: ${why}.`, 'Paused: the patient taker traded');
+          }
+          winding ??= `Reduce only: ${why}`;
+        } else {
+          shrink = g.shrink;
+          gateNote = `Quoting smaller, ${usdWords(s.orderUsd * shrink)} a side: ${why}`;
+        }
+      } else this.unwinding(a, m, 'flow', false, mk, now);
+    }
+    this.setGateNote(a, winding ?? gateNote);
+    // Shrunk or back to full size: what rests goes, and is placed again at the new size.
+    const shrunk = shrink < 1;
+    if (Boolean(a.k.mshrunk) !== shrunk) {
+      a.k.mshrunk = shrunk;
+      this.dirty.add(a.id);
+      const resting = this.live(a).filter((c) => c.tif !== 'ioc' && !c.cancelling);
+      if (resting.length) await this.cancelChildren(a, m, resting);
+    }
+    // The size quoted (the spec stays as signed); mmQuotes keeps each quote at SoDEX's minimum at least.
+    const sz = shrunk ? { ...s, orderUsd: s.orderUsd * shrink } : s;
     const inv = bookInventory(a.book!);
     const tick = Number(m.tickSize);
+    // Spot: the ask quotes only what it bought itself (never short): with nothing held there is no ask.
+    const spotOnly = isSpotSpec(s);
+    const quotable = (x: { side: Side }) => (!spotOnly || x.side === 'buy' || inv >= Number(m.stepSize) - 1e-12)
+      && (winding === null || (x.side === 'buy' ? inv < 0 : inv > 0));
     // The Binance-led maker: no fair price (no feed here, or it went quiet), no quotes.
     const fair = s.ref ? this.fairFor(s.symbol, q, now) : null;
     if (s.ref && fair === null) {
+      // A short gap (a still Binance book between confirms, a blip): what rests stays, nothing new is placed.
+      if (now - (this.fairAt.get(s.symbol) ?? -Infinity) < REF_GRACE_MS) return;
       await this.pullResting(a);
-      return this.hold(a, this.host.reference ? 'Held: waiting for the Binance price (it quotes only with a fresh one).' : 'Held: the Binance-led maker runs on the ValueDesk executor only.');
+      // No price at all for longer than the grace: the oracle feed is stale (a still market is confirmed, not this).
+      const r = this.host.reference?.quote(s.symbol) ?? null;
+      const age = r ? Math.round((now - r.at) / 1000) : null;
+      return this.hold(a, this.host.reference ? `Held: the oracle feed is stale${age !== null ? ` (no fresh price for ${age} s)` : ' (no price yet)'}; it quotes again once one comes.` : 'Held: the oracle maker runs on the ValueDesk executor only.');
     }
     // The move guard: the mid's move over the last 2 s, in ticks; the side it moves toward waits where it would add.
     const ago = (s.moveGuard ?? 0) > 0 ? this.market.priceAgo(s.symbol, 'mid', 2_000) : null;
     const moved = ago ? (mid(q) - ago) / tick : 0;
     const movesInto = (side: Side) => (s.moveGuard ?? 0) > 0 && (side === 'sell' ? moved >= s.moveGuard! : moved <= -s.moveGuard!) && (side === 'buy' ? inv >= 0 : inv <= 0);
-    const want = mmQuotes(s, q, m, inv, mk, s.noFair ? null : fair).filter((x) => !movesInto(x.side));
+    const want = mmQuotes(sz, q, m, inv, mk, s.noFair ? null : fair).filter((x) => quotable(x) && !movesInto(x.side));
     // A ladder's front line: where a quote may stand at most (the touch, the skew and the edge as they are now, with no
     // step back). A ladder quote the touch came to is kept up to it - near the front of that queue is where its fills
     // are the bounce (a level that holds), not the sweep - and only one past it is pulled.
-    const front = (s.levels ?? 1) > 1 ? mmQuotes({ ...s, offsetTicks: Math.min(0, s.offsetTicks), queueGuard: 0 }, q, m, inv, mk, s.noFair ? null : fair) : want;
+    const front = (s.levels ?? 1) > 1 ? mmQuotes({ ...sz, offsetTicks: Math.min(0, s.offsetTicks), queueGuard: 0 }, q, m, inv, mk, s.noFair ? null : fair).filter(quotable) : want;
     // What it would quote without the guards: a side missing only because of a guard is pulled no sooner than half
     // a second after it went out, and quoted again no sooner than minRepriceMs after (no cancel storm on a queue or a
     // price that flickers around the line).
-    const unguarded = (s.queueGuard ?? 0) > 0 || (s.moveGuard ?? 0) > 0 ? mmQuotes({ ...s, queueGuard: 0 }, q, m, inv, mk, s.noFair ? null : fair) : want;
+    const unguarded = (s.queueGuard ?? 0) > 0 || (s.moveGuard ?? 0) > 0 ? mmQuotes({ ...sz, queueGuard: 0 }, q, m, inv, mk, s.noFair ? null : fair).filter(quotable) : want;
     const guardedAt = { ...((a.k.mguard as Record<string, number> | undefined) ?? {}) };
     const levels = Math.max(1, s.levels ?? 1);
     const live = this.live(a);
-    const send: Array<{ side: Side; price: number; quantity: number; tif: ChildTif; tag: string }> = [];
+    const send: Array<{ side: Side; price: number; quantity: number; tif: ChildTif; tag: string; reduceOnly?: boolean }> = [];
     const pull: ChildOrder[] = [];
     for (const side of ['buy', 'sell'] as const) {
       const w = want.find((x) => x.side === side);
@@ -1741,10 +3093,30 @@ export class AlgoRuntime {
         continue;
       }
       if (!standing.length && !mine.length && (guardedAt[side] ?? 0) + s.minRepriceMs > now) continue;
+      // The volatility gate (stillBps) closed: what rests on the side that adds is pulled at once, not left until its
+      // rest time ends (audit 2026-11-09: "pauses the moment the price moves fast").
+      const addsHere = side === 'buy' ? inv >= 0 : inv <= 0;
+      if (addsHere && fair !== null && (s.stillBps ?? 0) > 0) {
+        const path = this.refPath(s.symbol, s.stillMs ?? 60_000, now);
+        const limit = this.calmLimit(s.symbol, s.stillBps!, s.stillMs ?? 60_000, now);
+        if (path === null || path >= limit) {
+          pull.push(...standing.filter((c) => c.state === 'open' && c.tif !== 'ioc'));
+          const win = Math.round((s.stillMs ?? 60_000) / 1000);
+          const text = path === null
+            ? `Waiting for a calm market: it reads the oracle for ${win} s first.`
+            : `Waiting for a calm market: the oracle moved ${path.toFixed(1)} bp in the last ${win} s (limit ${limit.toFixed(1)} bp${limit > s.stillBps! ? `, this market's usual minute; yours is ${s.stillBps} bp` : ''}).`;
+          a.k.calm = text;
+          this.dirty.add(a.id);
+          if (!hadCalm) void this.saidOnce(a, 'calm', 'info', text);
+          continue;
+        }
+      }
       // How many quotes this side may have resting: one, or up to the ladder - never more than the cap could take
-      // (the adding side) or than it holds (the unwinding side) if all of them filled.
+      // (the adding side) or than it holds (the unwinding side) if all of them filled. Counted at each quote's real
+      // size (SoDEX's minimum where that is above the order size), not the order size it was set to.
       const adds = side === 'buy' ? inv >= 0 : inv <= 0;
-      const room = adds ? Math.floor((s.maxInventoryUsd - Math.abs(inv) * mk) / s.orderUsd + 1e-9) : Math.ceil((Math.abs(inv) * mk) / s.orderUsd - 1e-9);
+      const each = botQuoteUsd(sz.orderUsd, m, w.price);
+      const room = adds ? Math.floor((s.maxInventoryUsd - Math.abs(inv) * mk) / each + 1e-9) : Math.ceil((Math.abs(inv) * mk) / each - 1e-9);
       const allowed = Math.max(1, Math.min(levels, room));
       const kept: ChildOrder[] = [];
       for (const c of [...standing].sort((x, y) => (side === 'buy' ? y.price - x.price : x.price - y.price))) {
@@ -1775,15 +3147,26 @@ export class AlgoRuntime {
       }
       // More than it may have: the farthest go.
       while (kept.length > allowed) pull.push(kept.pop()!);
+      // The adding side never rests more than is left to the cap (owner 2026-11-08): what rests past it (the holding
+      // grew since they went out) is pulled from the farthest, and placed again smaller on a later step.
+      const capLeftUsd = adds ? Math.max(0, s.maxInventoryUsd - Math.abs(inv) * mk) : Infinity;
+      if (adds) {
+        const usdOf = (c: ChildOrder) => Math.max(0, c.quantity - c.filled) * c.price;
+        while (kept.length && kept.reduce((t, c) => t + usdOf(c), 0) > capLeftUsd + 1e-9) pull.push(kept.pop()!);
+      }
       // A cancel not confirmed yet - sent before or now - still counts (it may still fill); and one quote at the price wanted is enough.
       const cancelling = mine.length - kept.length;
       if (kept.length + cancelling >= allowed || kept.some((c) => Math.abs(c.price - w.price) < tick / 2)) continue;
       // A side SoDEX refused waits (3 s, doubling to a minute) instead of going out again every step.
       if (Number((a.k.mretry as Record<string, number> | undefined)?.[side] ?? 0) > now) continue;
-      // The unwinding side's new quote: what is left to unwind after the ones already resting.
+      // The unwinding side's new quote: what is left to unwind after the ones already resting - never raised past it
+      // (reduce-only, with the resting ones it never adds up to more than it holds); under SoDEX's minimum it waits.
       const restingQty = kept.reduce((x, c) => x + Math.max(0, c.quantity - c.filled), 0);
-      const qty = adds ? w.quantity : Math.min(w.quantity, Math.max(minChildQty(m, w.price), floorStep(Math.abs(inv) - restingQty, m)));
-      if (!adds && restingQty >= Math.abs(inv) - 1e-12) continue;
+      // The adding side: what is left to the cap after the quotes resting there, as close to it as the lot allows.
+      const keptUsd = kept.reduce((x, c) => x + Math.max(0, c.quantity - c.filled) * c.price, 0);
+      const qty = adds ? Math.min(w.quantity, floorStep(Math.max(0, capLeftUsd - keptUsd) / w.price, m)) : Math.min(w.quantity, floorStep(Math.abs(inv) - restingQty, m));
+      if (adds && qty < minChildQty(m, w.price) - 1e-12) continue;
+      if (!adds && (restingQty >= Math.abs(inv) - 1e-12 || qty < minChildQty(m, w.price) - 1e-12)) continue;
       // Pickier to send than to keep (the adding side): far enough from fair for the time an order takes to land, and not while the reference runs at it.
       if (fair !== null && adds) {
         const away = ((side === 'buy' ? fair - w.price : w.price - fair) / fair) * 10_000;
@@ -1795,33 +3178,83 @@ export class AlgoRuntime {
         if (s.pauseAfter && now - (this.takerAt.get(`${s.symbol}:${s.pauseAfter}`) ?? -Infinity) < (s.pauseMs ?? 0)) continue;
         if ((s.stillBps ?? 0) > 0) {
           const path = this.refPath(s.symbol, s.stillMs ?? 60_000, now);
-          if (path === null || path >= s.stillBps!) continue;
+          if (path === null || path >= this.calmLimit(s.symbol, s.stillBps!, s.stillMs ?? 60_000, now)) continue;
         }
       }
-      send.push({ side, price: w.price, quantity: qty, tif: 'gtx', tag: side === 'buy' ? 'bid' : 'ask' });
+      send.push({ side, price: w.price, quantity: qty, tif: s.postOnly === false ? 'gtc' : 'gtx', tag: side === 'buy' ? 'bid' : 'ask', ...(adds ? {} : { reduceOnly: true }) });
     }
     a.k.mguard = guardedAt;
     if (pull.length) await this.cancelChildren(a, m, pull);
     if (!send.length || this.stopped(a)) return;
     const sent = await this.send(a, m, send);
+    // Refused in the answer: backs off now. A refusal later on the socket backs off in onOrderUpdate, and a quote
+    // SoDEX took (it rests, or filled) starts the doubling over there.
+    for (const c of sent) if (c.state === 'done' && c.filled <= 1e-12) this.mmBackOff(a, c.side);
+  }
+
+  /**
+   * A volume maker side SoDEX refused waits before it goes out again: half a second first (most refusals are post-only
+   * ones - the touch moved under the quote - and the next step prices from the fresh book); a refusal that repeats (a
+   * 429) doubles to a minute. The same whether the refusal came in the answer or later on the socket.
+   */
+  private mmBackOff(a: AlgoRecord, side: Side): void {
     const back = { ...((a.k.mback as Record<string, number> | undefined) ?? {}) };
     const at = { ...((a.k.mretry as Record<string, number> | undefined) ?? {}) };
-    for (const c of sent) {
-      if (c.state === 'done' && c.filled <= 1e-12) {
-        // Half a second first: most refusals are post-only ones (the touch moved under the quote), and the next step
-        // prices from the fresh book; a refusal that repeats (a 429) still doubles to a minute.
-        back[c.side] = Math.min(60_000, (back[c.side] ?? MM_RETRY_MS / 2) * 2);
-        at[c.side] = Date.now() + back[c.side]!;
-      } else delete back[c.side];
-    }
+    back[side] = Math.min(60_000, (back[side] ?? MM_RETRY_MS / 2) * 2);
+    at[side] = Date.now() + back[side]!;
     a.k.mback = back;
     a.k.mretry = at;
+    this.dirty.add(a.id);
+  }
+
+  /**
+   * USD the patient taker took on `symbol` over the last `windowMs`, or null while it has watched the market for less
+   * than that (the gate stays open then: a fresh bot is not paused for lack of history). Starts watching on the first call.
+   */
+  private flowTook(symbol: string, windowMs: number, now: number): number | null {
+    let f = this.flow.get(symbol);
+    if (!f) {
+      f = { since: now, b: [] };
+      this.flow.set(symbol, f);
+    }
+    if (now - f.since < windowMs) return null;
+    let sum = 0;
+    for (let i = f.b.length - 1; i >= 0 && f.b[i]![0] > now - windowMs; i--) sum += f.b[i]![1];
+    return sum;
+  }
+
+  /**
+   * A gate that closes without warning: true while the bot is still reduce-only (what it holds can be quoted, and the
+   * gate closed under WIND_DOWN_MS ago), false once it is off the book - or the gate is open, which starts this over.
+   */
+  private unwinding(a: AlgoRecord, m: MarketInfo, gate: string, closed: boolean, mk: number, now: number): boolean {
+    const since = (a.k.gateAt as Record<string, number> | undefined) ?? {};
+    if (!closed) {
+      if (since[gate] === undefined) return false;
+      const { [gate]: _open, ...rest } = since;
+      a.k.gateAt = rest;
+      this.dirty.add(a.id);
+      return false;
+    }
+    if (since[gate] === undefined) {
+      a.k.gateAt = { ...since, [gate]: now };
+      this.dirty.add(a.id);
+    }
+    const held = floorStep(Math.abs(bookInventory(a.book!)), m);
+    return held >= minChildQty(m, mk) - 1e-12 && now - (since[gate] ?? now) < WIND_DOWN_MS;
+  }
+
+  /** A volume maker's gate line in its working text (view): set, changed or cleared. */
+  private setGateNote(a: AlgoRecord, text: string | undefined): void {
+    if (a.k.mgate === text) return;
+    if (text === undefined) delete a.k.mgate;
+    else a.k.mgate = text;
+    this.dirty.add(a.id);
   }
 
   /** Grid: every level with a side rests there post-only; a fill moves the gap (onChildDone, bots.ts gridAfterFill). */
   private async stepGrid(a: AlgoRecord, m: MarketInfo, q: Quote, mk: number, now: number): Promise<void> {
     const s = a.spec as Extract<AlgoSpec, { kind: 'grid' }>;
-    if (await this.botLimitsHit(a, mk, now)) return;
     const prices = a.k.gp as number[];
     const sides = a.k.gs as GridSide[];
     if ((mk < s.low || mk > s.high) && s.outOfRange === 'stop') {
@@ -1849,12 +3282,17 @@ export class AlgoRuntime {
       const p = prices[i]!;
       // Post-only: a level the price is at or through waits until it would rest (SoDEX would refuse it).
       if (want === 'buy' ? p >= q.ask : p <= q.bid) continue;
-      send.push({ side: want, price: p, quantity: gridQty(s.orderUsd, p, m), tif: 'gtx', tag: `grid ${i + 1}/${n}` });
+      // Its size: a level's own (what is left of it after a partial fill, or a counterpart for what filled), else the grid's.
+      const qty = this.gridLevelQty(a, i, p, m);
+      if (qty < minChildQty(m, p) - 1e-12) continue;
+      send.push({ side: want, price: p, quantity: qty, tif: (a.spec as { postOnly?: false }).postOnly === false ? 'gtc' : 'gtx', tag: `grid ${i + 1}/${n}` });
     }
     if (pull.length) await this.cancelChildren(a, m, pull);
-    // One signed batch a step, at most 50 orders (the rest the next step).
+    // One signed batch a step, at most GRID_BATCH orders (the rest the next steps): SoDEX's order rate is 20 a second
+    // per account and the executor admits 90% of it (sodex.ts AccountRate), a batch over that is refused whole every
+    // time - live 2026-11-12, a 20- and a 40-level grid never placed a level until the batch was cut.
     if (!send.length || this.stopped(a)) return;
-    const sent = await this.send(a, m, send.slice(0, 50));
+    const sent = await this.send(a, m, send.slice(0, GRID_BATCH));
     // A level SoDEX refused in its answer waits before it goes out again - 3 s, doubling to a minute while it keeps
     // being refused - so one level it will not take never runs the whole grid into its refusal limit.
     const back = { ...((a.k.gback as Record<string, number> | undefined) ?? {}) };
@@ -1869,6 +3307,47 @@ export class AlgoRuntime {
     }
     a.k.gback = back;
     a.k.gretry = at;
+  }
+
+  /** What a grid level rests now: its own size where a fill set one (k.gz), else the grid's order size at its price. */
+  private gridLevelQty(a: AlgoRecord, i: number, price: number, m: MarketInfo): number {
+    const gz = a.k.gz as number[] | undefined;
+    const own = gz?.[i];
+    return typeof own === 'number' ? floorStep(own, m) : gridQty((a.spec as Extract<AlgoSpec, { kind: 'grid' }>).orderUsd, price, m);
+  }
+
+  /**
+   * A grid level's child is over having filled `filled` of it on `side`: that much moves to the level beyond (a buy
+   * filled at i puts a sell at i+1, a sell at i a buy at i-1), what it did not fill stays on its level. Filled whole,
+   * this is bots.ts gridAfterFill (the level becomes the gap). Cut short after a partial fill (a pause, a re-size, a
+   * refusal), its counterpart is placed for the part that filled - before, that part was never sold back.
+   */
+  private gridFilled(a: AlgoRecord, i: number, side: Side, placed: number, filled: number): void {
+    const sides = [...(a.k.gs as GridSide[])];
+    const prices = a.k.gp as number[] | undefined;
+    const m = this.markets.get(a.spec.symbol);
+    if (!prices || !m) return;
+    const gz = ((a.k.gz as number[] | undefined) ?? sides.map((x, k) => (x ? gridQty((a.spec as Extract<AlgoSpec, { kind: 'grid' }>).orderUsd, prices[k]!, m) : 0))).slice();
+    // What the level is to rest is its own size (a counterpart may have been added while this child rested), not only
+    // what this child was placed for.
+    const left = floorStep(Math.max(0, (gz[i] ?? placed) - filled), m);
+    // Under SoDEX's minimum what is left cannot rest: the level is done (the gap), as when it filled whole.
+    if (left < minChildQty(m, prices[i]!) - 1e-12) {
+      sides[i] = null;
+      gz[i] = 0;
+    } else gz[i] = left;
+    const j = side === 'buy' ? i + 1 : i - 1;
+    const other: Side = side === 'buy' ? 'sell' : 'buy';
+    if (j >= 0 && j < sides.length) {
+      if (sides[j] === other) gz[j] = (gz[j] ?? 0) + filled;
+      else if (sides[j] === null) {
+        sides[j] = other;
+        gz[j] = filled;
+      }
+    }
+    a.k.gs = sides;
+    a.k.gz = gz;
+    this.dirty.add(a.id);
   }
 
   private atOwnTouch(side: Side, price: number, q: Quote): boolean {
@@ -2764,47 +4243,129 @@ export class AlgoRuntime {
   private async send(a: AlgoRecord, m: MarketInfo, list: Array<{ side: Side; price: number; quantity: number; tif: ChildTif; tag: string; reduceOnly?: boolean }>, commit?: () => void): Promise<ChildOrder[]> {
     const s = a.spec;
     if (this.stopped(a)) return [];
+    // Spot (2026-11-19): a sell never offers more than the bot bought itself and still holds (spotSellRoom) - every kind,
+    // every caller (a quote, a grid level, a close). What would pass it is cut down, or left out under SoDEX's minimum.
+    if (isSpotSpec(s) && list.some((x) => x.side === 'sell')) {
+      let room = this.spotSellRoom(a, m);
+      const kept: typeof list = [];
+      for (const x of list) {
+        if (x.side !== 'sell') {
+          kept.push(x);
+          continue;
+        }
+        const q = floorStep(Math.min(x.quantity, room), m);
+        if (!(q > 0) || q < minChildQty(m, x.price) - 1e-12) continue;
+        kept.push(q < x.quantity - 1e-12 ? { ...x, quantity: q } : x);
+        room -= q;
+      }
+      list = kept;
+      if (!list.length) return [];
+    }
     const sink = s.paper ? null : this.host.sinkFor(a);
     if (!s.paper && !sink) {
       await this.hold(a, 'The trading key for this algo is not available here.');
       return [];
     }
+    // A bot under a margin or limit wait (refusal handling): what adds waits, what reduces goes out.
+    if (s.bot && !s.paper) {
+      const until = Math.max(Number(a.k.marginUntil ?? 0), Number(a.k.limitUntil ?? 0));
+      if (until > Date.now()) {
+        list = list.filter((x) => x.reduceOnly ?? s.reduceOnly);
+        if (!list.length) return [];
+      }
+    }
+    const opening = list.some((x) => !(x.reduceOnly ?? s.reduceOnly));
+    // SoDEX in maintenance (it began during this step): nothing goes into its 503s, a close neither.
+    const venue = s.paper ? null : this.host.venue?.() ?? null;
+    if (venue) {
+      this.venueHeldIds.add(a.id);
+      await this.hold(a, `Held: ${venue.reason}`);
+      return [];
+    }
     const brake = s.paper ? null : this.host.brake?.(a) ?? null;
-    if (brake) {
+    // A bot's close is reduce-only: it only makes a position smaller, as an exit does, so the brake lets it through.
+    if (brake && (opening || !(s.bot && a.k.closing))) {
       await this.hold(a, `Held: ${brake}`);
       return [];
     }
-    const opening = list.some((x) => !(x.reduceOnly ?? s.reduceOnly));
+    // The trading key runs out soon: nothing that opens goes out (a close still does, until it expires).
+    if (opening && s.bot && this.keyExpiring(a, Date.now()) !== null) {
+      await this.hold(a, 'Held: the trading key expires soon. Renew it to go on.');
+      return [];
+    }
     // The region's leverage ceiling (EEA 2x): on the leverage set, and on the gross exposure an opening child may reach.
-    const ceiling = !s.paper ? (this.host.policyFor?.(a)?.maxLeverage ?? null) : null;
+    // Bots: no region ceiling, only the market's maximum (owner 2026-11-08). Algo orders keep their region's.
+    const ceiling = !s.paper && !s.bot ? (this.host.policyFor?.(a)?.maxLeverage ?? null) : null;
     const leverage = ceiling !== null ? Math.min(s.leverage ?? ceiling, ceiling) : s.leverage;
     const lev = leverage !== null ? Math.min(leverage, m.maxLeverage) : null;
     const want = lev !== null ? `${lev}|${s.marginMode ?? 'cross'}` : null;
     // Per algo: each sets its leverage and margin mode at its first opening child. Shared by the wallet's algos on the
     // market, one algo trusted what an earlier one set although the follower may have changed it since (the same
     // live run as the copier's: an isolated position opened on cross, 2026-10-30).
+    // A refused leverage change waits before it is asked again (research 2026-11-09: it was re-sent every step).
+    if (sink && opening && lev !== null && s.bot && this.leverageSet.get(`${a.id}|${m.name}`) !== want && Number(a.k.levRetryAt ?? 0) > Date.now()) {
+      await this.hold(a, `Held: SoDEX did not set ${lev}x on ${m.name} yet; trying again at ${utcWords(Number(a.k.levRetryAt))}.`);
+      return [];
+    }
     if (sink && opening && lev !== null && this.leverageSet.get(`${a.id}|${m.name}`) !== want) {
       this.leverageSet.set(`${a.id}|${m.name}`, want!);
-      await sink.setLeverage(a, m, lev, s.marginMode ?? 'cross').catch((e) => {
-        // Not set: the next opening child asks again.
-        this.leverageSet.delete(`${a.id}|${m.name}`);
-        this.event(a, 'error', `Leverage not set: ${e instanceof Error ? e.message : String(e)}`);
-      });
+      const refused = await sink.setLeverage(a, m, lev, s.marginMode ?? 'cross').then(
+        async () => {
+          delete a.k.levBack;
+          delete a.k.levRetryAt;
+          if (s.bot) await this.event(a, 'info', `Check passed: leverage ${lev}x ${s.marginMode ?? 'cross'} set on ${m.name}.`);
+          return null;
+        },
+        async (e: unknown) => {
+          // Not set: an opening child asks again after a wait (a minute, doubling to 15).
+          this.leverageSet.delete(`${a.id}|${m.name}`);
+          const back = Math.min(15 * 60_000, Number(a.k.levBack ?? LEVERAGE_RETRY_MS / 2) * 2);
+          a.k.levBack = back;
+          a.k.levRetryAt = Date.now() + back;
+          const why = e instanceof Error ? e.message : String(e);
+          if (s.bot) {
+            // Asked again after the wait: an info line in plain words, the exchange's text in our log.
+            this.host.log.warn('bot: leverage not set', { algo: a.id, symbol: m.name, error: why });
+            await this.event(a, 'info', `Leverage not set yet (${refusalWords(refusalKind(why))}); asked again in ${Math.round(back / 60_000)} min.`);
+          } else await this.event(a, 'error', `Leverage not set: ${why}`);
+          return why;
+        },
+      );
+      // A bot does not trade at a leverage it did not set (the account's own, up to 20x, is not what the trader signed):
+      // what opens waits, and the next step asks again.
+      if (refused !== null && s.bot) {
+        await this.hold(a, `Held: SoDEX did not set ${lev}x ${s.marginMode ?? 'cross'} on ${m.name} (${refused}); nothing opens until it does. Trying again.`);
+        return [];
+      }
     }
     if (opening && ceiling !== null) {
       const acct = await this.accountOf(a);
       const room = acct ? acct.equity * ceiling - acct.gross : null;
-      const notional = list.reduce((x, c) => x + (c.reduceOnly ?? s.reduceOnly ? 0 : c.quantity * c.price), 0);
-      if (room === null || notional > room) {
-        // One child is cut down to fit; a batch (a ladder, a wave) waits until it fits whole.
-        const one = list.length === 1 ? list[0]! : null;
-        const fit = one && room !== null && room > 0 ? floorStep(room / one.price, m) : 0;
-        if (!one || fit < minChildQty(m, one.price)) {
-          await this.hold(a, room === null ? 'Held: your account could not be read for the leverage cap of your region.' : `Held: the ${ceiling}x leverage cap for your region is reached.`);
-          return [];
+      // Each side on its own: a volume maker's bid and ask are not both filled into the same exposure (one fills, the
+      // other is then the side that unwinds), so the larger side is what the exposure may grow by.
+      const fits: typeof list = [];
+      let cut = false;
+      for (const side of ['buy', 'sell'] as const) {
+        const mine = list.filter((c) => c.side === side);
+        const notional = mine.reduce((x, c) => x + (c.reduceOnly ?? s.reduceOnly ? 0 : c.quantity * c.price), 0);
+        if (!mine.length || notional <= 0 || (room !== null && notional <= room)) {
+          fits.push(...mine);
+          continue;
         }
-        list = [{ ...one, quantity: fit }];
+        // One opening child of the side is cut down to fit; several (a ladder, a wave) wait until they fit whole.
+        const open = mine.filter((c) => !(c.reduceOnly ?? s.reduceOnly));
+        const one = open.length === 1 ? open[0]! : null;
+        const fit = one && room !== null && room > 0 ? floorStep(room / one.price, m) : 0;
+        fits.push(...mine.filter((c) => c.reduceOnly ?? s.reduceOnly));
+        if (one && fit >= minChildQty(m, one.price)) fits.push({ ...one, quantity: fit });
+        else cut = true;
       }
+      if (!fits.some((x) => !(x.reduceOnly ?? s.reduceOnly)) && cut) {
+        await this.hold(a, room === null ? 'Held: your account could not be read for the leverage cap of your region.' : `Held: the ${ceiling}x leverage cap for your region is reached.`);
+        if (!fits.length) return [];
+      }
+      list = fits;
+      if (!list.length) return [];
     }
     if (opening) {
       const fit = await this.fitLimits(a, m, list, leverage);
@@ -2813,13 +4374,16 @@ export class AlgoRuntime {
     }
     if (this.stopped(a)) return [];
     if (opening && ceiling !== null) {
-      // Counted at once, so the next child before the next read does not overshoot.
+      // Counted at once, so the next child before the next read does not overshoot: the larger side (see above).
       const row = this.accounts.get(a.owner);
-      if (row) row.gross += list.reduce((x, c) => x + (c.reduceOnly ?? s.reduceOnly ? 0 : c.quantity * c.price), 0);
+      const sideUsd = (side: Side) => list.reduce((x, c) => x + (c.side !== side || (c.reduceOnly ?? s.reduceOnly) ? 0 : c.quantity * c.price), 0);
+      if (row) row.gross += Math.max(sideUsd('buy'), sideUsd('sell'));
     }
     const now = Date.now();
     const children: ChildOrder[] = [];
     const reqs: ChildRequest[] = [];
+    // A real bot that shares its market, or found a position there it did not open, unwinds without SoDEX's flag.
+    const plain = !s.paper && !!s.bot && (a.k.plainReduce === true || this.sharesMarket(a));
     for (const x of list) {
       const clOrdID = this.clOrdIdFor(a);
       // On SoDEX's tick, never worse for the trader: a price a trader typed (an iceberg's, a bracket's or a
@@ -2827,8 +4391,9 @@ export class AlgoRuntime {
       const price = Number(dec(onTick(x.price, x.side, m.tickSize)));
       const quantity = Number(dec(x.quantity));
       const c: ChildOrder = { clOrdID, orderId: null, side: x.side, price, quantity, tif: x.tif, reduceOnly: x.reduceOnly ?? s.reduceOnly, filled: 0, value: 0, state: 'sending', placedAt: now, updatedAt: now, cancelling: false, tag: x.tag };
+      if (plain && c.reduceOnly) c.exchReduceOnly = false;
       children.push(c);
-      reqs.push({ clOrdID, side: c.side, price: dec(price), quantity: dec(quantity), tif: c.tif, reduceOnly: c.reduceOnly });
+      reqs.push({ clOrdID, side: c.side, price: dec(price), quantity: dec(quantity), tif: c.tif, reduceOnly: c.exchReduceOnly ?? c.reduceOnly });
       a.children.push(c);
       this.byClOrd.set(clOrdID, a.id);
     }
@@ -2848,7 +4413,7 @@ export class AlgoRuntime {
       return [];
     }
     let results: ChildResult[];
-    if (s.paper) results = this.paperPlace(a, m, children);
+    if (s.paper) results = await this.paperPlace(a, m, children);
     else results = await sink!.place(a, m, reqs);
     let limit: LimitRefusal | null = null;
     for (const c of children) {
@@ -2858,15 +4423,25 @@ export class AlgoRuntime {
       if (r.ok) {
         if (c.state === 'sending') c.state = 'open';
         a.k.consecRejects = 0;
+        if (a.k.failRounds) delete a.k.failRounds;
       } else if (r.outcomeUnknown) {
         if (c.state === 'sending') c.state = 'unknown';
-        await this.event(a, 'error', `No answer from SoDEX for ${c.tag}; checking what happened (never re-sent).`, c);
+        if (r.maintenance) {
+          // Turned away by SoDEX's gateway (its maintenance): most likely never placed, settled soon after SoDEX is back.
+          c.maint = true;
+          await this.event(a, 'info', `SoDEX is in maintenance - ${c.tag} was most likely not placed; it is checked again when SoDEX is back (never re-sent).`, c);
+        }
+        // Handled (it is looked up, never sent twice): a bot's activity says so plainly, not as an error.
+        else await this.event(a, s.bot ? 'info' : 'error', `No answer from SoDEX for ${c.tag} yet; checking what happened (never re-sent).`, c);
       } else {
         c.state = 'done';
         c.cancelling = false;
         a.rejects++;
-        a.k.consecRejects = Number(a.k.consecRejects ?? 0) + 1;
-        await this.event(a, 'error', `SoDEX refused ${c.tag}: ${r.error}`, c);
+        this.lastRefusal.set(a.id, r.error ?? '');
+        this.refusalSeen(a, c, r.error ?? '');
+        if (s.bot) await this.botRefusalEvent(a, c, 'refused', r.error ?? '');
+        else await this.event(a, 'error', `SoDEX refused ${c.tag}: ${r.error}`, c);
+        this.botRefused(a, c, r.error ?? '');
         limit ??= limitRefusal(r.error, m.name);
       }
     }
@@ -2876,11 +4451,18 @@ export class AlgoRuntime {
       const late = children.filter((c) => c.tif !== 'ioc' && c.state !== 'done' && !kept.includes(c.clOrdID));
       const again = children.filter((c) => c.tif !== 'ioc' && !kept.includes(c.clOrdID) && results.some((r) => r.clOrdID === c.clOrdID && (r.ok || r.outcomeUnknown)));
       for (const c of late) c.cancelling = true;
-      if (again.length) await sink!.cancel(a, m, again.map((c) => c.clOrdID)).catch((e) => this.event(a, 'error', `Cancel failed: ${e instanceof Error ? e.message : String(e)}`));
+      if (again.length) {
+        await sink!.cancel(a, m, again.map((c) => c.clOrdID)).catch((e) => {
+          // Not cancelled: they rest on, and are cancelled again (an ended bot's sweep, the next pull) - not left "cancelling".
+          for (const c of late) c.cancelling = false;
+          return this.event(a, 'error', `Cancel failed: ${e instanceof Error ? e.message : String(e)}`);
+        });
+      }
     }
     await this.save(a);
     if (limit) await this.onLimit(a, limit);
-    if (Number(a.k.consecRejects ?? 0) >= MAX_CONSEC_REJECTS) await this.end(a, 'failed', `SoDEX refused ${MAX_CONSEC_REJECTS} orders in a row; stopped. The last reason is in the log.`);
+    // A bot's close has its own refusal count (stepBotClose): refusals while it closes do not end it with the position open.
+    if (Number(a.k.consecRejects ?? 0) >= MAX_CONSEC_REJECTS && !(s.bot && a.k.closing)) await this.tooManyRefusals(a);
     this.host.onChange?.(a.id);
     return children;
   }
@@ -2893,6 +4475,22 @@ export class AlgoRuntime {
    * paper fills' (paper); the open interest the feed's.
    */
   private async fitLimits(a: AlgoRecord, m: MarketInfo, list: Array<{ side: Side; price: number; quantity: number; tif: ChildTif; tag: string; reduceOnly?: boolean }>, leverage: number | null): Promise<typeof list | null> {
+    const s = a.spec;
+    const open = list.filter((c) => !(c.reduceOnly ?? s.reduceOnly));
+    if (new Set(open.map((c) => c.side)).size <= 1) return this.fitSide(a, m, list, leverage);
+    // A two-sided batch (a volume maker's bid and ask): each side against the limits on its own - a sell against a long
+    // only makes it smaller, so a long at its limit still quotes the ask. Checked as one side (the first child's), the
+    // bid held the ask back, or the ask's size was counted as the bid's.
+    const out = list.filter((c) => c.reduceOnly ?? s.reduceOnly);
+    for (const side of ['buy', 'sell'] as const) {
+      const fit = await this.fitSide(a, m, open.filter((c) => c.side === side), leverage);
+      if (fit) out.push(...fit);
+    }
+    return out.length ? out : null;
+  }
+
+  /** fitLimits for children that open on one side (and any reduce-only ones with them). */
+  private async fitSide(a: AlgoRecord, m: MarketInfo, list: Array<{ side: Side; price: number; quantity: number; tif: ChildTif; tag: string; reduceOnly?: boolean }>, leverage: number | null): Promise<typeof list | null> {
     const s = a.spec;
     const open = list.filter((c) => !(c.reduceOnly ?? s.reduceOnly));
     if (!open.length || (!m.marginTiers?.length && !m.openInterestCap && !m.openInterestCapUSD)) return list;
@@ -2981,10 +4579,13 @@ export class AlgoRuntime {
    */
   private async onLimit(a: AlgoRecord, lim: LimitRefusal): Promise<void> {
     if (FINAL_STATUSES.has(a.status)) return;
+    // A bot's close is reduce-only: a limit on what opens is not what refused it, and it is not held for one.
+    if (a.spec.bot && a.k.closing) return;
     const n = Number(a.k.limitHits ?? 0) + 1;
     a.k.limitHits = n;
-    if (n >= LIMIT_MAX_HITS) {
-      await this.end(a, 'failed', `Stopped: ${lim.text} SoDEX refused it ${n} times with nothing filled in between.`);
+    // A bot never ends for a limit (owner 2026-11-08): what adds waits (a minute doubling to 15), what reduces goes on.
+    if (n >= LIMIT_MAX_HITS && !a.spec.bot) {
+      await this.endBot(a, 'failed', `Stopped: ${lim.text} SoDEX refused it ${n} times with nothing filled in between.`);
       return;
     }
     const wait = Math.min(LIMIT_RETRY_MS * 2 ** (n - 1), 15 * 60_000);
@@ -2997,7 +4598,58 @@ export class AlgoRuntime {
     a.k.limitReason = `Held: ${lim.text}${room} Trying again in ${Math.round(wait / 60_000)} min.`;
     this.dirty.add(a.id);
     if (m) await this.limitNotice(a, m, lim.kind, 'held', `SoDEX refused an order: ${lim.text}${room} It tries again in ${Math.round(wait / 60_000)} min.`);
+    if (a.spec.bot) {
+      await this.event(a, 'info', `${lim.text}${room} New orders wait ${Math.round(wait / 60_000)} min; what it holds is still unwound.`);
+      return;
+    }
     await this.hold(a, a.k.limitReason as string);
+  }
+
+  /**
+   * A refusal seen (in the answer or on the socket): only one nothing else handles counts toward MAX_CONSEC_REJECTS
+   * (refusals.ts); a bot's margin refusal makes what adds wait a moment. The full text goes to the host's log only.
+   */
+  private refusalSeen(a: AlgoRecord, c: ChildOrder, text: string): void {
+    const kind = refusalKind(text);
+    // Algo orders count every refusal as before; a bot only what nothing here handles (owner 2026-11-08). Never one of
+    // SoDEX's maintenance, nor anything refused while it is in maintenance (owner 2026-11-11).
+    const maintenance = kind === 'maintenance' || !!this.host.venue?.();
+    if (!maintenance && (!a.spec.bot || countsAsFailure(kind))) a.k.consecRejects = Number(a.k.consecRejects ?? 0) + 1;
+    if (a.spec.bot && kind === 'margin' && !c.reduceOnly) a.k.marginUntil = Date.now() + BOT_MARGIN_WAIT_MS;
+    this.host.log.warn('algo: SoDEX refused a child', { algo: a.id, owner: a.owner, symbol: a.spec.symbol, tag: c.tag, kind, text });
+    this.dirty.add(a.id);
+  }
+
+  /**
+   * MAX_CONSEC_REJECTS refusals in a row that nothing here handles. An algo order ends. A bot waits instead (its
+   * quotes pulled, a minute doubling to 15) and tries again; only after BOT_FAIL_ROUNDS such rounds does it close what
+   * it holds - whatever its On stop says - and stop (owner 2026-11-08: never stop with its position or quotes left).
+   */
+  private async tooManyRefusals(a: AlgoRecord): Promise<void> {
+    // SoDEX in maintenance: no algo ends and no bot closes or stops for what SoDEX answers then.
+    if (this.host.venue?.() || refusalKind(this.lastRefusal.get(a.id)) === 'maintenance') {
+      a.k.consecRejects = 0;
+      this.dirty.add(a.id);
+      return;
+    }
+    if (!a.spec.bot) {
+      await this.endBot(a, 'failed', `SoDEX refused ${MAX_CONSEC_REJECTS} orders in a row; stopped. The last reason is in the log.`);
+      return;
+    }
+    const rounds = Number(a.k.failRounds ?? 0) + 1;
+    a.k.failRounds = rounds;
+    a.k.consecRejects = 0;
+    if (rounds >= BOT_FAIL_ROUNDS) {
+      const reason = `Stopped: SoDEX kept refusing its orders (${rounds} rounds of ${MAX_CONSEC_REJECTS}, with waits between). It closed what it held first.`;
+      this.host.log.error?.('bot: last resort, closing and stopping', { algo: a.id, owner: a.owner, symbol: a.spec.symbol, last: this.lastRefusal.get(a.id) ?? '' });
+      if (!(await this.stopBot(a, 'failed', reason, false, true))) await this.end(a, 'failed', reason);
+      return;
+    }
+    const wait = Math.min(BOT_FAIL_WAIT_MAX_MS, BOT_FAIL_WAIT_MS * 2 ** (rounds - 1));
+    a.k.failUntil = Date.now() + wait;
+    this.dirty.add(a.id);
+    await this.pullResting(a);
+    await this.event(a, 'error', `SoDEX refused ${MAX_CONSEC_REJECTS} orders in a row. It waits ${Math.round(wait / 60_000)} min with its quotes pulled, then goes on (round ${rounds} of ${BOT_FAIL_ROUNDS}; after the last it closes what it holds and stops).`);
   }
 
   private async cancelChildren(a: AlgoRecord, m: MarketInfo, list: ChildOrder[]): Promise<void> {
@@ -3009,22 +4661,62 @@ export class AlgoRuntime {
     }
     this.dirty.add(a.id);
     if (a.spec.paper) {
+      const curve = this.paperCurveOf(a);
+      if (curve && !FINAL_STATUSES.has(a.status)) await sleep(drawLatency(curve, this.paperRnd()));
       for (const c of open) this.paperCancel(c.clOrdID);
       return;
     }
     const sink = this.host.sinkFor(a);
-    if (!sink) return;
-    try {
-      await sink.cancel(a, m, open.map((c) => c.clOrdID));
-    } catch (e) {
+    if (!sink) {
+      // No key here: nothing was cancelled, so nothing is "cancelling" - they still rest, and are cancelled again once
+      // the key is back (a held bot's pulls, an ended bot's sweep). Marked cancelling they were never asked about again.
       for (const c of open) c.cancelling = false;
-      await this.event(a, 'error', `Cancel failed: ${e instanceof Error ? e.message : String(e)}`);
+      const said = this.noSinkSaid.get(a.id) ?? 0;
+      if (Date.now() - said >= 10 * 60_000) {
+        this.noSinkSaid.set(a.id, Date.now());
+        await this.event(a, 'error', `Could not cancel ${open.length} order${open.length === 1 ? '' : 's'}: the trading key for it is not available here. Tried again until they are gone.`);
+      }
+      return;
+    }
+    try {
+      const gone = await sink.cancel(a, m, open.map((c) => c.clOrdID));
+      if (Array.isArray(gone) && gone.length) await this.saidGone(a, open.filter((c) => gone.includes(c.clOrdID)));
+    } catch (e) {
+      const said = e instanceof Error ? e.message : String(e);
+      // Gone already (filled or cancelled, SoDEX's "OrderNotFound"): no failure and no retry. It stays cancelling and is
+      // settled from SoDEX's own record of it at once (settleStale reads its executed size: open orders, then history).
+      if (GONE.test(said)) {
+        await this.saidGone(a, open);
+        return;
+      }
+      for (const c of open) c.cancelling = false;
+      await this.event(a, 'error', `Cancel failed: ${said}`);
     }
   }
 
   /** A live bot with quotes of its own on the book. Not while it closes what it holds: that order only protects, as a stop does (brake.ts). */
   private quotesNeedManaging(a: AlgoRecord): boolean {
     return (a.spec.kind === 'mm' || a.spec.kind === 'grid') && !a.spec.paper && !FINAL_STATUSES.has(a.status) && !a.k.closing;
+  }
+
+  /**
+   * Whether an ended bot has a child to settle or cancel again now: one not cancelling (its cancel never left or
+   * failed), one SoDEX has not told of, or a cancel unconfirmed for long - every HELD_PULL_MS at most.
+   */
+  private sweepDue(a: AlgoRecord, now: number): boolean {
+    if (a.spec.paper || this.busy.has(a.id) || now - (this.heldPullAt.get(a.id) ?? -Infinity) < HELD_PULL_MS) return false;
+    return this.strayLive(a).some((c) => !c.cancelling || c.state === 'unknown' || now - c.updatedAt > STALE_IOC_MS);
+  }
+
+  /** An ended bot's stray children: what SoDEX says of them is booked (settleStale), what still rests is cancelled again. */
+  private async sweepEnded(a: AlgoRecord, now: number): Promise<void> {
+    const m = this.markets.get(a.spec.symbol);
+    if (!m) return;
+    await this.settleStale(a, m, now);
+    const left = this.strayLive(a).filter((c) => !c.cancelling);
+    if (left.length) await this.cancelChildren(a, m, left);
+    if (!this.strayLive(a).length) this.syncWatch();
+    this.dirty.add(a.id);
   }
 
   /** A held step returns before it re-prices, so a held bot's quotes would go stale on the book: they come off, and it quotes again when the hold ends. */
@@ -3073,7 +4765,17 @@ export class AlgoRuntime {
     }
     const before = a.filled;
     const was = c.state;
+    // How late SoDEX's order updates reach us (the Watchdog): a smoothed figure, from the update's own time.
+    const grew = u.filledQty > c.filled + 1e-12;
+    if (a.spec.bot && u.at > 0) {
+      const lag = Math.max(0, Date.now() - u.at);
+      if (lag < 120_000) { const w = this.wdOf(a.id); w.lagMs = w.lagMs === null ? lag : w.lagMs * 0.8 + lag * 0.2; }
+      // Booked by this update (the print had not already): trade to booked.
+      if (grew) this.fillLag(a, Date.now() - u.at);
+    }
     this.applyFill(a, c, u.filledQty, u.filledValue, u.maker);
+    // Its own order moved (a fill, a refusal, a cancel done): the bot acts on it now.
+    if (a.spec.bot) this.stepSoon(a);
     // Something filled: SoDEX's limits let it through, so a refusal before counts no more.
     if (a.filled > before && a.k.limitHits) delete a.k.limitHits;
     // A fill that lands after the algo ended still gets its exits resized.
@@ -3097,17 +4799,34 @@ export class AlgoRuntime {
         void this.event(a, 'error', `SoDEX ${how} ${c.tag} at ${c.price}${u.reason ? `: ${u.reason}` : ''}; it no longer rests (nothing filled).`, c);
       }
       if (c.tif === 'ioc' && c.filled <= 1e-12) a.k.missAt = Date.now();
+      const closing = a.k.closing as BotClosing | undefined;
       if (u.status === 'REJECTED' && was !== 'done') {
         a.rejects++;
-        a.k.consecRejects = Number(a.k.consecRejects ?? 0) + 1;
-        void this.event(a, 'error', `SoDEX rejected ${c.tag}${u.reason ? `: ${u.reason}` : ''}.`, c);
+        this.refusalSeen(a, c, u.reason ?? '');
+        if (a.spec.bot) void this.botRefusalEvent(a, c, 'rejected', u.reason ?? '');
+        else void this.event(a, 'error', `SoDEX rejected ${c.tag}${u.reason ? `: ${u.reason}` : ''}.`, c);
+        if (Number(a.k.consecRejects ?? 0) >= MAX_CONSEC_REJECTS && a.spec.bot && !a.k.closing) void this.tooManyRefusals(a);
         const lim = limitRefusal(u.reason, a.spec.symbol);
         if (lim) void this.onLimit(a, lim);
         // A grid level refused (a post-only the price reached meanwhile) goes out again after a moment, not on the next step.
         if (a.spec.kind === 'grid' && gridLevelOf(c) >= 0) a.k.gretry = { ...((a.k.gretry as Record<string, number> | undefined) ?? {}), [gridLevelOf(c)]: Date.now() + GRID_RETRY_MS };
-      }
+        // A volume maker's quote refused later (on the socket, not in the answer) backs off as one refused in the answer does (stepMm).
+        if (a.spec.kind === 'mm' && (c.tag === 'bid' || c.tag === 'ask')) this.mmBackOff(a, c.side);
+        this.botRefused(a, c, u.reason ?? '');
+      } else if (closing && c.tag.startsWith('close') && c.filled > 1e-12) this.closeTaken(closing);
       this.onChildDone(a, c);
-    } else if (c.state === 'sending' || c.state === 'unknown') c.state = 'open';
+    } else {
+      if (c.state === 'sending' || c.state === 'unknown') c.state = 'open';
+      // SoDEX took the close (it rests, or filled): the position is there, so the refusals so far said nothing about it.
+      const closing = a.k.closing as BotClosing | undefined;
+      if (closing && c.tag.startsWith('close')) this.closeTaken(closing);
+      // SoDEX took a volume maker's quote: its side's next refusal waits half a second again.
+      if (a.spec.kind === 'mm' && (c.tag === 'bid' || c.tag === 'ask') && (a.k.mback as Record<string, number> | undefined)?.[c.side] !== undefined) {
+        const back = { ...(a.k.mback as Record<string, number>) };
+        delete back[c.side];
+        a.k.mback = back;
+      }
+    }
     // A resting child that turns up after its algo ended is cancelled (unless it was left on purpose).
     if (FINAL_STATUSES.has(a.status) && c.state === 'open' && c.tif !== 'ioc' && !c.cancelling && !((a.k.kept as string[] | undefined) ?? []).includes(c.clOrdID)) {
       const m = this.markets.get(a.spec.symbol);
@@ -3144,14 +4863,32 @@ export class AlgoRuntime {
     const isMaker = maker ?? c.tif !== 'ioc';
     if (isMaker) a.makerQty += dq;
     const m = this.markets.get(a.spec.symbol);
-    const rate = (isMaker ? (m?.makerFee ?? (m?.takerFee ?? 0.0004) / 2) : (m?.takerFee ?? 0.0004)) + (this.host.builderRate?.(a) ?? 0);
+    // A resting fill pays the wallet's own maker fee where the host knows its tier (bp), else the market's base rate.
+    // Spot (2026-11-19): the spot market's own fee (its maker/taker, never the wallet's perps tier), and the builder fee
+    // on the sells only - SoDEX charges a builder on spot sells, not buys (apps/server/src/builder/counting.ts).
+    const spotFill = isSpotSpec(a.spec);
+    const tier = isMaker && !spotFill ? (this.host.makerFeeFor?.(a.owner, a.spec.symbol) ?? null) : null;
+    const tradeRate = isMaker ? (tier !== null && Number.isFinite(tier) ? tier / 10_000 : (m?.makerFee ?? (m?.takerFee ?? 0.0004) / 2)) : (m?.takerFee ?? 0.0004);
+    const builderRate = spotFill && c.side === 'buy' ? 0 : (this.host.builderRate?.(a) ?? 0);
+    const rate = tradeRate + builderRate;
     a.fees += dv * rate;
+    if (!a.spec.paper) {
+      try { this.host.onFill?.(a, dv, Date.now()); } catch { /* the host's bookkeeping never stops a fill */ }
+    }
     if (a.spec.bot) {
       a.book ??= emptyBook();
-      bookFill(a.book, c.side, dq, dv, isMaker, isMaker ? (m?.makerFee ?? (m?.takerFee ?? 0.0004) / 2) : (m?.takerFee ?? 0.0004), this.host.builderRate?.(a) ?? 0);
+      a.k.lastFillAt = Date.now();
+      bookFill(a.book, c.side, dq, dv, isMaker, tradeRate, builderRate);
+      // A spot buy pays SoDEX's fee in the coin it bought: the wallet receives that much less, so the bot holds that much
+      // less (and never sells it). Booked as coin gone at the fill price - the fee itself is in tradeFees, counted once.
+      if (spotFill && c.side === 'buy' && tradeRate > 0) {
+        const fee = dq * tradeRate;
+        a.book.carryQty = (a.book.carryQty ?? 0) - fee;
+        a.book.carryValue = (a.book.carryValue ?? 0) - fee * (dv / dq);
+      }
     }
     if (a.k.consecRejects) a.k.consecRejects = 0;
-    void this.event(a, 'fill', `Filled ${dec(dq)} @ ${(dv / dq).toPrecision(8).replace(/\.?0+$/, '')}${isMaker ? ' (maker)' : ''}.`, { ...c, quantity: dq, price: dv / dq });
+    void this.event(a, 'fill', `Filled ${dec(dq)} @ ${(dv / dq).toPrecision(8).replace(/\.?0+$/, '')}.`, { ...c, quantity: dq, price: dv / dq }, isMaker);
   }
 
   /* --------------------------------------------------------------- exits ----- */
@@ -3240,6 +4977,7 @@ export class AlgoRuntime {
         } else if (r?.outcomeUnknown) {
           // Asked of SoDEX in settleStale; never sent again blind.
           if (x.state === 'sending') x.state = 'unknown';
+          if (r.maintenance) x.maint = true;
         } else {
           x.state = 'done';
           refused = true;
@@ -3541,9 +5279,9 @@ export class AlgoRuntime {
       const i = gridLevelOf(c);
       const sides = a.k.gs as GridSide[] | undefined;
       if (i < 0 || !sides) return;
-      // Filled whole: the level becomes the gap and the next one over takes the other side. Cut short (a pause, a re-size,
-      // a refusal: onOrderUpdate holds it back a moment) the level keeps its side and goes out again.
-      if (c.filled >= c.quantity - 1e-12 && sides[i] === c.side) a.k.gs = gridAfterFill(sides, i, c.side);
+      // What filled moves to the level beyond, what did not stays (gridFilled). Cut short with nothing filled (a pause, a
+      // re-size, a refusal: onOrderUpdate holds it back a moment) the level keeps its side and goes out again.
+      if (c.filled > 1e-12 && sides[i] === c.side) this.gridFilled(a, i, c.side, c.quantity, c.filled);
       return;
     }
     if (a.spec.kind !== 'iceberg') return;
@@ -3560,8 +5298,50 @@ export class AlgoRuntime {
     }
   }
 
+  /** Wallets SoDEX's account sockets can follow at once (feed.ts accountCapacity): 10 per socket address. */
+  accountCapacity(): number {
+    const f = this.market as { accountCapacity?: number };
+    return typeof f.accountCapacity === 'number' ? f.accountCapacity : 10;
+  }
+
+  /** For the operator's overview (executor /internal/stats): the wallets with live orders the socket follows, and the rest read by REST. */
+  socketWallets(): { followed: number; polled: number } {
+    const follows = this.market.followsOrders?.bind(this.market);
+    const owners = new Set([...this.algos.values()].filter((a) => !a.spec.paper && !FINAL_STATUSES.has(a.status)).map((a) => a.owner));
+    let followed = 0;
+    for (const o of owners) if (!follows || follows(o)) followed++;
+    return { followed, polled: owners.size - followed };
+  }
+
   private onPrint(p: Print): void {
     const taker = p.taker === 'buy' ? p.buyer : p.seller;
+    this.bookOwnPrint(p, taker);
+    // A print naming a wallet the socket does not follow (over SoDEX's 10 wallets per IP on account channels): its orders
+    // are read by REST next, ahead of the queue - its fill is booked within about a second, not when its turn comes
+    // (owner 2026-11-08: 20 live bots per server, whatever the number of wallets).
+    const follows = this.market.followsOrders?.bind(this.market);
+    if (follows) {
+      for (const a of this.algos.values()) {
+        if (a.spec.paper || a.spec.symbol !== p.symbol || FINAL_STATUSES.has(a.status) || follows(a.owner, isSpotSpec(a.spec))) continue;
+        if (p.buyer === a.accountId || p.seller === a.accountId) {
+          this.resync.add(a.id);
+          this.polledAt.delete(a.id);
+        }
+      }
+    }
+    const f = this.flow.get(p.symbol);
+    if (f) {
+      const gated = [...this.algos.values()].some((a) => a.spec.kind === 'mm' && a.spec.flowGate && a.spec.symbol === p.symbol && (a.status === 'running' || a.status === 'waiting'));
+      if (!gated) this.flow.delete(p.symbol);
+      else if (taker === PATIENT_TAKER_ACCOUNT) {
+        const now = Date.now();
+        const sec = Math.floor(now / 1_000) * 1_000;
+        const last = f.b[f.b.length - 1];
+        if (last && last[0] === sec) last[1] += p.qty * p.price;
+        else f.b.push([sec, p.qty * p.price]);
+        while (f.b.length && f.b[0]![0] <= now - FLOW_KEEP_MS) f.b.shift();
+      }
+    }
     for (const a of this.algos.values()) {
       const s = a.spec;
       if (s.kind !== 'mm' || s.pauseAfter !== taker || s.symbol !== p.symbol || a.status !== 'running' || !a.book) continue;
@@ -3579,7 +5359,67 @@ export class AlgoRuntime {
       a.marketValue += p.qty * p.price;
       this.dirty.add(a.id);
     }
+    // A bot's own fill: the other side of the print is who took its quote. Only a bot that runs and had begun by the
+    // print: an ended bot of the same account on the same market (a restart) was credited the new one's fills.
+    if (p.buyer >= 0 && p.seller >= 0) {
+      for (const a of this.algos.values()) {
+        if ((a.spec.kind !== 'mm' && a.spec.kind !== 'grid') || a.spec.paper || a.spec.symbol !== p.symbol || !a.book) continue;
+        if (FINAL_STATUSES.has(a.status) || a.startedAt === null || p.at < a.startedAt) continue;
+        if (taker === a.accountId || (p.buyer !== a.accountId && p.seller !== a.accountId)) continue;
+        this.countTaker(a, taker, p.qty * p.price);
+      }
+    }
     if (this.paper.size) this.paperOnPrint(p);
+  }
+
+  /**
+   * A public print naming a bot's account as the MAKER at the price of exactly one of its resting quotes on that side:
+   * that quote filled, so it is booked now (owner 2026-11-09: the inventory must be SoDEX's at all times). The order
+   * update that follows carries the same cumulative size and adds nothing (applyFill only adds above what is booked).
+   * Without this the bot booked the fill only when the update came - up to seconds later for a wallet read by REST -
+   * and meanwhile re-priced and cancelled a quote that had already filled ("OrderNotFound", KORU). Two of its quotes at
+   * that price and side (never with distinct ladder prices): nothing is guessed, the update books it.
+   */
+  private bookOwnPrint(p: Print, taker: number): void {
+    for (const a of this.algos.values()) {
+      if (!a.spec.bot || a.spec.paper || a.spec.symbol !== p.symbol || FINAL_STATUSES.has(a.status) || a.startedAt === null || p.at < a.startedAt) continue;
+      if (taker === a.accountId || (p.buyer !== a.accountId && p.seller !== a.accountId)) continue;
+      const side: Side = p.buyer === a.accountId ? 'buy' : 'sell';
+      const m = this.markets.get(p.symbol);
+      const tick = m ? Number(m.tickSize) : 0;
+      const near = (c: ChildOrder): boolean => c.side === side && c.tif !== 'ioc' && Math.abs(c.price - p.price) <= tick / 2 + 1e-12;
+      // The print of a fill SoDEX's order update booked first: it is that order's. 2026-11-10 VIP live run: the update
+      // booked a quote's fill, the bot put a new quote at the same price, and the print ~100 ms later was booked on the
+      // new quote too - 7 of 63 fills counted twice ($745 booked, $662 on SoDEX), the inventory off by the same.
+      const prior = a.children.find((c) => near(c) && c.filled - (c.printed ?? 0) > 1e-12 && Date.now() - c.updatedAt < PRINT_MATCH_MS);
+      if (prior) {
+        prior.printed = Math.min(prior.filled, (prior.printed ?? 0) + p.qty);
+        this.dirty.add(a.id);
+        continue;
+      }
+      // A quote placed after the print cannot be what it filled.
+      const at = a.children.filter((c) => LIVE.has(c.state) && near(c) && c.filled < c.quantity - 1e-12 && c.placedAt <= p.at);
+      if (at.length !== 1) continue;
+      const c = at[0]!;
+      const cum = Math.min(c.quantity, c.filled + p.qty);
+      const was = c.filled;
+      this.applyFill(a, c, cum, c.value + (cum - c.filled) * p.price, true);
+      c.printed = (c.printed ?? 0) + (c.filled - was);
+      if (p.at > 0) this.fillLag(a, Date.now() - p.at);
+      // Filled in full by the prints: never cancelled (it is gone); its update or the order read settles it.
+      if (cum >= c.quantity - 1e-12) c.cancelling = true;
+      this.dirty.add(a.id);
+    }
+  }
+
+  /** BotBook.takers: one fill's USD to the taker that took it. */
+  private countTaker(a: AlgoRecord, taker: number, usd: number): void {
+    if (!a.book || !(usd > 0)) return;
+    const t = (a.book.takers ??= { t1002: 0, t23342: 0, other: 0 });
+    if (taker === PATIENT_TAKER_ACCOUNT) t.t1002 += usd;
+    else if (taker === INFORMED_TAKER_ACCOUNT) t.t23342 += usd;
+    else t.other += usd;
+    this.dirty.add(a.id);
   }
 
   /**
@@ -3635,7 +5475,7 @@ export class AlgoRuntime {
       if ((missing.length || missingExits.length) && now - this.lastHistoryAt >= HISTORY_EVERY_MS) {
         this.lastHistoryAt = now;
         // Younger ones are only asked of the history again (it is most likely only behind).
-        const unlisted = missing.filter((c) => c.unlisted && now - c.placedAt >= UNLISTED_CANCEL_MS);
+        const unlisted = missing.filter((c) => c.unlisted && (c.maint || now - c.placedAt >= UNLISTED_CANCEL_MS));
         if (unlisted.length && this.tradesTurn) {
           // This turn reads SoDEX's trades for what the history did not list; the next reads the history again.
           this.tradesTurn = false;
@@ -3738,10 +5578,12 @@ export class AlgoRuntime {
         u.cancelAt = Date.now();
         c.cancelling = true;
         c.updatedAt = u.cancelAt;
-        await this.event(a, 'info', `SoDEX does not list ${c.tag}: cancelled by its id, so it can neither rest nor fill. Nothing is sent in its place until SoDEX's trades agree on what it filled (about ${Math.round(UNLISTED_SETTLE_MS / 60_000)} min).`, c);
+        await this.event(a, 'info', c.maint
+          ? `SoDEX, back from maintenance, does not list ${c.tag}: cancelled by its id to be sure, and taken as not placed once SoDEX's trades agree (about a minute).`
+          : `SoDEX does not list ${c.tag}: cancelled by its id, so it can neither rest nor fill. Nothing is sent in its place until SoDEX's trades agree on what it filled (about ${Math.round(UNLISTED_SETTLE_MS / 60_000)} min).`, c);
         continue;
       }
-      if (now - u.cancelAt < UNLISTED_SETTLE_MS) continue;
+      if (now - u.cancelAt < (c.maint ? MAINT_SETTLE_MS : UNLISTED_SETTLE_MS)) continue;
       if (seen === null || full) {
         // Unread, or a page that may have left fills out: confirms nothing, and breaks the agreement so far.
         delete u.agree;
@@ -3760,7 +5602,8 @@ export class AlgoRuntime {
 
   private async lookupOrders(a: AlgoRecord, symbol: string, history: boolean) {
     if (this.host.lookup) return this.host.lookup(a, symbol, history);
-    const path = `/api/v1/perps/accounts/${a.owner}/orders${history ? '/history' : ''}?symbol=${encodeURIComponent(symbol)}${history ? '&limit=100' : ''}`;
+    // A spot market's orders are on the spot routes (same rows: read 2026-11-19).
+    const path = `/api/v1/${isSpotMarket(symbol) ? 'spot' : 'perps'}/accounts/${a.owner}/orders${history ? '/history' : ''}?symbol=${encodeURIComponent(symbol)}${history ? '&limit=100' : ''}`;
     const data = await this.host.sodex.get<unknown>(path);
     const list = Array.isArray(data) ? data : ((data as { orders?: unknown[] } | null)?.orders ?? []);
     return (list as Array<Record<string, unknown>>)
@@ -3827,6 +5670,7 @@ export class AlgoRuntime {
     const paperPos = a.k.paperPos;
     if (a.spec.paper && typeof paperPos === 'number' && paperPos !== 0) return paperPos;
     try {
+      if (isSpotSpec(a.spec) && symbol === a.spec.symbol) return await this.spotHeld(a);
       if (this.host.position) return await this.host.position(a, symbol);
       const book = await this.loadPositions(a);
       return book ? (book[symbol]?.size ?? 0) : null;
@@ -3834,6 +5678,34 @@ export class AlgoRuntime {
       this.host.log.warn('algo: position read failed', { algo: a.id, error: String(e) });
       return null;
     }
+  }
+
+  /**
+   * A spot bot's holding as SoDEX's spot balances show it (2026-11-19): the coin the wallet holds (total, its own sell
+   * orders included), but never more than the bot's own book - coin the wallet held before the bot, or bought by hand,
+   * is the wallet's, not the bot's (the position check then matches, and only coin GONE from the wallet is booked out).
+   * Practice: its own book. null: not readable.
+   */
+  private async spotHeld(a: AlgoRecord): Promise<number | null> {
+    const inv = Math.max(0, a.book ? bookInventory(a.book) : 0);
+    if (a.spec.paper) return inv;
+    const m = this.markets.get(a.spec.symbol);
+    if (!m) return null;
+    const sodex = this.host.sodex as Partial<Pick<SodexClient, 'spotBalances'>>;
+    if (typeof sodex.spotBalances !== 'function') return null;
+    const coin = (await sodex.spotBalances(a.owner))[m.base]?.total ?? 0;
+    return Math.min(coin, inv);
+  }
+
+  /**
+   * What a spot bot may still offer for sale: what it holds by its own book less every sell of its own that could still
+   * fill (resting, on its way, unanswered or being cancelled), on the market's step. Spot cannot go short, and a spot bot
+   * never sells coin it did not buy itself (the wallet's other coin is never touched).
+   */
+  private spotSellRoom(a: AlgoRecord, m: MarketInfo): number {
+    const inv = a.book ? bookInventory(a.book) : 0;
+    const selling = this.live(a).filter((c) => c.side === 'sell').reduce((x, c) => x + Math.max(0, c.quantity - c.filled), 0);
+    return Math.max(0, floorStep(Math.max(0, inv - selling), m));
   }
 
   private async profileFor(symbol: string, start: number, durationMs: number, slices: number, lookbackDays: number) {
@@ -3886,7 +5758,29 @@ export class AlgoRuntime {
 
   /* -------------------------------------------------------------- paper ----- */
 
-  private paperPlace(a: AlgoRecord, m: MarketInfo, children: ChildOrder[]): ChildResult[] {
+  private paperRnd(): number {
+    return (this.host.paperRandom ?? Math.random)();
+  }
+
+  /** The measured fills that hold for this algo: a practice maker or grid on a futures market with the reference feed. */
+  private paperCurveOf(a: AlgoRecord): FillCurve | null {
+    if (!a.spec.paper || !a.spec.bot || (a.spec.kind !== 'mm' && a.spec.kind !== 'grid') || isSpotSpec(a.spec)) return null;
+    return this.host.reference ? this.host.paperCurve?.(a.spec.symbol) ?? null : null;
+  }
+
+  private paperMeasured(a: AlgoRecord, now: number): { m?: PaperOrder['m'] } {
+    const curve = this.paperCurveOf(a);
+    return curve ? { m: { curve, landedAt: now, u: this.paperRnd(), at: now } } : {};
+  }
+
+  private async paperPlace(a: AlgoRecord, m: MarketInfo, children: ChildOrder[]): Promise<ChildResult[]> {
+    // Measured: the order reaches the book only now, and is judged against the book as it is then.
+    const curve = this.paperCurveOf(a);
+    if (curve) {
+      await sleep(drawLatency(curve, this.paperRnd()));
+      // Stopped while it was on its way: it never rests (a real one is cancelled again).
+      if (this.stopped(a)) return children.map((c) => ({ clOrdID: c.clOrdID, ok: false, orderId: null, error: 'stopped', outcomeUnknown: false }));
+    }
     const q = this.market.quote(m.name);
     const out: ChildResult[] = [];
     for (const c of children) {
@@ -3910,7 +5804,8 @@ export class AlgoRuntime {
         }
         continue;
       }
-      this.paper.set(c.clOrdID, { algoId: a.id, clOrdID: c.clOrdID, symbol: m.name, side: c.side, price: c.price, left: c.quantity, filled: 0, value: 0 });
+      this.paper.set(c.clOrdID, { algoId: a.id, clOrdID: c.clOrdID, symbol: m.name, side: c.side, price: c.price, left: c.quantity, filled: 0, value: 0, ...this.paperMeasured(a, Date.now()) });
+      this.armPaper();
       emit('NEW', 0, 0, null);
     }
     return out;
@@ -3920,7 +5815,59 @@ export class AlgoRuntime {
     a.k.paperPos = Number(a.k.paperPos ?? 0) + (side === 'buy' ? qty : -qty);
   }
 
+  private armPaper(): void {
+    if (this.paperTimer || ![...this.paper.values()].some((o) => o.m)) return;
+    this.paperTimer = true;
+    timers.after(PAPER_TAKE_MS, () => {
+      this.paperTimer = false;
+      if (!this.running) return;
+      for (const s of new Set([...this.paper.values()].filter((o) => o.m).map((o) => o.symbol))) this.paperTakes(s);
+      this.armPaper();
+    });
+  }
+
+  /**
+   * The informed taker at its measured rate: each measured order stood, since its last look, at the fair price in force
+   * until now; that stretch may have been taken. Then the fair price moves on to the reference as it is now.
+   */
+  private paperTakes(symbol: string, now = Date.now()): void {
+    const fair = this.paperFair.get(symbol);
+    for (const o of [...this.paper.values()]) {
+      if (!o.m || o.symbol !== symbol) continue;
+      const dt = (now - o.m.at) / 1_000;
+      if (dt <= 0) continue;
+      o.m.at = now;
+      if (fair === undefined) continue;
+      const rate = takeRate(o.m.curve, gapBps(o.side, o.price, fair.fair), o.side === 'buy' ? -fair.move : fair.move, now - o.m.landedAt);
+      if (rate > 0 && this.paperRnd() < 1 - Math.exp(-rate * dt)) this.paperFill(o, o.left, INFORMED_TAKER_ACCOUNT, now);
+    }
+    const r = this.host.reference?.quote(symbol);
+    const next = r && now - r.at <= REF_MAX_AGE_MS ? this.paperBasis.get(symbol)?.fair((r.bid + r.ask) / 2) ?? null : null;
+    if (next === null) this.paperFair.delete(symbol);
+    else this.paperFair.set(symbol, { fair: next, move: this.refMoveOver(symbol, (r!.bid + r!.ask) / 2, this.host.paperCurve?.(symbol)?.moveMs ?? 300, now) });
+  }
+
+  private paperFill(o: PaperOrder, qty: number, taker: number, at: number): void {
+    const q = Math.min(o.left, qty);
+    if (q <= 1e-12) return;
+    o.left -= q;
+    o.filled += q;
+    o.value += q * o.price;
+    const a = this.algos.get(o.algoId);
+    if (a) this.paperPosition(a, o.side, q);
+    if (a && (a.spec.kind === 'mm' || a.spec.kind === 'grid')) this.countTaker(a, taker, q * o.price);
+    const done = o.left <= 1e-12;
+    if (done) this.paper.delete(o.clOrdID);
+    this.onOrderUpdate({ clOrdID: o.clOrdID, orderId: `paper-${o.clOrdID}`, symbol: o.symbol, status: done ? 'FILLED' : 'PARTIALLY_FILLED', filledQty: o.filled, filledValue: o.value, maker: true, reason: null, at });
+  }
+
   private paperCancel(clOrdID: string): void {
+    // A measured order may still be taken while its cancel is on the way; filled in full, nothing is left to cancel.
+    const resting = this.paper.get(clOrdID);
+    if (resting?.m) {
+      this.paperTakes(resting.symbol);
+      if (resting.left <= 1e-12) return;
+    }
     const o = this.paper.get(clOrdID);
     this.paper.delete(clOrdID);
     const id = this.byClOrd.get(clOrdID);
@@ -3929,21 +5876,45 @@ export class AlgoRuntime {
     timers.after(0, () => this.onOrderUpdate({ clOrdID, orderId: `paper-${clOrdID}`, symbol: o?.symbol ?? a?.spec.symbol ?? '', status: 'CANCELED', filledQty: o?.filled ?? c?.filled ?? 0, filledValue: o?.value ?? c?.value ?? 0, maker: null, reason: null, at: Date.now() }));
   }
 
-  /** A resting paper order fills as the tape trades through its price (a sell print at or under a buy, and so on). */
+  /**
+   * A resting paper order fills as the tape trades through its price (a sell print at or under a buy, and so on).
+   * A practice bot's order is held to what live would give it (audit 2026-11-08): only a print through its price
+   * fills it (at the price, the queue there was ahead of it), and each print's size is given out once across the
+   * practice bots' orders it went through, best price first and then in the order they were placed - one print no
+   * longer filled each of them in full.
+   */
   private paperOnPrint(p: Print): void {
-    for (const o of this.paper.values()) {
-      if (o.symbol !== p.symbol) continue;
-      const through = o.side === 'buy' ? p.price <= o.price && p.taker === 'sell' : p.price >= o.price && p.taker === 'buy';
-      if (!through) continue;
-      const q = Math.min(o.left, p.qty);
-      o.left -= q;
-      o.filled += q;
-      o.value += q * o.price;
-      const a = this.algos.get(o.algoId);
-      if (a) this.paperPosition(a, o.side, q);
-      const done = o.left <= 1e-12;
-      if (done) this.paper.delete(o.clOrdID);
-      this.onOrderUpdate({ clOrdID: o.clOrdID, orderId: `paper-${o.clOrdID}`, symbol: o.symbol, status: done ? 'FILLED' : 'PARTIALLY_FILLED', filledQty: o.filled, filledValue: o.value, maker: true, reason: null, at: p.at });
+    const taker = p.taker === 'buy' ? p.buyer : p.seller;
+    const now = Date.now();
+    if ([...this.paper.values()].some((o) => o.m && o.symbol === p.symbol)) {
+      this.paperTakes(p.symbol, now);
+      const r = this.host.reference?.quote(p.symbol);
+      const hl = this.host.paperCurve?.(p.symbol)?.basisMs;
+      if (r && hl && now - r.at <= REF_MAX_AGE_MS) {
+        let b = this.paperBasis.get(p.symbol);
+        if (!b) this.paperBasis.set(p.symbol, (b = new PrintBasis()));
+        b.update(p.price, (r.bid + r.ask) / 2, now, hl);
+      }
+    }
+    const reached = (o: PaperOrder): boolean => {
+      if (o.symbol !== p.symbol || p.taker === o.side) return false;
+      const through = o.side === 'buy' ? p.price < o.price - 1e-12 : p.price > o.price + 1e-12;
+      const here = !through && (o.side === 'buy' ? p.price <= o.price : p.price >= o.price);
+      // Measured: the informed taker's prints are its rate (paperTakes); anyone else's reach an order whose queue is gone.
+      if (o.m) return taker !== INFORMED_TAKER_ACCOUNT && (through || Math.abs(p.price - o.price) <= 1e-12) && o.m.u < queueChance(o.m.curve, now - o.m.landedAt);
+      return through || (here && this.algos.get(o.algoId)?.spec.bot !== true);
+    };
+    const hit = [...this.paper.values()].filter(reached);
+    if (!hit.length) return;
+    // Best price first (a sell print reaches the highest bid first); Array.sort is stable, so equal prices keep their order.
+    hit.sort((x, y) => (x.side === 'buy' ? y.price - x.price : x.price - y.price));
+    let size = p.qty;
+    for (const o of hit) {
+      const bot = this.algos.get(o.algoId)?.spec.bot === true;
+      if (bot && size <= 1e-12) continue;
+      const q = Math.min(o.left, bot ? size : p.qty);
+      if (bot) size -= q;
+      this.paperFill(o, q, taker, p.at);
     }
   }
 
@@ -3984,10 +5955,19 @@ export class AlgoRuntime {
     await this.event(a, 'info', text);
   }
 
-  private async hold(a: AlgoRecord, reason: string): Promise<void> {
+  /** `same`: a reason that changes as it holds (a figure in it) - while held for one starting so, the line updates with no new event. */
+  private async hold(a: AlgoRecord, reason: string, same?: string): Promise<void> {
     this.heldNow.add(a.id);
     // Paused or ended meanwhile: that stands; a hold does not overwrite it.
     if (this.stopped(a)) return;
+    if (same && a.status === 'waiting' && a.statusReason?.startsWith(same)) {
+      if (a.statusReason !== reason) {
+        a.statusReason = reason;
+        this.dirty.add(a.id);
+        this.host.onChange?.(a.id);
+      }
+      return;
+    }
     if (a.status === 'scheduled') {
       if (a.statusReason !== reason) {
         a.statusReason = reason;
@@ -4025,6 +6005,16 @@ export class AlgoRuntime {
     // What it filled keeps its exits, sized to the final fill - whatever the reason it ended.
     const m = this.markets.get(a.spec.symbol);
     if (m && a.spec.exits && a.filled > 0) await this.syncExits(a, m, true);
+    if (a.spec.bot && a.book) {
+      // Its last point (a manual stop dropped up to BOT_SAMPLE_MS of it), and the mark it is valued at from now on:
+      // what it kept is no longer its to manage, so its PnL stops at the stop.
+      const q = this.market.quote(a.spec.symbol);
+      const mk = this.market.mark(a.spec.symbol)?.mark ?? (q ? mid(q) : null);
+      if (mk !== null && mk > 0) {
+        sampleBook(a.book, mk, Date.now(), true);
+        a.book.endMark = mk;
+      }
+    }
     a.status = status;
     a.statusReason = reason;
     a.endedAt = Date.now();
@@ -4058,8 +6048,18 @@ export class AlgoRuntime {
     }
   }
 
-  private async event(a: AlgoRecord, kind: AlgoEventKind, text: string, c?: Partial<ChildOrder>): Promise<void> {
+  private async event(a: AlgoRecord, kind: AlgoEventKind, raw: string, c?: Partial<ChildOrder>, maker?: boolean): Promise<void> {
     const at = Date.now();
+    // A bot's activity shows plain words for an error (owner 2026-11-08): the text an exchange or a server gave stays in
+    // the executor's own log, never on the page.
+    let text = raw;
+    if (a.spec.bot && kind === 'error') {
+      const m = /^(.*?(?:failed|not set|refused [^:]*|rejected [^:]*|could not be cancelled)): (.+)$/i.exec(raw);
+      if (m) {
+        text = /^step failed$/i.test(m[1]!) ? 'Something went wrong on our side; it goes on, and we see the details in our server log.' : `${m[1]}: ${refusalWords(refusalKind(m[2]))}.`;
+        this.host.log.warn('bot: error', { algo: a.id, owner: a.owner, symbol: a.spec.symbol, text: raw });
+      }
+    }
     const e: AlgoEvent = {
       // Sorts by time, then by the order it was written: lines of one millisecond keep their order.
       id: `e${at.toString(36)}${(++this.eventSeq).toString(36).padStart(6, '0')}${randomId().slice(0, 4)}`,
@@ -4073,6 +6073,8 @@ export class AlgoRuntime {
       price: c?.price ?? null,
       qty: c?.quantity ?? null,
       paper: a.spec.paper,
+      ...(c?.tif ? { tif: c.tif } : {}),
+      ...(maker !== undefined ? { maker } : {}),
     };
     await this.host.store.addAlgoEvent(e).catch((err) => this.host.log.error('algo: event not saved', { error: String(err) }));
   }

@@ -27,6 +27,11 @@ export const GRID_VENUES = ['sodex', 'hyperliquid', 'tradexyz', 'lighter', 'arcu
 /** A copy can follow this trader's venue. */
 export const isCopyable = (v: Venue): boolean => (COPY_VENUES as readonly Venue[]).includes(v);
 
+/** The window the Copy page opens on. */
+export const GRID_DEFAULT_WINDOW: BoardWindow = '30d';
+/** The boards the Copy page reads for these platforms: theirs, plus the two a copy follows (the hero deals from those). */
+export const boardVenues = (venues: readonly Venue[]): Venue[] => [...new Set<Venue>([...venues, ...COPY_VENUES])];
+
 /** The chosen platforms, from what a browser stored: known venues, in GRID_VENUES order, never none. */
 export function normaliseVenues(v: unknown): Venue[] {
   const got = Array.isArray(v) ? v.filter((x): x is Venue => (GRID_VENUES as readonly string[]).includes(x)) : [];
@@ -220,23 +225,9 @@ export function shapeGrid(
     if (va !== null && vb !== null && va !== vb) return vb - va;
     return b.score.score - a.score.score;
   });
-  return kind === 'mixed' && o.sort === 'score' ? interleave(sorted) : sorted;
-}
-
-/** In a mixed grid ranked by score, two traders to copy for every one to counter. */
-const MIX_WEIGHT: Record<ScoreKind, number> = { copy: 2, counter: 1 };
-
-/**
- * A mixed grid ranked by score, dealt by rank within each kind (copy, copy,
- * counter, ...): copy scores run higher than counter scores, and a plain sort
- * put every counter-trade below the first row.
- */
-function interleave(sorted: readonly Scored[]): Scored[] {
-  const seen: Record<ScoreKind, number> = { copy: 0, counter: 0 };
-  const keyed = sorted.map((s) => ({ s, at: ++seen[s.score.kind] / MIX_WEIGHT[s.score.kind] }));
-  // A tie (the second copy and the first counter) goes to the copy: C C K C C K.
-  const first = (k: { s: Scored }) => (k.s.score.kind === 'copy' ? 0 : 1);
-  return keyed.sort((a, b) => a.at - b.at || first(a) - first(b) || b.s.score.score - a.s.score.score).map((k) => k.s);
+  // Highest score first, whatever the kind (owner 2026-11-27: "ensure default sorting is by highest score"); the grid no
+  // longer deals two to copy for every one to counter.
+  return sorted;
 }
 
 /**

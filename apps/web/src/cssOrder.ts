@@ -35,6 +35,7 @@ import 'react-resizable/css/styles.css';
 import './dashboard/dashboard.css';
 import './dashboard/sketches.css';
 import './dashboard/editMode.css';
+import './dashboard/dock/dock.css';
 import './dashboard/responsive.css';
 import './components/Leaderboard.css';
 import './components/FeeTier.css';
@@ -54,6 +55,7 @@ import './dashboard/terminalWidgets.css';
 import './components/IndexPrompt.css';
 import './components/Points.css';
 import './components/account/ConnectDialog.css';
+import './components/PhoneTabBar.css';
 import './components/funds/funds.css';
 import './components/FeeSchedule.css';
 import './setup/setup.css';
@@ -61,10 +63,31 @@ import './onboarding/onboarding.css';
 import './components/explore/Explore.css';
 import './components/excluded/excluded.css';
 import './components/sodex/sodex.css';
+import './components/sodex/vault/vault.css';
 import './components/limits/limits.css';
 import './components/leaderboard/LeaderboardPage.css';
 import './components/bots/bots.css';
+import './components/InfoDot.css';
+import './components/bots/kit/kit.css';
+import './components/bots/botsPages.css';
+import './components/bots/hedge.css';
+import './components/share/share.css';
+import './components/referrals/referrals.css';
+import './components/sodex/versions/points/points.css';
+// The Blind Box page (Stage, 2026-11-28): after the SoPoints sheet, whose .sx frame it shares.
+import './components/sodex/versions/boxes/boxes.css';
+// Last: VIP is gold over every pill, button and row it marks (owner 2026-11-14).
+import './components/vip.css';
 import './components/portfolio/PortfolioPage.css';
+// The Portfolio page (the wallet, 2026-11-26): after the page before it, whose chart card it reuses and restyles.
+import './components/portfolio/wallet/wallet.css';
+// The Wealth page (2026-11-28): the Desk version's fund list and preview (kept by the owner, so its sheet left the
+// localhost-only list), then the page's own sheets, top, macro row and indexes, which restyle the Portfolio's chart card.
+import './components/sodex/wealth/wealth.css';
+import './components/portfolio/recurring.css';
+import './components/portfolio/wealthHero.css';
+import './components/portfolio/vdIndexes.css';
+import './components/portfolio/wealthPages.css';
 import './components/explore/cohorts/Cohorts.css';
 import './components/explore/markets/Markets.css';
 import './components/copy/Copy.css';

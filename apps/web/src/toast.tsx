@@ -30,6 +30,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { slotRef, useSlot } from './slots';
 import { CoinIcon } from './components/CoinIcon';
 import { logger } from './log';
 
@@ -49,6 +50,8 @@ export interface Toast {
   count: number;
   /** Offered as a button when the caller knows how to try again. */
   retry?: () => void;
+  /** A button doing what the message is about (e.g. "Close the rest"), in the place Retry takes. */
+  action?: { label: string; run: () => void };
   /** A trading event, drawn with its own glyph (order placed / cancelled / filled). */
   kind?: TradeKind;
   /** The coin it is about - its logo leads the card, the glyph rides on it. */
@@ -157,8 +160,8 @@ export function notifyError(source: string, e: unknown, retry?: () => void): str
   return code;
 }
 
-export function notify(severity: Severity, message: string): void {
-  emit({ severity, message });
+export function notify(severity: Severity, message: string, action?: { label: string; run: () => void }): void {
+  emit(action ? { severity, message, action } : { severity, message });
 }
 
 /**
@@ -181,8 +184,12 @@ interface Api {
 
 const Ctx = createContext<Api | null>(null);
 
-/** Errors stay until dismissed; everything else clears itself. */
-export const TTL: Record<Severity, number> = { error: 0, warn: 12_000, info: 6_000, ok: 4_000 };
+/**
+ * Every toast clears itself. Errors used to stay until dismissed, and a few piled up for good
+ * (owner, 2026-11-09: "all notifications go away after a set time, some seem permanent"); they
+ * get the longest time.
+ */
+export const TTL: Record<Severity, number> = { error: 15_000, warn: 12_000, info: 6_000, ok: 4_000 };
 const MAX = 4;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
@@ -259,17 +266,10 @@ export function useErrorToast(error: unknown, source: string, retry?: () => void
 function ToastRail({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number) => void }) {
   /* Docked in the navbar's notification lane when the bar offers one (NavBar.tsx
      #vs-notify-slot, the rail layout); else the floating stack, top right. */
-  const [slot, setSlot] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    const find = () => setSlot(document.getElementById('vs-notify-slot'));
-    find();
-    const mo = new MutationObserver(find);
-    mo.observe(document.body, { childList: true, subtree: true });
-    return () => mo.disconnect();
-  }, []);
+  const slot = useSlot('vs-notify-slot');
   const rail = (
     <div className={`toasts${slot ? ' is-docked' : ''}`}>
-      <div id="vs-toast-pin" />
+      <div id="vs-toast-pin" ref={slotRef('vs-toast-pin')} />
       {toasts.length > 0 && (
         <div className="toasts__live" aria-live="polite">
           {/* Docked, the newest sits at the lane's right end: the lane runs right to left. */}
@@ -340,6 +340,11 @@ function ToastCard({ t, onDismiss }: { t: Toast; onDismiss: (id: number) => void
           </span>
         )}
       </div>
+      {t.action && !t.retry && (
+        <button type="button" className="toast__retry" onClick={() => { close(); t.action?.run(); }}>
+          {t.action.label}
+        </button>
+      )}
       {t.retry && (
         <button type="button" className="toast__retry" onClick={() => { close(); t.retry?.(); }}>
           Retry

@@ -40,7 +40,15 @@
 //              are origins behind a Caddy gate: they get the origin secret (only over
 //              https, or http on loopback). PUBLIC ones (the site through Vercel) never
 //              get it. So a server that is dead entirely is still reported - by the
-//              other one.
+//              other one. A PUBLIC peer under /api/ is a call of the site's Vercel
+//              function, billed per call (2026-11-17: these and the status prober were
+//              62% of its calls, each path asked twice a minute): it is asked every
+//              HEALTH_PUBLIC_API_EVERY_S (300; 60 or less: every pass) while it answers and on every pass while it
+//              does not - a failure still takes two failing passes a minute apart, a
+//              recovery shows at once - and in between its last answer stands, said with
+//              its age (HEALTH_STATE_DIR/peer-probes.json). The status prober
+//              (apps/server/src/ops/status.ts) still takes the visitor's way every minute,
+//              and the GATED peers watch each origin directly every pass.
 //
 // ROLES. HEALTH_CHECKS (comma-separated) picks the checks; unset = every one of the
 // list above but the peers, as before. Server 1 (API + indexer) and server 2 (the
@@ -81,6 +89,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import tls from 'node:tls';
 import { labelled, sendTelegram } from './telegram.mjs';
 
@@ -116,7 +125,7 @@ const MAINT_FILE = env('HEALTH_MAINT_FILE', '/var/lib/valuescan/maintenance.json
 // How long after a window a failure is said to have come right after it.
 const AFTER_MAINT_MS = 30 * 60_000;
 
-const ALL_CHECKS = ['api', 'lockdown', 'index', 'indexer', 'disk', 'backup', 'executor', 'tls', 'units'];
+const ALL_CHECKS = ['api', 'lockdown', 'index', 'indexer', 'disk', 'backup', 'executor', 'tls', 'units', 'referrals'];
 const CHECKS = list('HEALTH_CHECKS').length ? list('HEALTH_CHECKS') : ALL_CHECKS;
 for (const c of CHECKS) if (!ALL_CHECKS.includes(c)) console.error(`healthcheck: HEALTH_CHECKS names an unknown check "${c}" (known: ${ALL_CHECKS.join(', ')})`);
 const MARKERS = list('HEALTH_BACKUP_MARKERS').length ? list('HEALTH_BACKUP_MARKERS') : [join(STATE_DIR, 'last-backup.json')];
@@ -131,6 +140,11 @@ function peers(k, gated) {
   });
 }
 const PEERS = [...peers('HEALTH_PEERS_GATED', true), ...peers('HEALTH_PEERS_PUBLIC', false)];
+// A public peer under /api/ (the site's Vercel function): asked this often while it answers (the header: CROSS-WATCH).
+const PUBLIC_API_EVERY_MS = num('HEALTH_PUBLIC_API_EVERY_S', 300) * 1000;
+// The timer's passes are a minute apart give or take a few seconds: one that comes a little early still counts.
+const PASS_SLACK_MS = 30_000;
+const PEER_PROBES_FILE = join(STATE_DIR, 'peer-probes.json');
 
 const now = Date.now();
 const age = (t) => Math.round((now - t) / 1000);
@@ -159,7 +173,7 @@ function getJson(path, headers = {}, base = API_URL) {
         try {
           body = JSON.parse(text);
         } catch { /* not JSON */ }
-        resolve({ status: res.statusCode, body, bytes: text.length, type: String(res.headers['content-type'] ?? '') });
+        resolve({ status: res.statusCode, body, bytes: text.length, type: String(res.headers['content-type'] ?? ''), mitigated: String(res.headers['x-vercel-mitigated'] ?? '') });
       });
     });
     req.on('timeout', () => req.destroy(new Error('timeout after 8 s')));
@@ -170,8 +184,21 @@ function getJson(path, headers = {}, base = API_URL) {
 await check('api', async () => {
   const { status, body } = await getJson('/api/health');
   if (status !== 200 || body?.ok !== true) return { ok: false, note: `/api/health answered ${status}` };
-  return { ok: true, note: `${body.network}, trading ${body.mainnetWritesAllowed ? 'allowed' : 'OFF'}` };
+  const loop = loopNote(body.loop);
+  return { ok: true, ...(loop.warn ? { warn: true } : {}), note: `${body.network}, trading ${body.mainnetWritesAllowed ? 'allowed' : 'OFF'}${loop.text}` };
 });
+
+/**
+ * The API's own thread (apps/server/src/loopWatch.ts): its stalls since the start, and a warning when one in the last
+ * minute reached 5 s - named by what started it, so an alert says which route or timer held the API (2026-11-07).
+ */
+function loopNote(loop) {
+  if (!loop || typeof loop !== 'object' || !loop.stalls) return { warn: false, text: '' };
+  const s = (ms) => `${(Number(ms) / 1000).toFixed(1)} s`;
+  const by = loop.last?.by ? ` (last by ${String(loop.last.by).slice(0, 80)})` : '';
+  const warn = Number(loop.lastMinuteMs) >= 5_000;
+  return { warn, text: `; thread stalled ${loop.stalls}x since start, longest ${s(loop.longestMs)}${warn ? `, ${s(loop.lastMinuteMs)} in the last minute` : ''}${by}` };
+}
 
 await check('lockdown', async () => {
   // In hosted mode only the allow-list answers; this diagnostics route is not on it.
@@ -225,6 +252,26 @@ await check('indexer', async () => {
   }
   // A stream that is down right after a restart is normal (Lighter needs minutes): a warning.
   return { ok: true, warn: down.length > 0, note };
+});
+
+// Referrals (2026-11-25: ten days of links that all lost their code, and nobody knew): links opened and nobody joined.
+await check('referrals', async () => {
+  const path = env('HEALTH_INVITES_DB', '/var/lib/valuescan/state/invites.db');
+  if (!existsSync(path)) return { ok: true, note: 'no referrals here' };
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'counts'").get()) return { ok: true, note: 'not counted yet' };
+    const today = Math.floor(Date.now() / 86_400_000);
+    const n = (kind, days) => Number(db.prepare('SELECT coalesce(sum(n), 0) AS n FROM counts WHERE kind = ? AND day > ?').get(kind, today - days).n);
+    const links = n('link', 3);
+    const joins = n('signed', 3) + n('terms', 3) + n('sodex', 3);
+    const bad = n('bad-join', 1) + n('sodex-silent', 1);
+    const note = `3 days: ${links} links opened, ${joins} joined; today ${bad} joins failed`;
+    if (links >= 6 && joins === 0) return { ok: false, note: `${note} - referral links are opened and nobody joins` };
+    return { ok: true, warn: bad >= 5, note };
+  } finally {
+    db.close();
+  }
 });
 
 await check('disk', async () => {
@@ -321,6 +368,13 @@ await check('units', async () => {
 });
 
 // The cross-watch: all peers at once (each has its own 8 s limit).
+/** The last answer of each public /api/ peer: {name: {url, at, ok, warn, note}}. */
+let peerProbes = {};
+try {
+  const v = JSON.parse(readFileSync(PEER_PROBES_FILE, 'utf8'));
+  if (v && typeof v === 'object') peerProbes = v;
+} catch { /* first pass, or none kept */ }
+const probedNow = {};
 await Promise.all(PEERS.map(async (p) => {
   const name = `peer:${p.name}`;
   try {
@@ -331,6 +385,14 @@ await Promise.all(PEERS.map(async (p) => {
       results[name] = { ok: false, note: 'not a URL (health.env)' };
       return;
     }
+    // 60 or less: every pass, as before this setting.
+    const spaced = !p.gated && u.pathname.startsWith('/api/') && PUBLIC_API_EVERY_MS > 60_000;
+    const last = spaced ? peerProbes[p.name] : null;
+    if (last && last.url === p.url && last.ok === true && Number.isFinite(last.at) && now - last.at >= 0 && now - last.at < PUBLIC_API_EVERY_MS - PASS_SLACK_MS) {
+      results[name] = { ok: true, ...(last.warn ? { warn: true } : {}), note: `${String(last.note ?? '').slice(0, 160)} (asked ${age(last.at)} s ago: every ${Math.round(PUBLIC_API_EVERY_MS / 60_000)} min while it answers)` };
+      return;
+    }
+    if (spaced) probedNow[p.name] = { url: p.url };
     const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
     if (p.gated && u.protocol !== 'https:' && !loopback) {
       results[name] = { ok: false, note: 'a gated peer must be https:// - the origin secret never travels in clear text' };
@@ -338,13 +400,32 @@ await Promise.all(PEERS.map(async (p) => {
     }
     const headers = p.gated && SECRET ? { 'x-origin-verify': SECRET } : {};
     const r = await getJson(u.pathname + u.search, headers, `${u.protocol}//${u.host}`);
-    if (r.status < 200 || r.status > 299) results[name] = { ok: false, note: `${u.host}${u.pathname} answered ${r.status}` };
+    // Vercel's attack protection turned THIS server's address away (x-vercel-mitigated): everyone else gets the site
+    // (2026-11-09 15:28: 403 to server 1 only). A warning, not a FAILURE: it says nothing about the site.
+    if (r.status !== 200 && r.mitigated) results[name] = { ok: true, warn: true, note: `${u.host}${u.pathname} turned this server away (Vercel: ${r.mitigated}), not judged` };
+    else if (r.status < 200 || r.status > 299) results[name] = { ok: false, note: `${u.host}${u.pathname} answered ${r.status}` };
     else if (r.body && r.body.ok === false) results[name] = { ok: false, note: `${u.host}${u.pathname} answered ok:false` };
     else results[name] = { ok: true, note: `${u.host}${u.pathname} ${r.status}${r.body ? '' : `, ${r.bytes} bytes`}` };
   } catch (e) {
     results[name] = { ok: false, note: `${p.name} does not answer (${String(e?.code ?? e?.message ?? e).slice(0, 80)})` };
   }
 }));
+// Keep what the spaced peers answered this pass (only those peers still configured).
+if (Object.keys(probedNow).length) {
+  const keep = {};
+  for (const p of PEERS) {
+    if (probedNow[p.name]) {
+      const r = results[`peer:${p.name}`] ?? { ok: false };
+      keep[p.name] = { url: p.url, at: now, ok: r.ok === true, ...(r.warn ? { warn: true } : {}), note: String(r.note ?? '') };
+    } else if (peerProbes[p.name]) keep[p.name] = peerProbes[p.name];
+  }
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(PEER_PROBES_FILE, JSON.stringify(keep));
+  } catch (e) {
+    console.error(`healthcheck: could not keep the peer answers: ${e?.message ?? e}`);
+  }
+}
 
 const failed = Object.entries(results).filter(([, r]) => !r.ok).map(([k]) => k);
 const warned = Object.entries(results).filter(([, r]) => r.ok && r.warn).map(([k]) => k);

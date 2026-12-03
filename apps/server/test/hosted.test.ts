@@ -245,6 +245,10 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/health read',
       'GET /api/vs/activity/coverage read',
       'GET /api/vs/beta/listed read',
+      'GET /api/vs/bots/access read',
+      'GET /api/vs/bots/markets read',
+      'GET /api/vs/bots/regime read',
+      'GET /api/vs/bots/vip read',
       'GET /api/vs/builder/beta read',
       'GET /api/vs/builder/terms read',
       'GET /api/vs/builder/volume read',
@@ -255,6 +259,7 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/cohorts/focus read',
       'GET /api/vs/cohorts/map read',
       'GET /api/vs/cohorts/wallets read',
+      'GET /api/vs/copy/cards read',
       'GET /api/vs/etf/flows read',
       'GET /api/vs/excluded read',
       'GET /api/vs/explore read',
@@ -264,8 +269,13 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/feedback/image read',
       'GET /api/vs/flow read',
       'GET /api/vs/flow/wallet read',
+      'GET /api/vs/indexes read',
+      'GET /api/vs/indexes/:id read',
+      'GET /api/vs/indexes/image/:hash read',
       'GET /api/vs/indicator read',
       'GET /api/vs/indicators read',
+      'GET /api/vs/invites/check read',
+      'GET /api/vs/invites/me read',
       'GET /api/vs/last-trades read',
       'GET /api/vs/lbrow read',
       'GET /api/vs/leaderboard read',
@@ -279,12 +289,16 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/logo upstream',
       'GET /api/vs/news read',
       'GET /api/vs/news/sources read',
+      'GET /api/vs/nft/floors upstream',
       'GET /api/vs/oracle upstream',
       'GET /api/vs/positioning read',
       'GET /api/vs/profile read',
       'GET /api/vs/screener read',
       'GET /api/vs/sodex/lottery/feed read',
       'GET /api/vs/sodex/lottery/meta read',
+      'GET /api/vs/sodex/lottery/rewards read',
+      'GET /api/vs/sodex/lottery/u/* upstream',
+      'GET /api/vs/sodex/mm-daily upstream',
       'GET /api/vs/sodex/oi-excluded read',
       'GET /api/vs/sodex/wealth/maintenance read',
       'GET /api/vs/status read',
@@ -292,6 +306,9 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/username/check read',
     'GET /api/vs/wallet-history read',
       'GET /api/vs/wallet/fills read',
+      'GET /api/vs/wealth/history read',
+      'GET /api/vs/wealth/info upstream',
+      'GET /api/vs/wealth/listing read',
       'GET /api/vs/whales read',
       'GET /ws/liq read',
       'POST /api/admin/analytics admin',
@@ -303,7 +320,16 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'POST /api/admin/board/add admin',
       'POST /api/admin/board/move admin',
       'POST /api/admin/builder admin',
+      'POST /api/admin/codes admin',
+      'POST /api/admin/codes/add admin',
+      'POST /api/admin/codes/remove admin',
+      'POST /api/admin/fees admin',
+      'POST /api/admin/fees/add admin',
+      'POST /api/admin/fees/end admin',
+      'POST /api/admin/fees/lookup admin',
+      'POST /api/admin/infra admin',
       'POST /api/admin/me admin',
+      'POST /api/admin/overview admin',
       'POST /api/admin/page-error admin',
       'POST /api/admin/session admin',
       'POST /api/admin/sessions/revoke admin',
@@ -326,8 +352,19 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'POST /api/vs/feedback/upload write',
       'POST /api/vs/inbox/add write',
       'POST /api/vs/inbox/list write',
+      'POST /api/vs/indexes/publish write',
+      'POST /api/vs/indexes/unpublish write',
+      'POST /api/vs/invites/join write',
+      'POST /api/vs/sodex-auth/nonce auth',
+      'POST /api/vs/sodex-auth/verify auth',
+      'POST /api/vs/sodex/lottery/u/box/merge write',
+      'POST /api/vs/sodex/lottery/u/box/open write',
+      'POST /api/vs/sodex/lottery/u/treasure/open write',
+      'POST /api/vs/sopoints/estimate write',
+      'POST /api/vs/sopoints/log write',
       'POST /api/vs/username write',
       'POST /api/vs/username/change write',
+      'POST /api/vs/wealth/ssi-quote upstream',
     ],
   );
   // Nothing is left marked provisional: the list is final.
@@ -348,11 +385,17 @@ test('the allow-list holds no custodial, per-user, diagnostic or websocket route
     // and a signed-in wallet keeps its own algos' and copies' notices in its inbox (ops/inbox.ts).
     if (r.url === '/api/vs/feedback/image') assert.ok(r.method === 'GET' && r.cls === 'read', r.url);
     else if (r.url === '/api/vs/feedback/session') assert.ok(r.method === 'POST' && r.cls === 'auth', r.url);
-    else if (r.url.startsWith('/api/vs/feedback') || r.url.startsWith('/api/vs/inbox/') || r.url === '/api/vs/client-errors' || r.url === '/api/vs/a' || r.url === '/api/vs/username' || r.url === '/api/vs/username/change') assert.ok(r.method === 'POST' && r.cls === 'write', r.url);
+    else if (r.url.startsWith('/api/vs/feedback') || r.url.startsWith('/api/vs/inbox/') || r.url === '/api/vs/client-errors' || r.url === '/api/vs/a' || r.url === '/api/vs/username' || r.url === '/api/vs/username/change' || r.url === '/api/vs/indexes/publish' || r.url === '/api/vs/indexes/unpublish' || r.url === '/api/vs/invites/join' || r.url === '/api/vs/sopoints/log' || r.url === '/api/vs/sopoints/estimate') assert.ok(r.method === 'POST' && r.cls === 'write', r.url);
     // The owner's admin suite (routes/admin.ts): POST only, its own class (the suite's Origin, its own limits).
     else if (r.url.startsWith('/api/admin/')) assert.ok(r.method === 'POST' && r.cls === 'admin', r.url);
     // The beta channel's sign-in (routes/beta.ts, beta API only): a wallet's free signature, cls auth.
     else if (r.url === '/api/beta/session') assert.ok(r.method === 'POST' && r.cls === 'auth', r.url);
+    // The SoPoints sign-in relay (routes/pointsAuth.ts): SoDEX's sign-in text only, cls auth.
+    else if (r.url.startsWith('/api/vs/sodex-auth/')) assert.ok(r.method === 'POST' && r.cls === 'auth', r.url);
+    // The SSI index quote relay (routes/ssiQuote.ts): one call to SoDEX's Wealth host for a maker's order, cls upstream.
+    else if (r.url === '/api/vs/wealth/ssi-quote') assert.ok(r.method === 'POST' && r.cls === 'upstream', r.url);
+    // The signed-in Blind Box (routes/sodexLotteryUser.ts): an open or a merge with the wallet's own signature, a claim; cls write.
+    else if (r.url.startsWith('/api/vs/sodex/lottery/u/') && r.method === 'POST') assert.ok(r.cls === 'write', r.url);
     else assert.equal(r.method, 'GET', `${r.method} ${r.url}: hosted mode is read-only`);
   }
   // HEAD follows GET; nothing else is implied.
@@ -420,10 +463,17 @@ const INDEXER_STATUS = {
     lastError: `cohort flush: ${WALLET}`,
     liq: {
       boost: false, live: { ready: true, pending: 12, ms: 40, error: `liq feed: ${WALLET}` }, nowAt: 1_790_000_000_900, since: 1_789_999_000_000,
+      // The last history step: 20 min before `at`, so the next (due 15 + 2 min after it) is 3 min late.
+      stepT: 1_789_998_801_000,
       // The open interest check (checkOi): per venue the worst ratio, with coins and sizes that stay inside.
       oi: { at: 1, queued: 3, venues: { lighter: { worst: 2.0544, over: 3, coins: [{ coin: 'SOL', ratio: 2.0544, long: 177_098, short: 326_713, oi: 159_030 }] }, hyperliquid: { worst: 1.0062, over: 0, coins: [] } } },
     },
+    // The last series 10 min before `at`: the next is not due yet.
+    lastSeriesT: 1_789_999_401_000,
   },
+  flushBacklog: 7,
+  flushOldestMs: 1234.4,
+  flow: { prints: 5000, newestT: 1_790_000_001_000 - 3_000, lastError: `add: ${WALLET}` },
   at: 1_790_000_001_000,
   pid: 4242,
 };
@@ -694,7 +744,7 @@ test('index health: answered to a caller on the instance, a 404 for everyone els
   const local = await get();
   assert.equal(local.statusCode, 200);
   assert.equal(local.json().ok, true);
-  assert.deepEqual(Object.keys(local.json().status).sort(), ['at', 'errorSinceStart', 'lanes', 'lastBuildAt', 'lastBuildMs', 'liq', 'loopLagMs', 'streams']);
+  assert.deepEqual(Object.keys(local.json().status).sort(), ['at', 'errorSinceStart', 'flushBacklog', 'fresh', 'lanes', 'lastBuildAt', 'lastBuildMs', 'liq', 'loopLagMs', 'streams']);
   assert.equal((await get({ method: 'HEAD' })).statusCode, 200);
   assert.equal((await get({ headers: { host: 'localhost:8797' } })).statusCode, 200);
 
@@ -782,6 +832,8 @@ test('index health: numbers and booleans picked by name - no address, error text
     lastBuildMs: 432,
     errorSinceStart: true,
     liq: { ready: true, pending: 12, nowAt: 1_790_000_000_900, since: 1_789_999_000_000, oiPct: { lighter: 205, hyperliquid: 101 } },
+    flushBacklog: 7,
+    fresh: { liqNow: 0, liqStep: 180_000, flow: 3_000, writes: 1_234, cohorts: 0, boards: 500 },
   });
   const sent = JSON.stringify(h);
   for (const secret of ['0x', WALLET, '4242', 'pid', 'valuescan-index', '/var/lib', '429', '1015', 'locked', 'hang up', 'rebuild', 'spent', 'hlBudget', '870', 'tracked', '5000']) {
@@ -793,6 +845,8 @@ test('index health: numbers and booleans picked by name - no address, error text
   assert.deepEqual(early, {
     at: 7, streams: { sodex: true, lighter: false }, loopLagMs: { lastMinute: null, sinceStart: null }, lanes: {},
     lastBuildAt: null, lastBuildMs: 0, errorSinceStart: false, liq: null,
+    // Nothing of the freshness published: every figure null, judged as nothing (ops/indexerJudge.ts).
+    flushBacklog: null, fresh: { liqNow: null, liqStep: null, flow: null, writes: null, cohorts: null, boards: null },
   });
 
   // No status to read.
@@ -824,7 +878,10 @@ test('index health: whatever the status holds, only a name, a number or a boolea
     lastBuildAt: WALLET,
     lastBuildMs: { ms: 1 },
     lastError: { message: WALLET },
-    cohorts: { liq: { live: { ready: 'yes', pending: WALLET }, nowAt: WALLET, since: -5 } },
+    cohorts: { liq: { live: { ready: 'yes', pending: WALLET }, nowAt: WALLET, since: -5, stepT: WALLET }, lastSeriesT: { t: 1 } },
+    flushBacklog: WALLET,
+    flushOldestMs: [WALLET],
+    flow: { newestT: WALLET },
   };
   const h = indexerHealth(hostile)!;
   assert.deepEqual(h, {
@@ -840,6 +897,8 @@ test('index health: whatever the status holds, only a name, a number or a boolea
     lastBuildMs: null,
     errorSinceStart: true,
     liq: { ready: false, pending: null, nowAt: null, since: null },
+    flushBacklog: null,
+    fresh: { liqNow: null, liqStep: null, flow: null, writes: null, cohorts: null, boards: null },
   });
   for (const { path, value } of leaves(h)) {
     assert.ok(value === null || typeof value === 'number' || typeof value === 'boolean', `${path} is ${typeof value}`);
@@ -888,4 +947,14 @@ test("gates: on a hosted server the admin suite's origin passes an admin POST an
   assert.equal((await post('https://dev.valuedesk.so')).statusCode, 200);
   assert.equal((await post('https://valuedesk.so')).statusCode, 403);
   await app.close();
+});
+
+test('every admin route routes/admin.ts registers is on the production allowlist (2026-11-10: infra and fees were 404 in production)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { HOSTED_ROUTES: routes } = await import('../src/hosted.js');
+  const src = readFileSync(new URL('../src/routes/admin.ts', import.meta.url), 'utf8');
+  const registered = [...src.matchAll(/app\.post\('(\/api\/admin\/[a-z/-]+)'/g)].map((m) => m[1]!);
+  assert.ok(registered.length > 10, 'read the routes');
+  const allowed = new Set(routes.filter((r) => r.method === 'POST').map((r) => r.url));
+  assert.deepEqual(registered.filter((u) => !allowed.has(u)), []);
 });

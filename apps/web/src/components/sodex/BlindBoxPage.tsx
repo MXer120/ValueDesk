@@ -4,27 +4,44 @@
  * the opens as they happen. Tiers, bands, sizes and thresholds all come from `/meta`; what `/meta` does not
  * hold (burned boxes, the draw's clock, the PFP drop) is SoDEX's page text.
  *
- * Opening and merging stay on SoDEX's page. A wallet's boxes are read off the chain from this browser; what
- * only SoDEX's sign-in can read sits behind SODEX_SIGNIN_LIVE (BoxVault.tsx).
+ * The wallet's vault (vault/Vault.tsx, owner 2026-11-28): its boxes and Cybereators, opening, merging, claiming and
+ * gifting them, with SoDEX's sign-in through our relay, so this page can stand in for SoDEX's own.
  */
 import { useState, type ReactNode } from 'react';
 import { CoinIcon } from '../CoinIcon';
 import { EmptyState } from '../EmptyState';
 import { usePolled } from '../explore/cohorts/parts';
 import {
-  LEVELS, LEVEL_LABEL, bpsToPct, fetchLotteryFeed, fetchLotteryMeta, isLevel, mergeLadder,
+  LEVELS, LEVEL_LABEL, LOTTERY_FEED_SIZE, bpsToPct, fetchLotteryFeed, fetchLotteryMeta, isLevel, mergeLadder,
   type FeedItem, type Level, type LotteryMeta, type LotteryRules,
 } from '../../blindBox';
 import { DASH } from '../../format';
-import { SODEX_SIGNIN_LIVE, SODEX_SITE } from '../../sodexProgrammes';
 import type { Eip1193Provider } from '../../wallet';
 import { BoxArt } from './BoxArt';
-import { OnChainBoxes, OpenOnSodex, ProgressPanel } from './BoxVault';
-import { LockedSection, Pill, ProgrammeHero, ProgrammePage, ReadFailed, SegSwitch, SkelRows, SkelTiles, fmtAgo, fmtTokens, fmtUsdTight, useNow } from './parts';
+import { BoxStage } from './versions/boxes/Stage';
+import { BoxHistory, MergeMath, PfpLinks, ProgressCard, Vault } from './vault/Vault';
+import { DrawTab } from './vault/Draw';
+import { Pill, ProgrammeHero, ProgrammePage, ReadFailed, SegSwitch, SkelRows, SkelTiles, fmtAgo, fmtTokens, fmtUsdTight, useNow } from './parts';
 
-const FEED_SIZE = 24;
+const FEED_SIZE = LOTTERY_FEED_SIZE;
 
-export function BlindBoxPage({ address }: { address: string | null; provider: Eip1193Provider | null }) {
+/*
+ * The page is the Stage version since 2026-11-28 (owner: "the blind box page is wrong, the stage versions shouldve been
+ * shipped"; versions/boxes/Stage.tsx, where the vault rounds of 2026-11-28 were built), with no versions switch, as
+ * SoPoints. On localhost only, `localStorage['vs.dev.blindbox.sample'] = 'on'` draws it on made-up boxes
+ * (versions/boxes/sample.ts) to check the layout; a build never turns that on.
+ */
+const devSample = (): boolean => {
+  if (!import.meta.env.DEV) return false;
+  try { return localStorage.getItem('vs.dev.blindbox.sample') === 'on'; } catch { return false; }
+};
+
+export function BlindBoxPage({ address, provider }: { address: string | null; provider: Eip1193Provider | null }) {
+  return <BoxStage address={address} provider={provider} sample={devSample()} />;
+}
+
+/** The page before Stage, no longer shown anywhere; kept until the owner says it can go. */
+export function BlindBoxOriginal({ address, provider }: { address: string | null; provider: Eip1193Provider | null }) {
   const meta = usePolled('lottery-meta', (signal) => fetchLotteryMeta(signal), 60_000);
   const rules = meta.data?.rules ?? null;
 
@@ -34,9 +51,10 @@ export function BlindBoxPage({ address }: { address: string | null; provider: Ei
         big
         title="Trade to win Blind Boxes"
         line={rules ? <>Every <b>{fmtUsdTight(rules.volumePerBoxU)}</b> of effective volume wins 1 box.</> : 'Trade to earn boxes, merge them, open them.'}
-        aside={<><OpenOnSodex /><a className="pf-btn pf-btn--primary" href="/trade">Trade</a></>}
+        aside={<><a className="pf-btn" href="#vault">Open your boxes</a><a className="pf-btn pf-btn--primary" href="/trade">Trade</a></>}
       />
 
+      <ProgressCard address={address} provider={provider} rules={rules} />
       {meta.error && !meta.data ? (
         <ReadFailed what="The programme's rules" error={meta.error} onRetry={meta.retry} />
       ) : !rules ? (
@@ -47,7 +65,9 @@ export function BlindBoxPage({ address }: { address: string | null; provider: Ei
       ) : (
         <>
           <Tiers rules={rules} meta={meta.data as LotteryMeta} />
-          <Mine address={address} meta={meta.data as LotteryMeta} />
+          <div id="vault"><Vault address={address} provider={provider} meta={meta.data as LotteryMeta} /></div>
+          <MergeMath rules={rules} />
+          <DrawTab address={address} provider={provider} />
           <PfpDrop />
           <Section title="How boxes are earned"><Earned rules={rules} /></Section>
           <Section title="Invite friends, both get boxes" note={rules.newcomerMaxUAtBound != null ? `The friend's own volume must be under ${fmtUsdTight(rules.newcomerMaxUAtBound)} when they bind.` : undefined}>
@@ -62,7 +82,7 @@ export function BlindBoxPage({ address }: { address: string | null; provider: Ei
         </>
       )}
 
-      <Feed />
+      <section className="sdx-block"><BoxHistory address={address} provider={provider} /></section>
     </ProgrammePage>
   );
 }
@@ -115,28 +135,19 @@ function Tiers({ rules, meta }: { rules: LotteryRules; meta: LotteryMeta }) {
   );
 }
 
-function Mine({ address, meta }: { address: string | null; meta: LotteryMeta }) {
-  return (
-    <>
-      <OnChainBoxes address={address} box={meta.contracts?.treasureBox} />
-      {SODEX_SIGNIN_LIVE ? <ProgressPanel address={address} /> : (
-        <LockedSection
-          title="Your progress"
-          items={['Effective volume and the next box', 'Boxes waiting to be claimed', 'Draw tickets and history']}
-          href={SODEX_SITE.blindBox}
-          hrefLabel="Open on SoDEX"
-        />
-      )}
-    </>
-  );
-}
+/** SoDEX's page text for the PFP drop (shared with the localhost versions). */
+export const PFP_DROP = {
+  title: 'Exclusive drop: Cybereator PFP',
+  line: 'Every box has an extra chance to drop a PFP NFT. The earlier you open, the better your odds.',
+} as const;
 
 function PfpDrop() {
   return (
     <section className="sdx-pfp">
       <div className="sdx-pfp__text">
-        <h2>Exclusive drop: Cybereator PFP</h2>
-        <p>Every box has an extra chance to drop a PFP NFT. The earlier you open, the better your odds.</p>
+        <h2>{PFP_DROP.title}</h2>
+        <p>{PFP_DROP.line}</p>
+        <PfpLinks />
       </div>
       <img className="sdx-pfp__cat" src="/sodex-art/cyber-cat.webp" alt="" loading="lazy" decoding="async" draggable={false} onError={(e) => { e.currentTarget.hidden = true; }} />
     </section>
@@ -175,7 +186,7 @@ function Earned({ rules }: { rules: LotteryRules }) {
   );
 }
 
-const BENEFICIARY: Record<string, string> = { self: 'Friend gets', inviter: 'You get' };
+export const BENEFICIARY: Record<string, string> = { self: 'Friend gets', inviter: 'You get' };
 
 function InviteRules({ rules }: { rules: LotteryRules }) {
   return (
@@ -213,7 +224,7 @@ function MergeRules({ rules }: { rules: LotteryRules }) {
   );
 }
 
-const DRAW_STEPS: ReadonlyArray<{ when: string; what: string; line: string }> = [
+export const DRAW_STEPS: ReadonlyArray<{ when: string; what: string; line: string }> = [
   { when: 'Every Tuesday, 13:00 UTC+2', what: 'Snapshot', line: "Counts this week's tickets and publishes the prize pool." },
   { when: 'Every Wednesday, 13:00 UTC+2', what: 'Live draw', line: 'Prizes are boxes of all four tiers.' },
   { when: 'After the draw', what: 'Results', line: 'Winners and the random seed are published; prizes go to winning wallets.' },

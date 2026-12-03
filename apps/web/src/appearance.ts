@@ -30,31 +30,31 @@ export interface Appearance {
   trade: boolean;
   panelAlpha: number;
   panelBlur: number;
-  pageGlow: string;
-  pageGlowAlpha: number;
   pageGlow2: string;
   pageGlow2Alpha: number;
 }
 
-/** The owner's own settings (2026-10-26), the glass on the trading page included. */
+/**
+ * The home page's ink (owner 2026-11-25; before: the owner's settings of 2026-10-26). No light in the page's top left
+ * any more (owner 2026-11-26: first "purple isnt our color and its too much", then "remove the green glow in the bg top
+ * left everywhere"); the faint blue in the bottom right stays.
+ */
 export const APPEARANCE_DEFAULT: Appearance = {
-  tint: '#1c1f21',
-  tintAlpha: 74,
+  tint: '#101012',
+  tintAlpha: 78,
   shade: 45,
   shadeAlpha: 50,
   blur: 20,
   saturate: 1,
-  glow: '#e0e0e0',
+  glow: '#f4f4f2',
   glowAlpha: 5,
   lift: 5,
   innerGlow: 9,
   trade: true,
-  panelAlpha: 49,
+  panelAlpha: 62,
   panelBlur: 25,
-  pageGlow: '#1c1f21',
-  pageGlowAlpha: 8,
-  pageGlow2: '#2f4a6b',
-  pageGlow2Alpha: 15,
+  pageGlow2: '#3b528b',
+  pageGlow2Alpha: 20,
 };
 
 /**
@@ -75,13 +75,12 @@ const LIGHT_GLASS: Appearance = {
   trade: true,
   panelAlpha: 58,
   panelBlur: 30,
-  pageGlow: '#cfdcf0',
-  pageGlowAlpha: 60,
-  pageGlow2: '#d9cfe8',
+  pageGlow2: '#cdd7ec',
   pageGlow2Alpha: 55,
 };
 
-const KEY = 'vs.appearance';
+// .2: values kept under the old key were the old palette's, and no control writes them any more.
+const KEY = 'vs.appearance.2';
 const listeners = new Set<() => void>();
 
 function load(): Appearance {
@@ -116,11 +115,11 @@ function apply(shown: Appearance): void {
   s.setProperty('--stg-inner-glow', `${a.innerGlow}%`);
   s.setProperty('--pn-a', `${a.panelAlpha}%`);
   s.setProperty('--pn-blur', `${a.panelBlur}px`);
-  s.setProperty('--pg-glow', a.pageGlow);
-  s.setProperty('--pg-glow-a', `${a.pageGlowAlpha}%`);
   s.setProperty('--pg-glow2', a.pageGlow2);
   s.setProperty('--pg-glow2-a', `${a.pageGlow2Alpha}%`);
   document.documentElement.toggleAttribute('data-glass', a.trade);
+  /* Saturation 1 changes nothing: on a phone such a pane drops its filter altogether (appearance.css, the phone block). */
+  document.documentElement.toggleAttribute('data-glass-sat1', a.saturate === 1);
 }
 apply(current);
 onTheme(() => apply(current));

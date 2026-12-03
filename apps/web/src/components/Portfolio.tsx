@@ -111,14 +111,11 @@
  * disclosure for a quieter panel, not an oversight: the annotation is still on
  * every row, and turning it back on is a one-line change.
  *
- * A venue liquidation price is also deliberately absent. The state payload
- * carries a per-position `lp` which is very likely one: it is always on the
- * losing side of entry (0 of 30 non-zero samples were on the wrong side), it is
- * exactly 0 for longs that cannot be liquidated by price alone, and it is
- * distinct from `takeOverPrice`, which is 0 on every position observed. That is
- * strong circumstantial evidence and not documentation, and a mislabelled
- * liquidation price is precisely the number a trader would bet size on - so the
- * column here is risk.ts's own estimate, labelled "est.".
+ * The state payload's per-position `lp` IS SoDEX's liquidation price: solved
+ * from an account's own state with SoDEX's cross rule it lands within 0.1-1.4 %
+ * of `lp` (2026-11-26, risk.ts positionLiquidation), and isolated it equals the
+ * margin-tier estimate. The positions band (Account.tsx) shows it; `liq` below
+ * is still the estimate alone, which no view draws.
  *
  * WHAT THIS PAGE NO LONGER DRAWS FOR ITSELF
  * -----------------------------------------
@@ -145,6 +142,7 @@
  * exactly the argument for sharing the element instead of re-implementing it.)
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { InfoDot } from './InfoDot';
 import { PrefsIcon } from './PrefsIcon';
 import { useLatched } from './motion';
 import type { PanelDefinition } from '../dashboard/types';
@@ -184,14 +182,14 @@ import { Collapse } from './motion';
 import { requestDeposit, requestTransfer, requestWithdraw } from './account/actions';
 import './Portfolio.css';
 import {
-  Card, EquityCurve, Group, Row, Stat, fmtCompactUsd, fmtDay, type CurveWindow,
+  Card, EquityCurve, Group, Meter, PeriodSeg, Row, Stat, fmtCompactUsd, fmtDay, type CurveWindow, type Period,
 } from './portfolio/parts';
 import { fmtFixed } from '../numStyle';
 
 /* The design system and the curve live in ./portfolio/parts (so that using a
    Card does not load this page); they are still exported from here. */
-export { Card, EquityCurve, Group, Row, Stat, Tag, fmtCompactUsd, fmtDay } from './portfolio/parts';
-export type { CurveWindow } from './portfolio/parts';
+export { Card, EquityCurve, Group, Meter, PeriodSeg, Row, Stat, Tag, fmtCompactUsd, fmtDay } from './portfolio/parts';
+export type { CurveWindow, Period } from './portfolio/parts';
 
 // =============================================================================
 //  1. THE MODEL - every derived number on this page is built here, once.
@@ -867,8 +865,6 @@ function useVolume14d(address: string | null): {
 //  3. PERIOD MATHS - everything derived from the venue's daily PnL series.
 // =============================================================================
 
-export type Period = '24H' | '7D' | '14D' | '30D' | '90D' | 'ALL';
-const PERIODS: Period[] = ['7D', '30D', '90D', 'ALL'];
 const PERIOD_DAYS: Record<Period, number | null> = { '24H': 1, '7D': 7, '14D': 14, '30D': 30, '90D': 90, ALL: null };
 
 /* ---------------------------------------------------------------------------
@@ -1327,48 +1323,6 @@ export function fmtCompactSigned(v: number): string {
   // Each step at the figure that would round up into the next ($999.6 is $1.0K, not $1000).
   const body = a >= 999_950 ? `${fmtFixed(a / 1e6, 1)}M` : a >= 999.5 ? `${fmtFixed(a / 1e3, 1)}K` : a >= 99.995 ? fmtFixed(a, 0) : fmtFixed(a, 2);
   return `${sign}$${body}`;
-}
-
-/**
- * The period selector, in one place because three headers carry it and they
- * must not drift apart. Selection is amber text on a filled control - the
- * label never changes weight, so the group cannot re-flow under the cursor.
- */
-export function PeriodSeg({ period, onPeriod, label }: {
-  period: Period; onPeriod: (p: Period) => void; label: string;
-}) {
-  return (
-    <div className="pf-seg" role="tablist" aria-label={label}>
-      {PERIODS.map((p) => (
-        <button
-          key={p}
-          type="button"
-          role="tab"
-          aria-selected={p === period}
-          className={`pf-ctl ${p === period ? 'is-on' : ''}`}
-          onClick={() => onPeriod(p)}
-        >
-          {p}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/**
- * A meter, animated by TRANSFORM.
- *
- * Never width. A width transition re-runs layout on every frame of every tick of
- * the mark feed, and on this page there can be fifty of these on screen at once;
- * a transform is composited and costs nothing. `--pf-v` is the 0..1 fraction.
- */
-export function Meter({ value, tone, label }: { value: number; tone: string; label?: string }) {
-  const v = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
-  return (
-    <div className="pf-meter" role="img" aria-label={label ?? `${fmtFixed(v * 100, 1)}%`}>
-      <span className={`pf-meter__fill pf-meter__fill--${tone}`} style={{ transform: `scaleX(${v})` }} />
-    </div>
-  );
 }
 
 /**
@@ -2183,7 +2137,7 @@ function ValueCard({ m, address, equity, historyNote, liveEquity }: {
         : !equity.accountId ? <div className="pf-chart pf-chart--empty"><p>No SoDEX account for this wallet.</p></div>
         : equityCurve ? (
           <>
-            <EquityCurve win={equityCurve} tone="equity" />
+            <EquityCurve win={equityCurve} tone="equity" privacy="equity" />
           </>
         )
         : <div className="pf-chart pf-chart--empty"><p>Fewer than two daily points in {equityPeriod}.</p></div>}
@@ -2269,6 +2223,7 @@ function PerformanceChartCard({
    * fill-derived curve - and every other option swaps in the venue's published
    * series without changing anything else about the card. */
   const [airdrops, setAirdrops] = useStored<boolean>('ot.pf.pnl.airdrops', false);
+  const maskPnl = useMask('pnl');
   /** Chart or calendar of daily PnL - remembered. */
   const [view, setView] = useStored<'chart' | 'calendar'>('vs.pf.pnl.view', 'chart');
   const venueCurve = venue.points && !historyNote
@@ -2308,7 +2263,7 @@ function PerformanceChartCard({
       <div className="pf-readout">
         <span className="pf-readout__label">{SERIES.find(([id]) => id === mode)?.[1]} P&amp;L · {period}</span>
         <span className={`pf-readout__value ${change === null ? '' : signClass(change)}`}>
-          {change === null ? DASH : fmtSigned(change)}
+          {maskPnl(change === null ? DASH : fmtSigned(change))}
         </span>
 
       </div>
@@ -2319,7 +2274,7 @@ function PerformanceChartCard({
         : venue.error ? <div className="pf-chart pf-chart--empty"><ReadFailed what="PnL history" error={venue.error} /></div>
         : !venue.accountId ? <div className="pf-chart pf-chart--empty"><p>No SoDEX account for this wallet.</p></div>
         : view === 'calendar' ? <CrossFadeCal points={venue.points ?? []} mode={mode} />
-        : venueCurve ? <EquityCurve win={venueCurve} />
+        : venueCurve ? <EquityCurve win={venueCurve} privacy="pnl" />
         : <div className="pf-chart pf-chart--empty"><p>Fewer than two daily points in {period}.</p></div>}
 
       <div className="pf-statstrip">
@@ -2908,13 +2863,8 @@ const CheckGlyph = () => (
   <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.8" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
 );
 
-export function InfoDot({ title }: { title: string }) {
-  return (
-    <span className="pfa__info" title={title} aria-label={title}>
-      <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.2" /><path d="M8 7.2v4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /><circle cx="8" cy="5" r="0.8" fill="currentColor" /></svg>
-    </span>
-  );
-}
+// The (i) moved to its own module so the Bots pages use it without loading this one (owner 2026-11-08 glossary).
+export { InfoDot };
 
 /** The detail sheet: every place the money is, coin by coin, the fee rate, and the account-value chart. */
 function EquityDetails({ c, eq, vol }: { c: PortfolioContext; eq: EquityParts; vol: number | null }) {
@@ -3230,7 +3180,7 @@ function PortfolioChart({ c }: { c: PortfolioContext }) {
       action={<PeriodSeg period={c.period} onPeriod={c.setPeriod} label="Chart period" />}
     >
       {curve ? (
-        <EquityCurve win={curve} tone="equity" />
+        <EquityCurve win={curve} tone="equity" privacy="equity" />
       ) : (
         <p className="pf-note">
           {c.address ? 'Loading the venue series…' : 'Connect a wallet to see the curve.'}

@@ -24,13 +24,35 @@ import {
   type Network,
 } from '../../sodex-core/src/index.ts';
 import { abortController, sleep, timers, type FetchLike, type RequestInitLike, type ResponseLike } from './io.ts';
-import { parseMarkets } from './markets.ts';
+import { parseMarkets, parseSpotMarkets } from './markets.ts';
 import type { FollowerSnapshot, LeaderRead, MarginChoice, MarketInfo } from './types.ts';
 
 export class OutcomeUnknownError extends Error {
   override name = 'OutcomeUnknownError';
   readonly outcomeUnknown = true;
+  /**
+   * SoDEX's gateway answered HTTP 503, or gave no answer while SoDEX is in maintenance (SodexClient.maintenance):
+   * most likely never placed. Still looked up, never re-sent; the algo runtime settles such an order soon after
+   * SoDEX is back once SoDEX lists it nowhere (instead of after UNLISTED_SETTLE_MS).
+   */
+  readonly maintenance: boolean;
+  constructor(message: string, maintenance = false) {
+    super(message);
+    this.maintenance = maintenance;
+  }
 }
+
+/** SoDEX in maintenance (the executor's watch, apps/executor/src/venue.ts): why the engines hold, since when, and when SoDEX expects to be back. */
+export interface VenueHold {
+  /** The words a held copy or algo shows. */
+  reason: string;
+  since: number;
+  /** SoDEX's own estimate (ms), or null. */
+  expectedEnd: number | null;
+}
+
+/** What a write that met SoDEX's maintenance says instead of "it may still have executed". */
+export const MAINTENANCE_UNKNOWN = 'SoDEX is in maintenance - this order was most likely not placed; it is checked again when SoDEX is back.';
 
 /**
  * Refused here, before anything was signed onto the wire: the local rate gate
@@ -41,8 +63,8 @@ export class OutcomeUnknownError extends Error {
 export class LocalRefusal extends SodexApiError {
   override name = 'LocalRefusal';
   readonly local = true;
-  constructor(message: string, path = '', readonly reason: 'rate' | 'account-rate' | 'not-allowed' = 'rate') {
-    super(reason === 'not-allowed' ? 403 : 429, `Not sent: ${message}`, reason === 'not-allowed' ? 403 : 429, path);
+  constructor(message: string, path = '', readonly reason: 'rate' | 'account-rate' | 'not-allowed' | 'maintenance' = 'rate') {
+    super(reason === 'not-allowed' ? 403 : reason === 'maintenance' ? 503 : 429, `Not sent: ${message}`, reason === 'not-allowed' ? 403 : reason === 'maintenance' ? 503 : 429, path);
   }
 }
 
@@ -293,17 +315,23 @@ export class AccountRate {
     this.book(id, n, now);
   }
 
-  /** ms until `n` more orders of account `id` fit under `share` of both windows (0: now). */
-  waitMs(id: number, n: number, share = 1, now = Date.now()): number {
+  /**
+   * ms until `n` more orders of account `id` fit under `share` of both windows (0: now). `alone`: a write larger than
+   * a whole window (a 39-order grid's cancel against 20 a second) goes once its window is empty instead of never -
+   * live 2026-11-12, such a cancel waited forever and held every later write of the account behind it.
+   */
+  waitMs(id: number, n: number, share = 1, now = Date.now(), alone = false): number {
     if (!(id > 0) || !(n > 0)) return 0;
     const h = this.window(id, now);
     const c = this.counts(id, now);
     let wait = 0;
-    if (c.second + n > this.perSecond * share) {
+    const capS = this.perSecond * share;
+    const capM = this.perMinute * share;
+    if (c.second + n > capS && !(alone && n > capS && c.second === 0)) {
       const inSecond = h.filter((x) => now - x.at < 1_000);
       wait = Math.max(wait, inSecond.length ? 1_000 - (now - inSecond[0]!.at) + 1 : 1);
     }
-    if (c.minute + n > this.perMinute * share) wait = Math.max(wait, h.length ? 60_000 - (now - h[0]!.at) + 1 : 1);
+    if (c.minute + n > capM && !(alone && n > capM && c.minute === 0)) wait = Math.max(wait, h.length ? 60_000 - (now - h[0]!.at) + 1 : 1);
     return wait;
   }
 
@@ -507,7 +535,7 @@ export class SendQueue {
           wait = Math.min(wait, 250);
           break; // the minute is full: nothing of a lower class jumps ahead
         }
-        const w = this.rate.waitMs(it.accountId, it.orders, 1, now);
+        const w = this.rate.waitMs(it.accountId, it.orders, 1, now, true);
         if (w > 0) {
           wait = Math.min(wait, w);
           continue; // this account waits for its own order rate; others go on
@@ -569,6 +597,9 @@ export const ALLOWED_WRITES: ReadonlyArray<{ method: string; path: string }> = [
   { method: 'POST', path: '/api/v1/perps/trade/orders' },
   { method: 'DELETE', path: '/api/v1/perps/trade/orders' },
   { method: 'POST', path: '/api/v1/perps/trade/leverage' },
+  // Spot bots (2026-11-19): spot limit orders and their cancels, nothing else on spot (no transfer, no withdrawal).
+  { method: 'POST', path: '/api/v1/spot/trade/orders/batch' },
+  { method: 'DELETE', path: '/api/v1/spot/trade/orders/batch' },
 ];
 
 /** What a signed write is, read from its body: its account, how many orders, and whether it only protects. */
@@ -588,20 +619,23 @@ const laneOf = (accountId: number, method: string, body: string | undefined): nu
   }
 };
 
-export function writeShape(method: string, path: string, body: string | undefined): { accountId: number; orders: number; priority: WritePriority } {
-  let p: { accountID?: unknown; orders?: unknown; cancels?: unknown } = {};
+export function writeShape(method: string, path: string, body: string | undefined): { accountId: number; orders: number; priority: WritePriority; symbolId: number } {
+  let p: { accountID?: unknown; orders?: unknown; cancels?: unknown; symbolID?: unknown } = {};
   try {
     p = body ? (JSON.parse(body) as typeof p) : {};
   } catch {
     p = {};
   }
   const accountId = Number(p.accountID) || 0;
-  if (method === 'DELETE') return { accountId, orders: Array.isArray(p.cancels) ? p.cancels.length : 1, priority: 'protect' };
+  // The market it is for (the write latency per bot: one live bot per account and market): the body's, else its first order's or cancel's.
+  const first = (x: unknown): number => (Array.isArray(x) && x[0] && typeof x[0] === 'object' ? Number((x[0] as { symbolID?: unknown }).symbolID) || 0 : 0);
+  const symbolId = Number(p.symbolID) || first(p.orders) || first(p.cancels);
+  if (method === 'DELETE') return { accountId, orders: Array.isArray(p.cancels) ? p.cancels.length : 1, priority: 'protect', symbolId };
   if (Array.isArray(p.orders)) {
     const all = p.orders as Array<{ reduceOnly?: unknown }>;
-    return { accountId, orders: all.length, priority: all.length > 0 && all.every((o) => o && o.reduceOnly === true) ? 'protect' : 'open' };
+    return { accountId, orders: all.length, priority: all.length > 0 && all.every((o) => o && o.reduceOnly === true) ? 'protect' : 'open', symbolId };
   }
-  return { accountId, orders: 1, priority: 'open' };
+  return { accountId, orders: 1, priority: 'open', symbolId };
 }
 
 /** A Retry-After header, in ms (seconds or an HTTP date); null when absent or unreadable. */
@@ -642,7 +676,7 @@ export interface SodexClientOptions {
   /** One send lane per account and market instead of per account: a cancel on one market does not wait for a write on another. Nonces need no order within SoDEX's window of 100. */
   lanesByMarket?: boolean;
   /** Each signed write's timing, for measuring the order path: time in the send queue, on the wire, the answer. */
-  onWrite?: (w: { method: string; path: string; queueMs: number; wireMs: number; status: number }) => void;
+  onWrite?: (w: { method: string; path: string; queueMs: number; wireMs: number; status: number; accountId: number; symbolId: number }) => void;
   fetch: FetchLike;
   budget?: WeightBudget;
   /** Per-account order rate (default: SoDEX's 20/s, 600/min). */
@@ -671,6 +705,12 @@ export class SodexClient {
   readonly queue: SendQueue;
   /** How SoDEX's REST has answered lately (reachability, for the health check and alerts). */
   readonly reach: SodexReach = { lastOkAt: 0, lastFailAt: 0, failingSince: 0, lastError: null };
+  /**
+   * Set by the executor's maintenance watch while SoDEX is in maintenance (null otherwise): an opening order is
+   * refused here (LocalRefusal 'maintenance': nothing sent), and a write that gets no answer or a 5xx says so in
+   * MAINTENANCE_UNKNOWN's words instead of "it may still have executed".
+   */
+  maintenance: VenueHold | null = null;
   private readonly fetch: FetchLike;
   private readonly readTimeoutMs: number;
   private readonly writeTimeoutMs: number;
@@ -767,8 +807,12 @@ export class SodexClient {
       throw new LocalRefusal(`${req.method} ${req.gatewayPath} is not an action this copier sends`, req.gatewayPath, 'not-allowed');
     }
     const shape = writeShape(req.method, req.gatewayPath, req.body);
+    const cls = sendClass(req.method, req.gatewayPath, shape.priority);
+    // Nothing that opens goes into SoDEX's maintenance (the runtimes hold before this; this is the last gate).
+    // Closes, stops, cancels and leverage still go: they only ever protect, and SoDEX may already answer again.
+    if (this.maintenance && cls === 'open') throw new LocalRefusal('SoDEX is in maintenance; nothing new is sent until it is back', req.gatewayPath, 'maintenance');
     // Weight of a signed write: 1 + floor(N/40) for a batch of N (research 01); the queue books it.
-    return this.queue.submit(sendClass(req.method, req.gatewayPath, shape.priority), shape.accountId, shape.orders, ((enqueued) => () => this.transmit<T>(req, enqueued))(Date.now()), req.gatewayPath, this.lanesByMarket ? laneOf(shape.accountId, req.method, req.body) : shape.accountId);
+    return this.queue.submit(cls, shape.accountId, shape.orders, ((enqueued) => () => this.transmit<T>(req, enqueued, shape.accountId, shape.symbolId))(Date.now()), req.gatewayPath, this.lanesByMarket ? laneOf(shape.accountId, req.method, req.body) : shape.accountId);
   }
 
   /** The request as it goes out: as built, or through the fast door (fastDoor) when it is a perps order or cancel. */
@@ -812,7 +856,7 @@ export class SodexClient {
   }
 
   /** One signed write on the wire (the queue decides when). */
-  private async transmit<T>(req: Pick<BuiltRequest, 'method' | 'gatewayPath' | 'headers' | 'body'>, enqueued = Date.now()): Promise<T> {
+  private async transmit<T>(req: Pick<BuiltRequest, 'method' | 'gatewayPath' | 'headers' | 'body'>, enqueued = Date.now(), accountId = 0, symbolId = 0): Promise<T> {
     const ctl = abortController();
     const timer = timers.after(this.writeTimeoutMs, () => ctl.abort());
     const sentAt = Date.now();
@@ -824,24 +868,56 @@ export class SodexClient {
         : await this.fetch(url, { ...init, signal: ctl.signal });
     } catch (e) {
       this.unreached(e);
+      if (this.maintenance) throw new OutcomeUnknownError(MAINTENANCE_UNKNOWN, true);
       throw new OutcomeUnknownError(`SoDEX did not answer (${String(e).slice(0, 120)}); the request may still have executed.`);
     } finally {
       timers.cancel(timer);
     }
     const text = await res.text().catch(() => '');
-    this.onWrite?.({ method: req.method, path: req.gatewayPath, queueMs: sentAt - enqueued, wireMs: Date.now() - sentAt, status: res.status });
+    this.onWrite?.({ method: req.method, path: req.gatewayPath, queueMs: sentAt - enqueued, wireMs: Date.now() - sentAt, status: res.status, accountId, symbolId });
     this.observe(res, text, req.gatewayPath, sentAt);
     // Cloudflare's 1015 page is HTML: refused at the edge, it never reached the exchange.
     if (isIpRateLimited(res.status, text)) throw new IpRateLimitedError(req.gatewayPath);
     const unreadable = res.status < 400 && text.trim() !== '' && !/^[\[{]/.test(text.trim());
     if (res.status >= 500 || unreadable) {
-      throw new OutcomeUnknownError(`SoDEX answered HTTP ${res.status} after receiving the request; it may still have executed.`);
+      // HTTP 503 is SoDEX's gateway turning requests away (its maintenance answers every route so): flagged, so the
+      // algo runtime settles the order promptly once SoDEX is back and lists it nowhere. Still never re-sent.
+      if (this.maintenance && res.status >= 500) throw new OutcomeUnknownError(MAINTENANCE_UNKNOWN, true);
+      throw new OutcomeUnknownError(`SoDEX answered HTTP ${res.status} after receiving the request; it may still have executed.`, res.status === 503);
     }
     return parseEnvelope<T>(res.status, text, req.gatewayPath);
   }
 
   async markets(): Promise<MarketInfo[]> {
     return parseMarkets(await this.get<unknown>('/api/v1/perps/markets/symbols'));
+  }
+
+  /** SoDEX's spot markets (engine 'spot'; their own fees, ticks and minimums). */
+  async spotMarkets(): Promise<MarketInfo[]> {
+    return parseSpotMarkets(await this.get<unknown>('/api/v1/spot/markets/symbols'));
+  }
+
+  /** Every spot market's mid (best bid and ask, GET /api/v1/spot/markets/bookTickers: symbol, bidPx, askPx). */
+  async spotMids(): Promise<Array<{ symbol: string; price: number }>> {
+    const rows = await this.get<Array<{ symbol?: string; bidPx?: string; askPx?: string }>>('/api/v1/spot/markets/bookTickers');
+    return (rows ?? [])
+      .map((r) => ({ symbol: String(r.symbol ?? ''), bid: Number(r.bidPx), ask: Number(r.askPx) }))
+      .filter((r) => r.symbol && r.bid > 0 && r.ask >= r.bid)
+      .map((r) => ({ symbol: r.symbol, price: (r.bid + r.ask) / 2 }));
+  }
+
+  /**
+   * The wallet's spot balances by coin (GET /api/v1/spot/accounts/{a}/state, rows B {a: coin, t: total, l: locked in
+   * orders}; read 2026-11-19). Coin names as SoDEX gives them ('vUSDC', 'vBTC'). An account SoDEX never saw: {}.
+   */
+  async spotBalances(address: string): Promise<Record<string, { total: number; locked: number }>> {
+    const st = await this.get<{ B?: Array<{ a?: string; t?: string; l?: string }> | null } | null>(`/api/v1/spot/accounts/${address.toLowerCase()}/state`);
+    const out: Record<string, { total: number; locked: number }> = {};
+    for (const r of st?.B ?? []) {
+      const t = Number(r.t);
+      if (typeof r.a === 'string' && Number.isFinite(t)) out[r.a] = { total: t, locked: Number(r.l) || 0 };
+    }
+    return out;
   }
 
   /** Every market's mark, and its open interest in the coin (`openInterest`, null when absent). */
@@ -883,7 +959,9 @@ export class SodexClient {
    */
   async fills(address: string, symbol: string, since: number, until?: number): Promise<Array<{ clOrdID: string | null; side: 'buy' | 'sell'; qty: number; price: number; time: number }>> {
     const end = until !== undefined && Number.isFinite(until) ? `&endTime=${Math.max(0, Math.floor(until))}` : '';
-    const path = `/api/v1/perps/accounts/${address.toLowerCase()}/trades?symbol=${encodeURIComponent(symbol)}&startTime=${Math.max(0, Math.floor(since))}${end}&limit=100`;
+    // A spot market ('vBTC_vUSDC': a spot bot) is read from the spot trades, the same rows (read 2026-11-19).
+    const engine = symbol.includes('_') ? 'spot' : 'perps';
+    const path = `/api/v1/${engine}/accounts/${address.toLowerCase()}/trades?symbol=${encodeURIComponent(symbol)}&startTime=${Math.max(0, Math.floor(since))}${end}&limit=100`;
     const rows = await this.get<unknown>(path, weightFor(path, 100));
     const list = Array.isArray(rows) ? rows : ((rows as { trades?: unknown[] } | null)?.trades ?? []);
     return (list as Array<Record<string, unknown>>)
@@ -918,18 +996,18 @@ export class SodexClient {
   }
 
   /** Whether `keyAddress` is registered under `name` and not expired. */
-  async keyRegistered(owner: string, name: string, keyAddress: string, now = Date.now()): Promise<{ ok: boolean; expiresAt: number | null }> {
-    const rows = await this.apiKeys(owner, 'perps');
+  async keyRegistered(owner: string, name: string, keyAddress: string, now = Date.now(), engine: 'spot' | 'perps' = 'perps'): Promise<{ ok: boolean; expiresAt: number | null }> {
+    const rows = await this.apiKeys(owner, engine);
     const row = rows.find((r) => r.name === name);
     if (!row || row.publicKey.toLowerCase() !== keyAddress.toLowerCase()) return { ok: false, expiresAt: null };
     if (row.expiresAt && row.expiresAt <= now) return { ok: false, expiresAt: row.expiresAt };
     return { ok: true, expiresAt: row.expiresAt || null };
   }
 
-  /** The perps builder-fee ceiling the account approved for `builderId` (null: none). */
-  async builderApproval(owner: string, builderId: number): Promise<number | null> {
+  /** The builder-fee ceiling the account approved for `builderId` on `engine` (null: none). */
+  async builderApproval(owner: string, builderId: number, engine: 'spot' | 'perps' = 'perps'): Promise<number | null> {
     const data = await this.get<unknown>(`/api/v1/user/${owner.toLowerCase()}/builders`);
-    return approvedBuilderRates(data, builderId).perps;
+    return approvedBuilderRates(data, builderId)[engine];
   }
 }
 

@@ -34,6 +34,7 @@ import { skipReasonLabel, type SimTrade } from './sim';
 import { fmtSignedPct, fmtSignedUsd, fmtSize } from './setup';
 import type { CopyContext } from './useCopy';
 import { fmtPlain } from '../../numStyle';
+import { shareCard, useShareBuildersPrefetch } from '../share/host';
 
 /* ------------------------------------------------------------ helpers ----- */
 
@@ -152,6 +153,7 @@ function sizingOf(v: CopyView): string {
 }
 
 function MyCopies({ src: c, rows, onActivity }: { src: CopiesSource; rows: CopyRow[]; onActivity: (id: string) => void }) {
+  useShareBuildersPrefetch();
   const { confirm, dialog } = useConfirm();
   const [busy, setBusy] = useState<string | null>(null);
   const live = rows.filter((r) => r.view.subscription.status !== 'stopped');
@@ -264,6 +266,13 @@ function MyCopies({ src: c, rows, onActivity }: { src: CopiesSource; rows: CopyR
                 <td className="num">
                   <span className="copy-acts">
                     <button type="button" className="pf-ctl" onClick={() => onActivity(s.id)}>Activity</button>
+                    <button
+                      type="button"
+                      className="pf-ctl"
+                      onClick={() => shareCard((b) => b.copyCard({ leader: lead.address, venue: VENUE_LABEL[lead.venue], pnl: v.pnl, pct: v.pnlPct, since: s.createdAt, multiplier: s.settings.multiplier ?? 1, orders: v.orders, realized: v.realizedPnl, paper: s.settings.paper, wallet: s.owner }))}
+                    >
+                      Share
+                    </button>
                     {s.status === 'active' && <button type="button" className="pf-ctl" disabled={busy === s.id} onClick={() => void act(r, 'pause')}>Pause</button>}
                     {(s.status === 'paused' || s.status === 'halted' || s.status === 'blocked') && (
                       <button type="button" className="pf-ctl" disabled={busy === s.id} onClick={() => void act(r, 'resume')}>Resume</button>

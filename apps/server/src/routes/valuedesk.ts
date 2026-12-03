@@ -30,11 +30,12 @@
  *   GET /api/vs/lbrow?venue=hyperliquid&address   (one leaderboard row from the index)
  *   GET /api/vs/wallet/fills?venue&address&from&to&limit   (a tracked wallet's fills from the index, up to what it holds - indexer/walletFills.ts)
  *   GET /api/vs/last-trades?venue=hyperliquid&addresses=a,b   (each wallet's newest indexed fill time: the copy cards' hint - indexer/walletFills.ts)
+ *   GET /api/vs/copy/cards?w=30d&keys=venue:0x...,...   (the Copy page's cards read ahead by the server, with their age - valuedesk/copyCards.ts)
  *   GET /api/vs/index/status   (the indexer's full diagnostics; never on a hosted server)
  *   GET /api/vs/index/health   (its health in numbers, for monitoring on the instance)
  */
 import { walletHistoryFor } from '../indexer/walletHistory.js';
-import { LAST_TRADES_MAX, lastTrades, walletFills } from '../indexer/walletFills.js';
+import { LAST_TRADES_MAX, lastTrades, walletFillsJson } from '../indexer/walletFills.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
   CORE_VENUES,
@@ -50,18 +51,26 @@ import {
 } from '../valuedesk/types.js';
 import { sodexProvider } from '../valuedesk/sodex/index.js';
 import { sodexOiExcluded } from '../valuedesk/sodex/oiExcluded.js';
+import { mmDaily } from '../valuedesk/sodex/mmDaily.js';
 import { hlInfo, hlLeaderboardRow, hyperliquidProvider } from '../valuedesk/hyperliquid/index.js';
 import { hlPriceSeries } from '../valuedesk/hyperliquid/price.js';
 import { ACCOUNT_DETAIL, arcusProvider, lighterProvider, nameSpotFills, tradexyzProvider } from '../valuedesk/extra/providers.js';
-import { applyCachedCurves, attachPodiumCurves } from '../valuedesk/curves.js';
-import { attachStats, markSodexTrades, type SodexTradeNote, boardPage, cohortDetail, cohortFocus, cohortMap, cohortWallets, cohortsReady, cohortsRead, excludedNow, indexerStatus, indexerStatusJudged, netPage } from '../indexer/read.js';
+import { applyCachedCurves, attachPodiumCurves, warmPodium } from '../valuedesk/curves.js';
+import type { BoardFilter, Side } from '../indexer/windows.js';
+import { CARDS_PER_REQUEST, CARD_VENUES, copyCards, isCardWindow } from '../valuedesk/copyCards.js';
+import { attachStats, markSodexTrades, type SodexTradeNote, boardPage, indexerStatus, indexerStatusJudged, keptStats, netPage } from '../indexer/read.js';
+import { cohortAnswer, cohortThreadState, type CohortJob } from '../indexer/cohortThread.js';
+import { sendPrepared, serverTiming } from '../perf.js';
 import { booksOverOi } from '../indexer/read.js';
 import { isCohortId, isSector, type CohortFilter, type CohortRange, type WalletSort } from '../valuedesk/cohorts/model.js';
-import { fineAskOf, fineDrawOf, isLiqRange, levFilterOf, liqAt, liqHeatmap, liqHeatmapFine, liqHeatmapOf, liqHistory, liqHistoryFine, liqWallets, walletHistoryFine, walletLiqs } from '../indexer/liqRead.js';
-import { TILE_FINAL_CACHE, TILE_INDEX_CACHE, TILE_WALLET_CACHE, keepLiqMetasWarm, liqTile, liqTileIndex, liqTileIndexOf, liqTileOf, tileAskOf } from '../indexer/liqTiles.js';
+import { fineAskOf, fineDrawOf, isLiqRange, levFilterOf, liqHeatmap } from '../indexer/liqRead.js';
+import { barHeatmap, isBarRes } from '../valuedesk/liquidations/bars.js';
+import { LiqBusy, liqJob, okJson } from '../indexer/liqHistThread.js';
+import { TILE_FINAL_CACHE, TILE_INDEX_CACHE, TILE_WALLET_CACHE, keepLiqMetasWarm, liqTile, liqTileIndex, liqTileIndexIn, liqTileIndexOf, liqTileOf, tileAskOf } from '../indexer/liqTiles.js';
 import { watchAddresses } from '../indexer/host.js';
-import { MAX_WINDOW_MS, activityCoverage, flowWalletFills, flowWindow, type MarketKind } from '../flow/read.js';
+import { MAX_WINDOW_MS, activityCoverage, flowWalletFills, flowWindow, type FlowAsk, type MarketKind } from '../flow/read.js';
 import type { FlowRole, FlowSide, FlowSort } from '../flow/codec.js';
+import { botMarkets, botRegime, keepBotMarketsWarm } from '../flow/botMarkets.js';
 import { BOARD_WINDOWS, type BoardWindow } from '../valuedesk/types.js';
 import { buildExplore, keepExploreWarm } from '../valuedesk/explore.js';
 import { buildScreener, keepScreenerWarm } from '../valuedesk/screener.js';
@@ -126,6 +135,46 @@ function flowWindowOf(q: Q): { coin: string; venues: Venue[]; kind: MarketKind; 
   return { coin, venues: cohortVenues(q), kind: q.kind === 'spot' ? 'spot' : 'perp', from, to: Math.min(to, Date.now() + 60_000) };
 }
 
+/**
+ * What a live channel (routes/liveHub.ts, on the /ws/liq socket) asks for, from the very path and query the web would
+ * read over HTTP: the same parsing as the routes below, so a pushed answer is the route's answer. Null: not a path that
+ * is pushed (the browser keeps polling it). Throws (statusCode 400) on a bad query, as the route would.
+ */
+export type LiveAsk =
+  | { kind: 'flow'; ask: FlowAsk }
+  | { kind: 'cohort'; job: CohortJob };
+
+export function liveAskOf(path: string, q: Q): LiveAsk | null {
+  switch (path) {
+    case '/api/vs/flow': {
+      const ask = flowWindowOf(q);
+      const role: FlowRole = q.role === 'taker' || q.role === 'maker' ? q.role : 'all';
+      const side: FlowSide = q.side === 'buy' || q.side === 'sell' ? q.side : 'all';
+      const sort: FlowSort = q.sort === 'fills' || q.sort === 'net' || q.sort === 'buy' || q.sort === 'sell' ? q.sort : 'volume';
+      const limit = Math.max(1, Math.min(500, Math.floor(Number(q.limit) || 100)));
+      const search = (q.q ?? '').trim().slice(0, 64);
+      return { kind: 'flow', ask: { ...ask, role, side, sort, limit, ...(search.length >= 3 ? { q: search } : {}) } };
+    }
+    case '/api/vs/cohorts':
+      return { kind: 'cohort', job: { op: 'cohorts', venues: cohortVenues(q), f: cohortFilter(q) } };
+    case '/api/vs/cohorts/map':
+      return { kind: 'cohort', job: { op: 'map', venues: cohortVenues(q), cohort: isCohortId(q.cohort) ? q.cohort : null } };
+    case '/api/vs/cohorts/detail': {
+      if (!isCohortId(q.cohort)) throw bad('Unknown cohort');
+      const range: CohortRange = q.range === '1d' || q.range === '30d' ? q.range : '7d';
+      return { kind: 'cohort', job: { op: 'detail', venues: cohortVenues(q), cohort: q.cohort, range, f: cohortFilter(q) } };
+    }
+    case '/api/vs/cohorts/focus': {
+      const f = cohortFilter(q);
+      if (!f.coin && !f.sector) throw bad('Name a coin or a sector');
+      const range: CohortRange = q.range === '1d' || q.range === '30d' ? q.range : '7d';
+      return { kind: 'cohort', job: { op: 'focus', venues: cohortVenues(q), f, range } };
+    }
+    default:
+      return null;
+  }
+}
+
 function venueOf(q: Q, allowAll: true): Venue | 'all';
 function venueOf(q: Q, allowAll: false): Venue;
 function venueOf(q: Q, allowAll: boolean): Venue | 'all' {
@@ -152,9 +201,25 @@ function numOf(v: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/**
+ * A cohort job (indexer/cohortThread.ts): the cohorts and the heatmap answers that read the books run on their own
+ * thread, and their JSON comes back whole - this thread neither builds nor parses it. A cohort answer the thread would
+ * give again is handed out from this thread's copy, with its body made once (cohortThread.ts cohortAnswer).
+ */
+async function sendCohortJob(reply: FastifyReply, job: CohortJob) {
+  const a = await cohortAnswer(job);
+  serverTiming(reply, 'thr', a.threadMs);
+  serverTiming(reply, 'memo', undefined, a.memo);
+  if (a.json === null) return fail(reply, new NotAvailable('The index is not running yet'));
+  if (a.body) return sendPrepared(reply, a.body());
+  return reply.type('application/json; charset=utf-8').send(a.json);
+}
+
 function fail(reply: FastifyReply, e: unknown) {
   const err = e as Error & { statusCode?: number };
   if (err.statusCode === 400) return reply.code(400).send({ ok: false, error: err.message });
+  // The liquidation history's thread is full or an ask ran too long (indexer/liqHistThread.ts): ask again shortly.
+  if (e instanceof LiqBusy) return reply.code(503).header('Retry-After', '5').send({ ok: false, code: 'busy', error: err.message });
   const code = e instanceof NotAvailable ? 'not_available' : 'upstream';
   return reply.code(200).send({ ok: false, code, error: err.message });
 }
@@ -169,10 +234,52 @@ function sortValue(r: TraderRow, sort: LeaderboardSort, window: Window): number 
   return typeof v === 'number' && Number.isFinite(v) ? v : Number.NEGATIVE_INFINITY;
 }
 
+/**
+ * The leaderboard pages asked lately (a published window's first page, no search), whose podium curves are read again
+ * ahead (curves.ts warmPodium): the page sends a second, serial `curves=1` read whenever the first answer's top three lack
+ * a curve - after each curve's ten minutes, one more round trip for the next visitor. Only pages asked within
+ * PODIUM_ASKED_MS, so nothing is read for a board nobody looks at.
+ */
+export const PODIUM_ASKED_MS = 10 * 60_000;
+const PODIUM_EVERY_MS = 15_000;
+const PODIUM_MAX = 32;
+interface PodiumAsk { set: Venue[]; net: boolean; window: Window; side: Side; filter: BoardFilter; at: number }
+const podiumAsked = new Map<string, PodiumAsk>();
+
+function notePodium(a: Omit<PodiumAsk, 'at'>): void {
+  const key = `${a.set.join(',')}|${a.net ? 'net' : 'single'}|${a.window}|${a.side}|${a.filter}`;
+  podiumAsked.delete(key);
+  podiumAsked.set(key, { ...a, set: [...a.set], at: Date.now() });
+  while (podiumAsked.size > PODIUM_MAX) podiumAsked.delete(podiumAsked.keys().next().value!);
+}
+
+/** One round of the podium warm-up: each page asked lately, its top three read as the route reads them. Exported for tests. */
+export async function warmPodiums(now = Date.now()): Promise<number> {
+  let filled = 0;
+  for (const [key, a] of [...podiumAsked]) {
+    if (now - a.at > PODIUM_ASKED_MS) { podiumAsked.delete(key); continue; }
+    const top = { limit: 3, offset: 0 };
+    const page = a.net ? netPage(a.set, a.window, a.side, a.filter, top) : boardPage(a.set, a.window, a.side, a.filter, top);
+    if (page) filled += await warmPodium(page.rows, a.window, now).catch(() => 0);
+  }
+  return filled;
+}
+
+function keepPodiumWarm(): () => void {
+  let running = false;
+  const timer = setInterval(() => {
+    if (running || !podiumAsked.size) return;
+    running = true;
+    void warmPodiums().finally(() => { running = false; });
+  }, PODIUM_EVERY_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 /** Explore and the screener's pools built before their first visitor and kept built while visited (index.ts, after the start). */
 export function keepValuedeskWarm(): () => void {
   const core = CORE_VENUES.map((v) => PROVIDERS[v]);
-  const stops = [keepExploreWarm(core), keepScreenerWarm(core), keepLiqMetasWarm()];
+  const stops = [keepExploreWarm(core), keepScreenerWarm(core), keepLiqMetasWarm(), keepBotMarketsWarm(), keepPodiumWarm()];
   return () => { for (const stop of stops) stop(); };
 }
 
@@ -199,11 +306,13 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const q = req.query as Q;
       const from = numOf(q.from);
       const to = numOf(q.to);
-      return await walletFills(venueOf(q, false), addressOf(q), {
+      // Sent as the kept JSON text (indexer/walletFills.ts THE KEPT ANSWERS): 5,000 fills are not serialized again per ask.
+      const body = await walletFillsJson(venueOf(q, false), addressOf(q), {
         ...(from !== undefined ? { from: Math.trunc(from) } : {}),
         ...(to !== undefined ? { to: Math.trunc(to) } : {}),
         limit: intOf(q.limit, 2000, 1, 100_000),
       });
+      return reply.type('application/json; charset=utf-8').send(body);
     } catch (e) {
       return fail(reply, e);
     }
@@ -217,7 +326,25 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const venue = venueOf(q, false);
       const list = (q.addresses ?? '').split(',').map((a) => a.trim().toLowerCase()).filter((a) => ADDRESS_RE.test(a));
       if (!list.length) throw bad('addresses= is required');
-      return { ok: true, at: lastTrades(venue, [...new Set(list)].slice(0, LAST_TRADES_MAX)) };
+      return { ok: true, at: await lastTrades(venue, [...new Set(list)].slice(0, LAST_TRADES_MAX)) };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // The Copy page's cards for one window, read ahead by this process (valuedesk/copyCards.ts): `w=7d|30d|all`,
+  // `keys=venue:0x...,...` up to 50. A card not held is left out (the browser reads the venue); each held one says its age.
+  app.get('/api/vs/copy/cards', async (req, reply) => {
+    try {
+      const q = req.query as Q;
+      const w = q.w ?? '30d';
+      if (!isCardWindow(w)) throw bad('w must be 7d, 30d or all');
+      const wallets = [...new Set((q.keys ?? '').split(','))].flatMap((k) => {
+        const [v, a] = k.trim().toLowerCase().split(':');
+        return v && a && (CARD_VENUES as readonly string[]).includes(v) && ADDRESS_RE.test(a) ? [{ venue: v as Venue, address: a }] : [];
+      }).slice(0, CARDS_PER_REQUEST);
+      if (!wallets.length) throw bad('keys= is required');
+      return { ok: true, w, cards: copyCards()?.answer(w, wallets) ?? {} };
     } catch (e) {
       return fail(reply, e);
     }
@@ -246,7 +373,9 @@ export async function valuedeskRoutes(app: FastifyInstance) {
         const set: Venue[] = listed.length ? [...new Set(listed)] : venue === 'all' ? [...VENUES] : [venue];
         const net = set.length > 1 && (q.view ?? (listed.length ? 'net' : 'single')) === 'net';
         const opts = { limit: Math.min(limit, 100), offset, q: search };
-        const page = net ? netPage(set, window, side, filter, opts) : boardPage(set, window, side, filter, opts);
+        const seen: { memo?: string } = {};
+        const page = net ? netPage(set, window, side, filter, opts, seen) : boardPage(set, window, side, filter, opts);
+        if (seen.memo) serverTiming(reply, 'memo', undefined, seen.memo);
         if (page) {
           // The rows on screen are read before anything else (indexer WATCH_PRIO).
           for (const v of set) {
@@ -257,6 +386,8 @@ export async function valuedeskRoutes(app: FastifyInstance) {
             // A netted row's curve is its venues' curves summed (curves.ts fillNet).
             applyCachedCurves(page.rows, window as Window);
             if (q.curves === '1') await attachPodiumCurves(page.rows, window as Window);
+            // Its podium's curves are read again ahead while it is visited, so the next visitor needs no curves=1 read.
+            if (!search) notePodium({ set, net, window: window as Window, side, filter });
           }
           return { ok: true, venue, window, sort: 'pnl' as const, ...page };
         }
@@ -508,7 +639,9 @@ export async function valuedeskRoutes(app: FastifyInstance) {
    * indexer publishes, wallet addresses and error text included. Local only: a
    * hosted server answers 404 to every caller (hosted.ts HOSTED_ROUTES).
    */
-  app.get('/api/vs/index/status', async () => ({ ok: true, status: indexerStatus() }));
+  // With this process's own counts: the cohort thread (jobs waiting, the longest, answers kept here) and the boards and
+  // netted pools kept between leaderboard reads.
+  app.get('/api/vs/index/status', async () => ({ ok: true, status: indexerStatus(), cohortThread: cohortThreadState(), kept: { ...keptStats } }));
 
   /**
    * The indexer's health, for monitoring: which streams are up, the loop lag,
@@ -526,10 +659,7 @@ export async function valuedeskRoutes(app: FastifyInstance) {
   app.get('/api/vs/cohorts', async (req, reply) => {
     try {
       const q = req.query as Q;
-      await cohortsReady();
-      const body = cohortsRead(cohortVenues(q), cohortFilter(q));
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return await sendCohortJob(reply, { op: 'cohorts', venues: cohortVenues(q), f: cohortFilter(q) });
     } catch (e) {
       return fail(reply, e);
     }
@@ -549,12 +679,19 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const ws = walletsOf(q);
       const fine = fineAskOf(q);
       if (typeof fine === 'string') throw bad(fine);
-      // The wallet filter and exact steps read the cohort load: never an old one (read.ts STALE_MAX_MS).
-      if (ws.length || fine) await cohortsReady();
+      // The wallet filter and exact steps read the cohort load (its thread; never an old load, read.ts STALE_MAX_MS).
       const side = q.side === 'long' || q.side === 'short' ? q.side : null;
-      const body = fine ? await liqHeatmapFine(coin, cohortVenues(q), fine, { wallets: new Set(ws), side, lev: levFilterOf(q.lev) })
-        : ws.length ? await liqHeatmapOf(coin, cohortVenues(q), ws) : await liqHeatmap(coin, cohortVenues(q));
+      const lev = levFilterOf(q.lev);
+      if (fine) return await sendCohortJob(reply, { op: 'liqFine', coin, venues: cohortVenues(q), ask: fine, wallets: ws, side, lev: lev ? [...lev] : null });
+      if (ws.length) return await sendCohortJob(reply, { op: 'liqOf', coin, venues: cohortVenues(q), wallets: ws });
+      const body = await liqHeatmap(coin, cohortVenues(q));
       if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
+      // `bar=fine|medium|coarse`: summed to that bar, the levels past the price left out (bars.ts barHeatmap) - the trade
+      // chart's Liquidation map draws at the Fine bar and needs a third of the buckets.
+      if (q.bar !== undefined && q.bar !== '') {
+        if (!isBarRes(q.bar)) throw bad('bar= must be fine, medium or coarse');
+        return { ok: true, ...barHeatmap(body, q.bar), overOi: booksOverOi(cohortVenues(q), coin) };
+      }
       return { ok: true, ...body, overOi: booksOverOi(cohortVenues(q), coin) };
     } catch (e) {
       return fail(reply, e);
@@ -571,10 +708,8 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       if (!coin) throw bad('coin= is required');
       if (q.side !== 'long' && q.side !== 'short') throw bad('side= must be long or short');
       if (!(from >= 0) || !(to > from)) throw bad('from= and to= must be a price range');
-      await cohortsReady();
-      const body = await liqWallets(coin, cohortVenues(q), q.side, from, to, 25, walletsOf(q), levFilterOf(q.lev));
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      const lev = levFilterOf(q.lev);
+      return await sendCohortJob(reply, { op: 'liqWallets', coin, venues: cohortVenues(q), side: q.side, from, to, limit: 25, wallets: walletsOf(q), lev: lev ? [...lev] : null });
     } catch (e) {
       return fail(reply, e);
     }
@@ -586,10 +721,7 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const q = req.query as Q;
       const ws = walletsOf(q);
       if (!ws.length) throw bad('wallets= is required: up to 10 0x addresses, comma separated');
-      await cohortsReady();
-      const body = await walletLiqs(ws, cohortVenues(q));
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, wallets: ws, asOf: body.asOf, positions: body.positions };
+      return await sendCohortJob(reply, { op: 'positions', venues: cohortVenues(q), wallets: ws });
     } catch (e) {
       return fail(reply, e);
     }
@@ -620,28 +752,30 @@ export async function valuedeskRoutes(app: FastifyInstance) {
         const t1 = Number.isFinite(v) ? Math.max(t0 - 1, Math.min(Number(q.t1), v)) : Number(q.t1);
         // Some wallets: their positions from the change log at each snapshot the index lists, as at
         // the snapshots' own step (liqRead.ts walletHistoryFine); kept as the wallet tiles are.
+        // Built on the liquidation history's own thread (indexer/liqHistThread.ts): never on this one.
         if (ws.length) {
           const draw = fineDrawOf(q, fine.step);
           if (typeof draw === 'string') throw bad(draw);
           const venues = cohortVenues(q);
           const idx = await liqTileIndex(coin, venues);
-          const body = walletHistoryFine(coin, venues, ws, (idx?.points ?? []).filter((x) => x.t >= t0 && x.t <= t1), fine, draw);
+          const snaps = (idx?.points ?? []).filter((x) => x.t >= t0 && x.t <= t1).map((x) => ({ t: x.t, p: x.p }));
+          const body = okJson(await liqJob({ kind: 'walletFine', coin, venues: [...venues], wallets: [...ws], snaps, ask: fine, draw }));
           if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
           reply.header('Cache-Control', TILE_WALLET_CACHE);
-          return { ok: true, ...body };
+          return reply.type('application/json; charset=utf-8').send(body);
         }
         // A tile of the historical view (`every=` / `pool=`, liqRead.ts FineDraw): one ending before
         // the slot still filling (no `v=`) never changes, and is kept a day as the snapshots' tiles are.
         const draw = fineDrawOf(q, fine.step);
         if (typeof draw === 'string') throw bad(draw);
-        const body = liqHistoryFine(coin, cohortVenues(q), t0, t1, fine, draw);
+        const body = okJson(await liqJob({ kind: 'fine', coin, venues: [...cohortVenues(q)], t0, t1, ask: fine, draw }));
         if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
         if (draw) reply.header('Cache-Control', q.v === undefined && t1 < Date.now() - 30 * 60_000 ? TILE_FINAL_CACHE : TILE_INDEX_CACHE);
-        return { ok: true, ...body };
+        return reply.type('application/json; charset=utf-8').send(body);
       }
-      const body = liqHistory(coin, cohortVenues(q), isLiqRange(q.range) ? q.range : '1d', ws);
+      const body = okJson(await liqJob({ kind: 'history', coin, venues: [...cohortVenues(q)], range: isLiqRange(q.range) ? q.range : '1d', wallets: [...ws], known: null }));
       if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return reply.type('application/json; charset=utf-8').send(body);
     } catch (e) {
       return fail(reply, e);
     }
@@ -661,9 +795,15 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       // Some wallets: their history rebuilt once and cut into the same tiles (liqTiles.ts liqTileIndexOf).
       const ws = walletsOf(q);
       if (q.tt === undefined) {
-        const body = ws.length ? await liqTileIndexOf(coin, cohortVenues(q), ws) : await liqTileIndex(coin, cohortVenues(q));
+        // Every wallet: an index not ready within a few seconds (a venue set read for the first time) is answered with
+        // how far it is - never cached, the view asks again shortly - and its walk goes on (liqTiles.ts liqTileIndexIn).
+        const body = ws.length ? await liqTileIndexOf(coin, cohortVenues(q), ws) : await liqTileIndexIn(coin, cohortVenues(q));
         if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-        reply.header('Cache-Control', ws.length ? TILE_WALLET_CACHE : TILE_INDEX_CACHE);
+        if ('building' in body) {
+          const { done, of } = body.building;
+          return { ok: false, code: 'building', error: `Reading the snapshots: ${done} of ${of}`, done, of };
+        }
+        reply.header('Cache-Control', body.partial ? 'no-store' : ws.length ? TILE_WALLET_CACHE : TILE_INDEX_CACHE);
         return { ok: true, ...body };
       }
       const ask = tileAskOf(q);
@@ -693,9 +833,9 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       if (!(t > 0) || t > Date.now() + 60_000) throw bad('t= must be a time in ms, not in the future');
       if (!(from >= 0) || !(to > from)) throw bad('from= and to= must be a price range');
       const side = q.side === 'long' || q.side === 'short' ? q.side : 'both';
-      const body = liqAt(coin, cohortVenues(q), t, from, to, side, walletsOf(q), 100, levFilterOf(q.lev));
+      const body = okJson(await liqJob({ kind: 'at', coin, venues: [...cohortVenues(q)], t, from, to, side, wallets: [...walletsOf(q)], limit: 100, lev: levFilterOf(q.lev) }));
       if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return reply.type('application/json; charset=utf-8').send(body);
     } catch (e) {
       return fail(reply, e);
     }
@@ -719,6 +859,42 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const body = await flowWindow({ ...ask, role, side, sort, limit, ...(search.length >= 3 ? { q: search } : {}) });
       if (!body) return fail(reply, new NotAvailable('The trade flow is not recorded yet'));
       reply.header('Cache-Control', body.final ? FLOW_FINAL_CACHE : FLOW_LIVE_CACHE);
+      return { ok: true, ...body };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  /**
+   * What a new small market-making bot pays per $1M all-in on every SoDEX perp, from public prints (flow/botMarkets.ts,
+   * docs/BOTS-UI.md): fees minus the 30 s markout of the market's small makers. `window=1h|6h|24h|7d`. Kept 5 min.
+   */
+  app.get('/api/vs/bots/markets', async (req, reply) => {
+    try {
+      const q = req.query as Q;
+      const window = q.window === '7d' || q.window === '6h' || q.window === '1h' ? q.window : '24h';
+      const body = await botMarkets(window);
+      if (!body) return fail(reply, new NotAvailable('The trade flow is not recorded yet'));
+      reply.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return { ok: true, ...body };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  /**
+   * The regime board (Explore): the last `window=1h|6h|24h|7d` bucket by bucket for one SoDEX market or all of them (`symbol=ALL`): market
+   * volume, what 1002 and 23342 took, volatility (flow/botMarkets.ts botRegime). Same 5 min answer as /bots/markets.
+   */
+  app.get('/api/vs/bots/regime', async (req, reply) => {
+    try {
+      const q = req.query as Q;
+      const symbol = (q.symbol ?? 'ALL').trim();
+      if (!/^[A-Za-z0-9]{1,20}(-[A-Za-z]{1,8})?$/.test(symbol)) throw bad('symbol= must be ALL or a SoDEX market');
+      const win = q.window === '1h' || q.window === '6h' || q.window === '24h' ? q.window : '7d';
+      const body = await botRegime(symbol, win);
+      if (!body) return fail(reply, new NotAvailable('The trade flow is not recorded yet'));
+      reply.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=30');
       return { ok: true, ...body };
     } catch (e) {
       return fail(reply, e);
@@ -764,10 +940,7 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const q = req.query as Q;
       if (!isCohortId(q.cohort)) return fail(reply, new NotAvailable('Unknown cohort'));
       const range: CohortRange = q.range === '1d' || q.range === '30d' ? q.range : '7d';
-      await cohortsReady();
-      const body = cohortDetail(cohortVenues(q), q.cohort, range, cohortFilter(q));
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return await sendCohortJob(reply, { op: 'detail', venues: cohortVenues(q), cohort: q.cohort, range, f: cohortFilter(q) });
     } catch (e) {
       return fail(reply, e);
     }
@@ -829,8 +1002,7 @@ export async function valuedeskRoutes(app: FastifyInstance) {
    */
   app.get('/api/vs/excluded', async (_req, reply) => {
     try {
-      await cohortsReady();
-      return { ok: true, wallets: excludedNow() };
+      return await sendCohortJob(reply, { op: 'excluded' });
     } catch (e) {
       return fail(reply, e);
     }
@@ -848,14 +1020,26 @@ export async function valuedeskRoutes(app: FastifyInstance) {
     }
   });
 
+  /**
+   * SoPoints difficulty: per UTC day, the volume of SoDEX accounts 1002 + 23342 and the open interest of SoDEX's internal
+   * pair (valuedesk/sodex/mmDaily.ts), to take out of the platform's figures. `from` = ms; at most 400 days back.
+   */
+  app.get('/api/vs/sodex/mm-daily', async (req, reply) => {
+    const q = req.query as { from?: string };
+    const from = Math.max(Date.now() - 400 * 86_400_000, Number(q.from) || Date.now() - 90 * 86_400_000);
+    try {
+      reply.header('Cache-Control', 'public, max-age=600');
+      return { ok: true, ...(await mmDaily(from)) };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   /** The market map: every asset held, grouped by sector (`cohort=` for one cohort's positions). */
   app.get('/api/vs/cohorts/map', async (req, reply) => {
     try {
       const q = req.query as Q;
-      await cohortsReady();
-      const body = cohortMap(cohortVenues(q), isCohortId(q.cohort) ? q.cohort : null);
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return await sendCohortJob(reply, { op: 'map', venues: cohortVenues(q), cohort: isCohortId(q.cohort) ? q.cohort : null });
     } catch (e) {
       return fail(reply, e);
     }
@@ -868,10 +1052,7 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const f = cohortFilter(q);
       if (!f.coin && !f.sector) return fail(reply, new NotAvailable('Name a coin or a sector'));
       const range: CohortRange = q.range === '1d' || q.range === '30d' ? q.range : '7d';
-      await cohortsReady();
-      const body = cohortFocus(cohortVenues(q), f, range);
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      return await sendCohortJob(reply, { op: 'focus', venues: cohortVenues(q), f, range });
     } catch (e) {
       return fail(reply, e);
     }
@@ -885,12 +1066,9 @@ export async function valuedeskRoutes(app: FastifyInstance) {
       const sort: WalletSort = WALLET_SORTS.find((x) => x === q.sort) ?? 'equity';
       // `range` (1d | 7d | 30d, default 30d): the window of the PnL and win-rate columns. Membership stays all-time.
       const range: WalletRange = COHORT_RANGES.find((x) => x === q.range) ?? '30d';
-      await cohortsReady();
-      const body = cohortWallets(cohortVenues(q), q.cohort, cohortFilter(q), {
+      return await sendCohortJob(reply, { op: 'wallets', venues: cohortVenues(q), cohort: q.cohort, f: cohortFilter(q), o: {
         sort, dir: q.dir === 'asc' ? 'asc' : 'desc', offset: intOf(q.offset, 0, 0, 1_000_000), limit: intOf(q.limit, 50, 1, 200), range,
-      });
-      if (!body) return fail(reply, new NotAvailable('The index is not running yet'));
-      return { ok: true, ...body };
+      } });
     } catch (e) {
       return fail(reply, e);
     }

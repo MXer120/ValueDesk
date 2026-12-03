@@ -334,10 +334,19 @@ test('builder numbers: counted volume, fees = notional x rate / 100 000, kept be
   const listed = (await s.post('/api/admin/users', {}, auth)).json();
   assert.equal(listed.executorRead, true);
   const all = listed.users as Array<{ address: string; internal: boolean; builder: { fees: unknown; volume30d: number; signedFee: { perps: number } } | null }>;
-  assert.deepEqual(all.find((u) => u.address === ours), { address: ours, builder: null, activity: null, executor: null, ticket: null, internal: true }, 'our own wallet is listed, marked internal');
-  assert.deepEqual(all.find((u) => u.address === follower.owner), { address: follower.owner, builder: null, activity: null, executor: follower, ticket: null, internal: false }, "the executor's wallets are listed");
+  assert.deepEqual(all.find((u) => u.address === ours), { address: ours, builder: null, activity: null, executor: null, ticket: null, internal: true, beta: false }, 'our own wallet is listed, marked internal');
+  assert.deepEqual(all.find((u) => u.address === follower.owner), { address: follower.owner, builder: null, activity: null, executor: follower, ticket: null, internal: false, beta: false }, "the executor's wallets are listed");
   const users = all.filter((u) => !u.internal && u.builder);
   assert.equal(users.length, 1);
+  // The first page in one answer: the same numbers, only what it shows.
+  const ov = (await s.post('/api/admin/overview', {}, auth)).json();
+  assert.equal(ov.ok, true);
+  assert.equal(ov.builder.wallets.total, 1);
+  assert.equal(ov.builder.days.length, 14);
+  assert.equal(ov.top.length, 1);
+  assert.equal(ov.top[0].address, users[0]!.address);
+  assert.equal(ov.account.perps, 105.0717);
+  assert.deepEqual(ov.tickets, { open: 0, total: 0, latest: [] });
   assert.deepEqual(users[0]!.builder!.fees, { perps: 1_500_000, spot: 0 });
   assert.equal(users[0]!.builder!.volume30d, 10_000_000_000);
   assert.equal(users[0]!.builder!.signedFee.perps, 15);
@@ -402,6 +411,52 @@ test('analytics: nothing without consent; routes scrubbed, unknown features drop
   writeFileSync(join(dir, 'done'), '');
 });
 
+test('analytics funnel: distinct visitors from a visit to a wallet, trading on, and a first order, copy, algo or bot', () => {
+  const dir = join(DIR, `analytics-${caseNo++}`);
+  const store = new AnalyticsStore(join(dir, 'analytics.db'));
+  const now = Date.now();
+  const batch = (wallet: string | null, names: string[]) => {
+    const p = parseAnalytics({
+      consent: 'analytics', visitor: id(), visit: id(), ...(wallet ? { wallet } : {}),
+      events: [{ t: now, k: 'view', p: '/trade' }, ...names.map((n) => ({ t: now, k: 'feature', p: '/trade', n }))],
+    }, now);
+    assert.ok(p.ok);
+    store.add(p.batch, { country: null, region: null }, now);
+  };
+  batch(null, []);
+  batch(null, []);
+  batch('0x' + '1'.repeat(40), []);
+  batch(null, ['wallet.connect', 'trading.enable', 'order.place', 'order.place']);
+  batch('0x' + '2'.repeat(40), ['trading.enable', 'bot.start']);
+  batch('0x' + '3'.repeat(40), ['copy.start', 'bot.start', 'bot.stop']);
+  const f = Object.fromEntries(store.summary(now - 86_400_000, now + 86_400_000).funnel.map((s) => [s.key, s.visitors]));
+  assert.deepEqual(f, { visit: 6, wallet: 4, trading: 2, action: 3, 'order.place': 1, 'copy.start': 1, 'algo.start': 0, 'bot.start': 2 });
+  store.close();
+});
+
+test('the welcome flow: opened, finished, skipped, and how far each visitor got, as distinct visitors', () => {
+  const dir = join(DIR, `analytics-${caseNo++}`);
+  const store = new AnalyticsStore(join(dir, 'analytics.db'));
+  const now = Date.now();
+  const run = (events: Array<{ n: string; d?: Record<string, string | number | boolean> }>) => {
+    const p = parseAnalytics({ consent: 'analytics', visitor: id(), visit: id(), events: events.map((e) => ({ t: now, k: 'feature', p: '/trade', ...e })) }, now);
+    assert.ok(p.ok);
+    store.add(p.batch, { country: null, region: null }, now);
+  };
+  const open = { n: 'onboarding.open', d: { step: 'username', steps: 3, resumed: false } };
+  const at = (step: string, n: number) => ({ n: 'onboarding.step', d: { step, n } });
+  run([open, at('username', 1), at('traders', 2), at('theme', 3), { n: 'onboarding.done', d: { steps: 3 } }]);
+  run([open, at('username', 1), at('username', 1), { n: 'onboarding.skip', d: { step: 'username', n: 1 } }]);
+  run([open, at('username', 1), at('traders', 2), { n: 'onboarding.skip', d: { step: 'traders', n: 2 } }]);
+  run([{ n: 'order.place' }]);
+  const w = store.summary(now - 86_400_000, now + 86_400_000).welcome;
+  assert.deepEqual(w, {
+    opened: 3, finished: 1, skipped: 2,
+    steps: [{ step: 'username', reached: 3, skipped: 1 }, { step: 'traders', reached: 2, skipped: 1 }, { step: 'theme', reached: 1, skipped: 0 }],
+  });
+  store.close();
+});
+
 test('a page error goes into the audit log, only with a session, cut to size', async () => {
   const s = await suite();
   assert.equal((await s.post('/api/admin/page-error', { message: 'x' })).statusCode, 401);
@@ -419,32 +474,65 @@ test('a page error goes into the audit log, only with a session, cut to size', a
 
 // --- the beta list (beta.valuedesk.so) --------------------------------------------------------
 
-test('beta list: a signed add and remove, for exactly that wallet, audited; the list reads it', async () => {
+test('beta list: add and remove with the session alone (no signature, owner 2026-11-07), signed-in only, audited; the list reads it', async () => {
   const s = await suite();
   const auth = await s.login();
   const tester = newWallet().address;
   assert.deepEqual((await s.post('/api/admin/beta', {}, auth)).json().wallets, []);
-  // Unsigned, or signed for another wallet or another action: refused.
-  assert.equal((await s.post('/api/admin/beta/add', { address: tester, label: 'Max' }, auth)).statusCode, 403);
-  const other = newWallet().address;
-  assert.equal((await s.post('/api/admin/beta/add', { address: tester, label: 'Max', action: action(s.admin, 'beta.add', other, { address: other, label: 'Max' }) }, auth)).statusCode, 403);
-  assert.equal((await s.post('/api/admin/beta/add', { address: tester, label: 'Max', action: action(s.admin, 'beta.remove', tester, { address: tester, label: 'Max' }) }, auth)).statusCode, 403);
-  assert.equal((await s.post('/api/admin/beta/add', { address: 'nope', label: '', action: action(s.admin, 'beta.add', 'nope', {}) }, auth)).statusCode, 400);
+  // Without a session: refused, nothing written.
+  const anon = await s.post('/api/admin/beta/add', { address: tester, label: 'Max' }, {});
+  assert.ok(anon.statusCode === 401 || anon.statusCode === 403, String(anon.statusCode));
+  assert.equal((await s.post('/api/admin/beta/remove', { address: tester }, {})).statusCode, anon.statusCode);
+  assert.deepEqual(s.store.betaWallets(), []);
+  assert.equal((await s.post('/api/admin/beta/add', { address: 'nope', label: '' }, auth)).statusCode, 400);
 
-  const add = await s.post('/api/admin/beta/add', { address: `0x${tester.slice(2).toUpperCase()}`, label: '  Max   T. ', action: action(s.admin, 'beta.add', tester, { address: tester, label: 'Max T.' }) }, auth);
+  const add = await s.post('/api/admin/beta/add', { address: `0x${tester.slice(2).toUpperCase()}`, label: '  Max   T. ' }, auth);
   assert.equal(add.statusCode, 200, add.body);
   assert.equal(add.json().added, true);
   assert.deepEqual(s.store.betaWallets().map((w) => [w.address, w.label, w.addedBy]), [[tester, 'Max T.', s.admin.address]]);
   // A rename keeps it once.
-  const rename = await s.post('/api/admin/beta/add', { address: tester, label: 'Max', action: action(s.admin, 'beta.add', tester, { address: tester, label: 'Max' }) }, auth);
+  const rename = await s.post('/api/admin/beta/add', { address: tester, label: 'Max' }, auth);
   assert.equal(rename.json().added, false);
   assert.deepEqual((await s.post('/api/admin/beta', {}, auth)).json().wallets.map((w: { label: string }) => w.label), ['Max']);
+  // The page says how soon a change counts for bots: the executor's minute.
+  assert.equal((await s.post('/api/admin/beta', {}, auth)).json().takesEffect.executorMs, 60_000);
+  // The Users page marks a listed wallet, even one no other source knows.
+  const listedUser = ((await s.post('/api/admin/users', {}, auth)).json().users as Array<{ address: string; beta: boolean }>).find((u) => u.address === tester);
+  assert.equal(listedUser?.beta, true);
 
-  const remove = await s.post('/api/admin/beta/remove', { address: tester, action: action(s.admin, 'beta.remove', tester, { address: tester }) }, auth);
+  const remove = await s.post('/api/admin/beta/remove', { address: tester }, auth);
   assert.equal(remove.json().removed, true);
   assert.deepEqual(s.store.betaWallets(), []);
-  const kinds = s.store.auditRows({ limit: 20 }).filter((r) => r.kind.startsWith('beta.')).map((r) => `${r.kind}:${r.ok}`).reverse();
-  assert.deepEqual(kinds, ['beta.add:false', 'beta.add:false', 'beta.add:false', 'beta.add:true', 'beta.add:true', 'beta.remove:true']);
+  // Every change in the audit log, with the session's wallet.
+  const rows = s.store.auditRows({ limit: 20 }).filter((r) => r.kind.startsWith('beta.')).reverse();
+  assert.deepEqual(rows.map((r) => `${r.kind}:${r.ok}`), ['beta.add:true', 'beta.add:true', 'beta.remove:true']);
+  assert.ok(rows.every((r) => r.wallet === s.admin.address));
+});
+
+// --- fee programs -----------------------------------------------------------------------------------
+
+test('fee programs: a signed start for several wallets, never below 0, audited; a signed end; the list reads them', async () => {
+  const s = await suite();
+  const auth = await s.login();
+  const [x, y] = [newWallet().address.toLowerCase(), newWallet().address.toLowerCase()];
+  const from = Date.now();
+  const payload = { addresses: [x, y], products: ['copy', 'bots'], fee: 0, from, until: from + 7 * 86_400_000, label: 'Launch week' };
+  assert.equal((await s.post('/api/admin/fees/add', payload, auth)).statusCode, 403, 'unsigned');
+  assert.equal((await s.post('/api/admin/fees/add', { ...payload, fee: -3, action: action(s.admin, 'fees.add', '2 wallets', { ...payload, fee: -3 }) }, auth)).statusCode, 400, 'below 0');
+  assert.equal((await s.post('/api/admin/fees/add', { ...payload, products: [], action: action(s.admin, 'fees.add', '2 wallets', { ...payload, products: [] }) }, auth)).statusCode, 400, 'no product');
+  const add = await s.post('/api/admin/fees/add', { ...payload, action: action(s.admin, 'fees.add', '2 wallets', payload) }, auth);
+  assert.equal(add.statusCode, 200, add.body);
+  assert.equal(add.json().ids.length, 2);
+  const vip = { addresses: [x], products: ['perps', 'spot', 'copy', 'bots'], fee: 'vip', from, until: from + 30 * 86_400_000, label: 'VIP 30 days' };
+  assert.equal((await s.post('/api/admin/fees/add', { ...vip, action: action(s.admin, 'fees.add', x, vip) }, auth)).statusCode, 200);
+  const list = (await s.post('/api/admin/fees', {}, auth)).json().programs as Array<{ id: number; address: string; fee: number; label: string }>;
+  assert.equal(list.length, 3);
+  assert.ok(list.some((g) => g.address === x && g.fee === -1 && g.label === 'VIP 30 days'), JSON.stringify(list));
+  const id = list.find((g) => g.address === y)!.id;
+  const end = await s.post('/api/admin/fees/end', { id, action: action(s.admin, 'fees.end', String(id), { id }) }, auth);
+  assert.equal(end.json().ended, true);
+  const kinds = s.store.auditRows({ limit: 20 }).filter((r) => r.kind.startsWith('fees.')).map((r) => `${r.kind}:${r.ok}`).reverse();
+  assert.deepEqual(kinds, ['fees.add:false', 'fees.add:true', 'fees.add:true', 'fees.end:true']);
 });
 
 // --- the kanban board ------------------------------------------------------------------------------

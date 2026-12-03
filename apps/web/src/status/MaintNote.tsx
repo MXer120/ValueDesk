@@ -14,12 +14,15 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useSlot } from '../slots';
 import { STATUS_PATH } from '../router';
 import { TTL } from '../toast';
 import {
   MAINT_KEY, PART_TEXT, maintDismiss, maintParts, maintShown, maintStep, maintView, parseMaint, withDismissals,
   type MaintSeen, type MaintState,
 } from './maintState';
+import { indexerOnly } from './incidentState';
+import { useIndexerViewOpen } from './indexerViews';
 import './maintNote.css';
 
 /** How long the green "Maintenance complete" stays: as long as any good news (toast.tsx TTL.ok). */
@@ -43,15 +46,7 @@ function writeMaint(s: MaintState): void {
 
 /** The toasts' pin (toast.tsx), found again when the rail moves between the corner and the navbar's lane. Also the incident cards' (IncidentNote.tsx). */
 export function usePin(): HTMLElement | null {
-  const [pin, setPin] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    const find = () => setPin(document.getElementById('vs-toast-pin'));
-    find();
-    const mo = new MutationObserver(find);
-    mo.observe(document.body, { childList: true, subtree: true });
-    return () => mo.disconnect();
-  }, []);
-  return pin;
+  return useSlot('vs-toast-pin');
 }
 
 export function MaintNote({ health, onOpenStatus }: { health: unknown; onOpenStatus?: () => void }) {
@@ -78,7 +73,8 @@ export function MaintNote({ health, onOpenStatus }: { health: unknown; onOpenSta
     window.addEventListener('storage', on);
     return () => window.removeEventListener('storage', on);
   }, []);
-  const shown = maintShown(state);
+  const reads = useIndexerViewOpen();
+  const shown = maintShown(state).filter((s) => reads || !indexerOnly(s));
   const live = shown.some((s) => s.end === null && s.endsAt !== null);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -180,6 +176,11 @@ export function MaintCard({ s, now, onDismiss, onOpenStatus, timeZone }: {
           )}
           {s.note && v.tone !== 'done' && <p className="mn-note__note">{s.note}</p>}
           {v.eta && <p className="mn-note__eta">{v.eta}</p>}
+          {s.link && (
+            <a className="mn-note__link" href={s.link} target="_blank" rel="noopener noreferrer">
+              SoDEX&apos;s announcement ↗
+            </a>
+          )}
           <a
             className="mn-note__link"
             href={href}

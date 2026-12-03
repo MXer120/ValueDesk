@@ -8,16 +8,43 @@
  *     back for RETURN_AFTER_MS -> they close and the ring takes over again;
  *   - a restarted producer writes a NEW file: the path is looked at again every second and opened anew;
  *   - a market the feed does not carry is served by the own sockets only.
+ *
+ * WHAT IT WATCHES, TOLD TO THE FEED (demand.ts, 2026-11-13): the watched markets go into this process's file in the
+ * feed's want directory, so a feed that carries only what its readers want (FEED_ON_DEMAND=1, the VIP box) opens
+ * them within about a second of a bot's start - and until it does, the own socket serves them, so no bot waits.
+ *
+ * A STILL market (owner 2026-11-09, MCD): Binance pushes a book tick only when the book changes, so a quiet market -
+ * a stock perpetual outside US hours - sends nothing for many seconds while its price is perfectly good, and the
+ * engine's 2 s freshness rule (REF_MAX_AGE_MS) held the bot "waiting for the Binance price" for as long as it stayed
+ * still. Now a watched market silent for CONFIRM_AFTER_MS is confirmed by one REST read of Binance's book
+ * (fapi bookTicker, weight 2), at most CONFIRM_MAX markets a round, every CONFIRM_EVERY_MS: the answer is the book as
+ * it stands, so it counts as fresh when it arrives. No answer (Binance down, blocked): nothing is refreshed and the
+ * bot holds as before - a dead feed still never quotes.
  */
 import { existsSync } from 'node:fs';
 import type { Logger, WebSocketFactory } from '../../../../packages/copy-engine/src/io.ts';
 import type { RefQuote, ReferenceSource } from '../../../../packages/copy-engine/src/algo/reference.ts';
 import { BinanceBooks } from './binance.ts';
+import { DemandWriter, wantDirOf } from './demand.ts';
 import { RingReader, monoNs } from './ring.ts';
 
 export const POLL_MS = 2;
 export const FALLBACK_AFTER_MS = 500;
 export const RETURN_AFTER_MS = 3_000;
+/**
+ * Confirm a market silent this long, looking every CONFIRM_EVERY_MS: a still book is confirmed every ~0.6-0.85 s, well
+ * inside the engine's 2 s limit (at 1.2 s / 1 s the confirm often came after 2 s: MCD held 312 times an hour, 2026-11-09).
+ * One request per market at a time; weight 2 each, so a still market costs ~170 of Binance's 2400 a minute.
+ */
+export const CONFIRM_AFTER_MS = 600;
+/** A market's last price is kept as a still market's after this long without a tick, while its source is connected. */
+export const STILL_AFTER_MS = 400;
+/** The ring's heartbeat counts as fresh this long (it beats every 100 ms while every stream is up). */
+export const STILL_BEAT_MS = 500;
+export const CONFIRM_EVERY_MS = 250;
+export const CONFIRM_MAX = 6;
+export const BINANCE_FAPI = 'https://fapi.binance.com';
+type FetchFn = (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
 
 export interface BinanceReferenceOptions {
   /** The shared ring (feed/main.ts DEFAULT_FEED_PATH). */
@@ -26,6 +53,10 @@ export interface BinanceReferenceOptions {
   log: Logger;
   /** false: no timers (tests call poll). */
   autoPoll?: boolean;
+  /** For the REST confirm of a still market (absent: no confirm). */
+  fetch?: FetchFn;
+  /** The feed's want directory (demand.ts; default `<path>.want`, used only where the feed made it); null: none. */
+  want?: string | null;
 }
 
 /** SoDEX market -> Binance USD-M symbol, for the own sockets: ETH-USD -> ETHUSDT. */
@@ -47,15 +78,29 @@ export class BinanceReference implements ReferenceSource {
   private aliveSince: number | null = null;
   private poller: ReturnType<typeof setInterval> | null = null;
   private checker: ReturnType<typeof setInterval> | null = null;
+  private confirmer: ReturnType<typeof setInterval> | null = null;
+  /** Markets with a confirm on the way (one at a time each). */
+  private confirming = new Set<string>();
   /** For the status line: ticks from the ring and from the own sockets. */
-  readonly stats = { ring: 0, own: 0, lost: 0 };
+  readonly stats = { ring: 0, own: 0, lost: 0, confirmed: 0 };
+  /** This process's file in the feed's want directory (demand.ts). */
+  private readonly demand: DemandWriter | null;
 
-  constructor(private readonly o: BinanceReferenceOptions) {}
+  constructor(private readonly o: BinanceReferenceOptions) {
+    this.demand = o.want === null ? null : new DemandWriter(o.want ?? wantDirOf(o.path), (msg, data) => o.log.warn(msg, data));
+  }
 
   watch(markets: readonly string[]): void {
     const next = new Set(markets);
     if (next.size === this.watched.size && [...next].every((m) => this.watched.has(m))) return;
+    // A market no longer watched forgets its quote. Watched again later, its old price must not pass for a still
+    // market's (keepStill stamps a quote "now" while its source is connected): it starts again from the ring's latest
+    // tick, a new tick or a confirm.
+    for (const m of this.watched) if (!next.has(m)) this.quotes.delete(m);
+    const added = [...next].some((m) => !this.watched.has(m));
     this.watched = next;
+    this.demand?.set([...next]);
+    if (added) this.seed();
     if (next.size && this.o.autoPoll !== false) this.startTimers();
     this.check();
   }
@@ -71,11 +116,13 @@ export class BinanceReference implements ReferenceSource {
   stop(): void {
     if (this.poller) clearInterval(this.poller);
     if (this.checker) clearInterval(this.checker);
-    this.poller = this.checker = null;
+    if (this.confirmer) clearInterval(this.confirmer);
+    this.poller = this.checker = this.confirmer = null;
     this.own?.stop();
     this.own = null;
     this.reader?.close();
     this.reader = null;
+    this.demand?.clear();
   }
 
   /** Whether the ring serves the watched markets now (false: the own sockets do, or nothing yet). */
@@ -89,6 +136,70 @@ export class BinanceReference implements ReferenceSource {
     this.checker = setInterval(() => this.check(), 250);
     this.poller.unref?.();
     this.checker.unref?.();
+    if (this.o.fetch) {
+      this.confirmer = setInterval(() => void this.confirmStill(), CONFIRM_EVERY_MS);
+      this.confirmer.unref?.();
+    }
+  }
+
+  /**
+   * Watched markets silent for CONFIRM_AFTER_MS: Binance's book read once by REST, the oldest first, CONFIRM_MAX at
+   * most a round (a still market, not a dead feed: see the head comment). One round at a time.
+   */
+  async confirmStill(now = Date.now()): Promise<number> {
+    const f = this.o.fetch;
+    if (!f || !this.watched.size) return 0;
+    const still = [...this.watched]
+      .filter((m) => !this.confirming.has(m))
+      .map((m) => ({ m, at: this.quotes.get(m)?.at ?? 0 }))
+      .filter((x) => now - x.at >= CONFIRM_AFTER_MS)
+      .sort((a, b) => a.at - b.at)
+      .slice(0, Math.max(0, CONFIRM_MAX - this.confirming.size));
+    if (!still.length) return 0;
+    let n = 0;
+    await Promise.all(still.map(async ({ m }) => {
+        const sym = binanceSymbolOf(m);
+        if (!sym) return;
+        this.confirming.add(m);
+        try {
+          const r = await f(`${BINANCE_FAPI}/fapi/v1/ticker/bookTicker?symbol=${sym}`, { signal: AbortSignal.timeout(1_500) });
+          if (!r.ok) return;
+          const j = (await r.json()) as { bidPrice?: unknown; askPrice?: unknown } | null;
+          const bid = Number(j?.bidPrice);
+          const ask = Number(j?.askPrice);
+          if (!(bid > 0) || !(ask > 0) || ask < bid) return;
+          // The same book as last seen: a still market, confirmed now (not a stale feed).
+          const prev = this.quotes.get(m);
+          const still = !!prev && prev.bid === bid && prev.ask === ask;
+          this.set(m, { bid, ask, at: Date.now(), still, ...(still ? { stillSince: prev!.stillSince ?? prev!.at } : {}) });
+          this.stats.confirmed++;
+          n++;
+        } catch {
+          /* no answer: the market stays as it was (stale, so the bot holds) */
+        } finally {
+          this.confirming.delete(m);
+        }
+      }));
+    return n;
+  }
+
+  /**
+   * A still market, kept as a price (owner 2026-11-09: "STILL getting held waiting for the Binance price - fix this once
+   * and for all"; Katana's feed rule): while the source of a market is provably connected - the shared ring's heartbeat
+   * is fresh (the producer beats only while every stream is up), or our own socket for it is up - a market that sent
+   * no tick did not move. Its last price is confirmed now (`still`, from `stillSince`). Called on every check (250 ms).
+   */
+  private keepStill(nowMs: number): void {
+    const ringLive = !!this.reader && !this.ownAll && this.reader.alive(STILL_BEAT_MS);
+    for (const m of this.watched) {
+      const q = this.quotes.get(m);
+      if (!q || nowMs - q.at < STILL_AFTER_MS) continue;
+      const sym = binanceSymbolOf(m);
+      const viaRing = ringLive && !!this.reader?.bySymbol.has(m) && !(this.own && this.ownFor.split(',').includes(m));
+      const viaOwn = !!this.own && !!sym && this.own.upFor(sym) && this.ownFor.split(',').includes(m);
+      if (!viaRing && !viaOwn) continue;
+      this.quotes.set(m, { bid: q.bid, ask: q.ask, at: nowMs, still: true, stillSince: q.stillSince ?? q.at });
+    }
   }
 
   /** Every tick the ring has for a watched market, into the quotes (and the listeners). */
@@ -120,6 +231,7 @@ export class BinanceReference implements ReferenceSource {
 
   /** The ring's state, every 250 ms: open it, follow a restart, fall back and return. */
   check(): void {
+    this.demand?.tick();
     if (!this.watched.size) {
       if (this.own) this.closeOwn();
       return;
@@ -143,6 +255,7 @@ export class BinanceReference implements ReferenceSource {
         this.o.log.warn('reference: shared feed reopen failed', { error: String(e) });
       }
     }
+    this.keepStill(Date.now());
     const alive = this.reader?.alive(FALLBACK_AFTER_MS) ?? false;
     const missing = [...this.watched].filter((m) => !this.reader?.bySymbol.has(m));
     const now = Date.now();
@@ -213,7 +326,9 @@ export class BinanceReference implements ReferenceSource {
 
   private set(market: string, q: RefQuote): void {
     const prev = this.quotes.get(market);
-    if (prev && prev.at > q.at) return;
+    // Older than what is there is dropped - except over a still market's confirmation (stamped "now" by keepStill or a
+    // REST read): a real tick received after the last real one always counts, so no move is ever lost.
+    if (prev && prev.at > q.at && !(prev.still && q.at >= (prev.stillSince ?? 0))) return;
     this.quotes.set(market, q);
     for (const cb of this.listeners) cb(market);
   }

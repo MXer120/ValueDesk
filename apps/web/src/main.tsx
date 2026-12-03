@@ -27,14 +27,18 @@ import { SiteGate } from './legal/LegalGate';
 import { AnalyticsPrompt } from './legal/AnalyticsPrompt';
 import { loadViewerGeo } from './legal/geo';
 import { startAnalytics } from './analytics/usage';
+import { startVercelInsights } from './analytics/vercel';
 import { startAttention } from './attention';
 import { bootLanguage } from './i18n/store';
+import { sheetPending } from './bootShell';
 import './styles.css';
 import './theme-light.css';
 import './theme';
 import './appearance';
 
 import { useNumStyle } from './numStyle';
+import { showsHome } from './homeRoute';
+import { keepInvite } from './invites/capture';
 
 /* Before React renders, so a chosen language is on the page as early as its catalogue allows. */
 bootLanguage();
@@ -42,6 +46,11 @@ bootLanguage();
 // beta.valuedesk.so (VITE_CHANNEL=beta, deploy/vercel/beta.settings): the beta list's door before the app
 // (beta/BetaGate.tsx). The site's own build folds this to null and never contains the door.
 const BetaGate = import.meta.env.VITE_CHANNEL === 'beta' ? lazy(() => import('./beta/BetaGate')) : null;
+// The home page (/home, and / on a first visit; owner 2026-11-24): a page of its own, outside the app - no rail, navbar or terms popup.
+const Home = lazy(() => import('./components/landing/HomeSite').then((m) => ({ default: m.HomeSite })));
+const onHome = showsHome(window.location);
+// A referral link's code (?ref=), kept now: the address changes as soon as the app renders.
+keepInvite(window.location.search);
 
 // Before the first render, so an error thrown while mounting is logged too.
 // See log.ts for levels, ?debug=<ns>, and the __vs console handle.
@@ -56,6 +65,8 @@ captureBoot();
 void loadViewerGeo();
 // ValueDesk's own usage analytics (analytics/usage.ts): nothing at all - no storage, no request - until the visitor allows it.
 startAnalytics();
+// Vercel Web Analytics and Speed Insights (analytics/vercel.ts): www only, under the same consent, nothing before it.
+startVercelInsights();
 startAttention();
 // window.__vsTest for the UI specs (testBridge.ts): the dev server only - a production build drops this branch and the module.
 if (import.meta.env.DEV) void import('./testBridge').then((m) => m.installTestBridge());
@@ -70,15 +81,21 @@ function Root() {
   return (
     // In a sanctioned place the app is not mounted at all: only the legal pages (legal/LegalGate.tsx).
     <SiteGate>
-      {BetaGate ? <Suspense fallback={null}><BetaGate><App /></BetaGate></Suspense> : <App />}
+      {onHome ? <Suspense fallback={null}><Home /></Suspense> : BetaGate ? <Suspense fallback={null}><BetaGate><App /></BetaGate></Suspense> : <App />}
       {/* Analytics, asked once of visitors who accepted the terms before it existed (legal/AnalyticsPrompt.tsx). */}
       <AnalyticsPrompt />
     </SiteGate>
   );
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <Root />
-  </StrictMode>,
-);
+const mount = () =>
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <Root />
+    </StrictMode>,
+  );
+/* The stylesheet sits after index.html's static shell (tools/boot-shell.mjs): the first render waits for it if it is
+   somehow not in yet (bootShell.ts sheetPending), so nothing is ever drawn unstyled. In this frame when it is. */
+const sheet = sheetPending();
+if (sheet) void sheet.then(mount);
+else mount();

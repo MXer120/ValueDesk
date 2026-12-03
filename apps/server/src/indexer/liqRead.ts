@@ -372,7 +372,23 @@ function internalOiOf(venue: Venue, coin: string): number {
   return internalOiNow(venue, coin);
 }
 
+/**
+ * On the cohort thread (cohortThread.ts) the venues' markets come from the API thread, which holds the venue clients and
+ * their budgets; the SoDEX internal pair comes with them.
+ */
+let marketsSource: ((venues: readonly Venue[]) => Promise<{ markets: Map<Venue, VenueMarkets | null>; sodex: Map<string, number> | null }>) | null = null;
+export function setMarketsSource(f: typeof marketsSource): void { marketsSource = f; }
+/** The SoDEX internal pair as the API thread last read it (null: none yet), for the cohort thread's asks. */
+export function sodexInternalHeld(): Map<string, number> | null {
+  return sodexInternal && Date.now() - sodexInternal.at < SODEX_INTERNAL_FRESH_MS ? sodexInternal.byCoin : null;
+}
+
 export async function marketsFor(venues: readonly Venue[]): Promise<Map<Venue, VenueMarkets | null>> {
+  if (marketsSource) {
+    const got = await marketsSource(venues);
+    if (got.sodex) sodexInternal = { at: Date.now(), byCoin: got.sodex };
+    return got.markets;
+  }
   if (venues.includes('sodex')) {
     // At most one read in 15 s however many ask, and a page never waits for it: the next one has it.
     void sodexInternalNow().then((byCoin) => { if (byCoin) sodexInternal = { at: Date.now(), byCoin }; });
@@ -1008,11 +1024,18 @@ export function liqHistoryFine(coin: string, venues: readonly Venue[], t0: numbe
     let going = true;
     if (bandFrom !== null) {
       // The bands overlapping the window, newest snapshot first: each snapshot's put back together.
-      const rows = s.liqHistFineBands(coin, t0, t1, ask.from, ask.to);
+      // Only the snapshots drawn are read: one whose bar is already drawn adds nothing (add), and its data is a disk read
+      // (production 2026-11-23: a 6 h tile 8-10 s cold; a 1 h chart read four snapshots for each it drew).
+      const rows = s.liqHistFineBandKeys(coin, t0, t1, ask.from, ask.to);
       for (let k = 0; k < rows.length && going;) {
         const t = rows[k]!.t;
+        if (barOf(t) === lastBar) { k++; continue; }
         const parts: FineSnap[] = [];
-        for (; k < rows.length && rows[k]!.t === t; k++) { const f = parse(rows[k]!.data); if (f) parts.push(f); }
+        for (; k < rows.length && rows[k]!.t === t; k++) {
+          const data = s.liqHistFineBandAt(coin, t, rows[k]!.lo);
+          const f = data && parse(data);
+          if (f) parts.push(f);
+        }
         const f = mergeFine(parts);
         if (f) going = add(t, f);
       }

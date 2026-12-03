@@ -14,7 +14,10 @@
  * and Bots are not places. They trade from the same Perps and Spot accounts, so they sit past
  * a divider, carry an "Activity" label, and show what they did, with no balance of their own.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { ShareButton } from '../share/host';
+import type { PortfolioFigures } from '../share/shareData';
+import { PortfolioMargin } from '../bots/Allocation';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { AccountTabs } from '../AccountTabs';
 import { ReadFailed } from '../AccountHistory';
 import { CoinIcon } from '../CoinIcon';
@@ -48,7 +51,7 @@ import { DASH, MINUS, fmt, fmtUsd, num, pick, signClass } from '../../format';
 import { fmtRate, type VenueFeeRate } from '../../fees';
 import { useAsync, useStored } from '../../hooks';
 import { SOON_TABS, type Tab } from '../../router';
-import { applyForBeta, useBetaAccess } from '../../beta/access';
+import { applyForBeta, useBotsAccess } from '../../beta/access';
 import { useMask } from '../../privacy';
 import { coinPrices, priceOf } from '../../trading/prices';
 import type { Eip1193Provider } from '../../wallet';
@@ -61,13 +64,17 @@ export interface PortfolioPageLinks {
   onOpenTab: (tab: Tab) => void;
 }
 
-const RANGES: ReadonlyArray<readonly [Period, string]> = [['24H', '24h'], ['7D', '7d'], ['14D', '14d'], ['30D', '30d'], ['ALL', 'All time']];
+export const RANGES: ReadonlyArray<readonly [Period, string]> = [['24H', '24h'], ['7D', '7d'], ['14D', '14d'], ['30D', '30d'], ['ALL', 'All time']];
 const CHART_VIEWS: ReadonlyArray<readonly [ChartView, string]> = [['value', 'Total Value'], ['pnl', 'PnL'], ['calendar', 'PnL Calendar']];
 
 // --- the numbers ------------------------------------------------------------------------
 
-export function useSummary(c: PortfolioContext, w: WealthState): { summary: PortfolioSummary; evmRows: Array<{ chain: string; chainLabel: string; symbol: string; usd: number }>; evmLoading: boolean } {
+/** What a page reads of the wallet on chain, when it reads more than the address menu's store (the On-chain tab). */
+export interface EvmOverride { rows: Array<{ chain: string; chainLabel: string; chainIcon?: string; symbol: string; usd: number }> | null; loading: boolean }
+
+export function useSummary(c: PortfolioContext, w: WealthState, evmOverride?: EvmOverride): { summary: PortfolioSummary; evmRows: Array<{ chain: string; chainLabel: string; chainIcon?: string; symbol: string; usd: number }>; evmLoading: boolean } {
   const totals = useAccountTotals(c.address);
+  const evmIn = evmOverride ? evmOverride.rows : totals.evm;
   const px = useAsync(() => coinPrices(), [], { pollMs: 60_000 });
   // The same shared feed the address menu and the Balances table read: no extra request.
   const spotState = useAccountResource(c.address ? `state:spot:${c.address}` : null, () => api.state('spot', c.address!), 20_000);
@@ -83,23 +90,23 @@ export function useSummary(c: PortfolioContext, w: WealthState): { summary: Port
   const summary = useMemo(() => summarize({
     perps: c.model.account ? c.model.account.accountValue : totals.perpsUsd,
     spot,
-    evm: totals.evm,
+    evm: evmIn,
     wealth: w.rows,
     venueTotal,
-  }), [c.model.account, totals.perpsUsd, spot, totals.evm, w.rows, venueTotal]);
+  }), [c.model.account, totals.perpsUsd, spot, evmIn, w.rows, venueTotal]);
   const claimed = useMemo(() => claimedCoins(w.rows), [w.rows]);
-  const evmRows = (totals.evm ?? []).filter((h) => h.usd >= 0.01 && !(h.chain === 'VALUECHAIN' && claimed.has(shareKey(h.symbol))));
-  return { summary, evmRows, evmLoading: !!c.address && totals.evmLoading };
+  const evmRows = (evmIn ?? []).filter((h) => h.usd >= 0.01 && !(h.chain === 'VALUECHAIN' && claimed.has(shareKey(h.symbol))));
+  return { summary, evmRows, evmLoading: !!c.address && (evmOverride ? evmOverride.loading : totals.evmLoading) };
 }
 
 /** SoDEX's 24-hour window (finer than the daily spine). Today's PnL and the chart's 24H read it. */
-function use24h(c: PortfolioContext): ChartPoint[] | null {
+export function use24h(c: PortfolioContext): ChartPoint[] | null {
   const id = c.venue.accountId;
   const r = useAsync(() => fetchChart(id!, '24H', 'all', c.venue.network), [id, c.venue.network], { enabled: !!id, pollMs: 300_000 });
   return r.data?.points ?? null;
 }
 
-function curveFor(c: PortfolioContext, h24: ChartPoint[] | null, range: Period, value: (p: ChartPoint) => number): CurveWindow | null {
+export function curveFor(c: PortfolioContext, h24: ChartPoint[] | null, range: Period, value: (p: ChartPoint) => number): CurveWindow | null {
   const spine = c.venue.points;
   if (!spine) return null;
   if (range !== '24H') return sliceCurve(spine, range, value);
@@ -110,7 +117,7 @@ function curveFor(c: PortfolioContext, h24: ChartPoint[] | null, range: Period, 
 }
 
 /** A curve is built as the change from its start; a balance chart reads the balance itself. */
-const atLevel = (w: CurveWindow): CurveWindow => ({ ...w, points: w.points.map((p) => ({ t: p.t, v: p.v + w.baseline })) });
+export const atLevel = (w: CurveWindow): CurveWindow => ({ ...w, points: w.points.map((p) => ({ t: p.t, v: p.v + w.baseline })) });
 
 // --- the head ---------------------------------------------------------------------------
 
@@ -210,11 +217,20 @@ function ValueCard({ c, s, today, vol, evmRows, evmLoading, onSection }: {
 
 // --- the chart --------------------------------------------------------------------------
 
-type ChartView = 'value' | 'pnl' | 'calendar';
+export type ChartView = 'value' | 'pnl' | 'calendar';
 
-function ChartCard({ c, h24 }: { c: PortfolioContext; h24: ChartPoint[] | null }) {
-  const [view, setView] = useStored<ChartView>('vs.pf.chart.view', 'value');
-  const [range, setRange] = useStored<Period>('vs.pf.chart.range', '7D');
+/** The value / PnL / calendar chart with its timeframe and share (the portfolio versions use it as it is). */
+/** Who a share names when the page is someone else's (Scan): shareData scanShare. */
+export type ShareAs = Pick<PortfolioFigures, 'title' | 'label' | 'link' | 'foot'>;
+
+export function ChartCard({ c, h24, viewKey = 'vs.pf.chart.view', defaultView = 'value', shareAs }: {
+  c: PortfolioContext; h24: ChartPoint[] | null;
+  /** Scan keeps its own pick and opens on PnL (owner 2026-11-28: "pnl being default"). */
+  viewKey?: string; defaultView?: ChartView; shareAs?: ShareAs;
+}) {
+  const [view, setView] = useStored<ChartView>(viewKey, defaultView);
+  // 30 days by default (owner 2026-11-27); a new key, so an earlier pick of 7 days does not hold it.
+  const [range, setRange] = useStored<Period>('vs.pf.chart.period', '30D');
   const win = view === 'calendar' ? null : curveFor(c, h24, range, view === 'value' ? (p) => p.accountValue : (p) => pnlAt('pnl-total', p));
   const empty = (body: ReactNode) => <div className="pf-chart pf-chart--empty"><p>{body}</p></div>;
   const mask = useMask(view === 'value' ? 'funds' : 'pnl');
@@ -222,7 +238,27 @@ function ChartCard({ c, h24 }: { c: PortfolioContext; h24: ChartPoint[] | null }
     <Card
       className="pf-card--chart pfx-chart"
       title={<RangePicker value={view} options={CHART_VIEWS} onChange={setView} label="Chart" align="start" />}
-      action={view === 'calendar' ? undefined : <ViewSeg value={range} options={RANGES} onChange={setRange} label="Timeframe" />}
+      action={view === 'calendar' ? undefined : (
+        <span className="pfx-chart__acts">
+          {c.address && c.venue.points && (
+            <ShareButton
+              label={view === 'value' ? 'Share this chart' : 'Share this PnL'}
+              make={(b) => {
+                // Exactly what the card shows (owner 2026-11-28): the chart that is open, over the window picked.
+                const pw = curveFor(c, h24, range, view === 'value' ? (p) => p.accountValue : (p) => pnlAt('pnl-total', p));
+                if (!pw || pw.change === null) return null;
+                const value = c.model.account?.accountValue;
+                return b.portfolioCard({
+                  range, change: pw.change, ys: pw.points.map((p) => p.v), trades: null, volume: null,
+                  value: typeof value === 'number' && Number.isFinite(value) ? value : null, wallet: c.address,
+                  view: view === 'value' ? 'value' : 'pnl', ...shareAs,
+                });
+              }}
+            />
+          )}
+          <ViewSeg value={range} options={RANGES} onChange={setRange} label="Timeframe" />
+        </span>
+      )}
     >
       {win && win.change !== null && (
         <div className="pfx-chart__head">
@@ -238,7 +274,7 @@ function ChartCard({ c, h24 }: { c: PortfolioContext; h24: ChartPoint[] | null }
         : c.venue.progress ? empty(<><span className="pf-spin" aria-hidden="true" />Reading</>)
         : !c.venue.accountId ? empty('No SoDEX account for this wallet yet.')
         : view === 'calendar' ? <CrossFadeCal points={c.venue.points ?? []} mode="pnl-total" />
-        : win ? <EquityCurve win={view === 'value' ? atLevel(win) : win} tone={view === 'value' ? 'equity' : 'pnl'} level={view === 'value'} compactAxis clean />
+        : win ? <EquityCurve win={view === 'value' ? atLevel(win) : win} tone={view === 'value' ? 'equity' : 'pnl'} level={view === 'value'} compactAxis clean privacy={view === 'value' ? 'funds' : 'pnl'} />
         : empty(`Fewer than two points in ${range === 'ALL' ? 'this history' : range.toLowerCase()}.`)}
     </Card>
   );
@@ -324,7 +360,7 @@ function Promos({ w, onOpenTab, onWealth, botsOpen }: { w: WealthState; onOpenTa
 
 // --- the fee strip ----------------------------------------------------------------------
 
-const asRate = (d: { feeRate?: unknown } | null): VenueFeeRate | null => {
+export const asRate = (d: { feeRate?: unknown } | null): VenueFeeRate | null => {
   const r = (d?.feeRate ?? d) as VenueFeeRate | undefined;
   return r && r.makerFeeRate !== undefined && r.takerFeeRate !== undefined ? r : null;
 };
@@ -357,7 +393,7 @@ const signedUsd = (v: number): string => `${v > 0 ? '+' : v < 0 ? MINUS : ''}${f
 const DAYS: Partial<Record<Period, number>> = { '24H': 1, '7D': 7, '14D': 14, '30D': 30 };
 
 /** A window of the wallet's own SoDEX history, re-read while its walk runs and now and then afterwards. */
-function useActivityWindow(engine: 'perps' | 'spot', address: string | null, range: Period): { window: ActivityWindow | null; error: string | null } {
+export function useActivityWindow(engine: 'perps' | 'spot', address: string | null, range: Period): { window: ActivityWindow | null; error: string | null } {
   const [window, setWindow] = useState<ActivityWindow | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -395,7 +431,7 @@ const NotFinal = ({ cover }: { cover: Cover | null }) => (
 );
 
 /** One line on what the walk is doing, or why a figure is missing. */
-function coverLine(what: string, cover: Cover | null): string | null {
+export function coverLine(what: string, cover: Cover | null): string | null {
   if (cover?.state === 'reading') {
     const back = cover.oldest === null ? '' : `, back to ${shortDate(cover.oldest)}`;
     return cover.rows === 0 ? `Reading your ${what} from SoDEX.` : `Reading your ${what} from SoDEX: ${fmt(cover.rows, 0)} so far${back}.`;
@@ -516,7 +552,7 @@ function Sections({ c, w, provider, section, setSection, onOpenMarket, onOpenTab
   onOpenTab: (t: Tab) => void;
   onWealth: () => void;
 }) {
-  const botsOpen = useBetaAccess(c.address);
+  const botsOpen = useBotsAccess(c.address);
   // The same element, with the same props, as the trade page's bottom band.
   const band = (engine: 'perps' | 'spot') => (
     <div className="dash pf-band" key={engine}>
@@ -571,9 +607,12 @@ function Sections({ c, w, provider, section, setSection, onOpenMarket, onOpenTab
 
 // --- the page ---------------------------------------------------------------------------
 
-export function PortfolioPage({ c, provider, onOpenMarket, onOpenTab }: { c: PortfolioContext } & PortfolioPageLinks) {
+/** The page before the wallet (wallet/Wallet.tsx took its place on 2026-11-26). Shown only on localhost, as "Previous"
+ *  in the switch (wallet/DevVersions.tsx); a build does not reach it. Its parts (ChartCard, curveFor, useSummary...)
+ *  are the wallet's too. */
+export function PortfolioOriginal({ c, provider, onOpenMarket, onOpenTab }: { c: PortfolioContext } & PortfolioPageLinks) {
   const w = useWealth(c.address, c.refreshToken);
-  const botsOpen = useBetaAccess(c.address);
+  const botsOpen = useBotsAccess(c.address);
   const { summary, evmRows, evmLoading } = useSummary(c, w);
   const vol = useVolume7d(c.address);
   const h24 = use24h(c);
@@ -612,6 +651,7 @@ export function PortfolioPage({ c, provider, onOpenMarket, onOpenTab }: { c: Por
           </div>
           <Promos w={w} onOpenTab={onOpenTab} onWealth={goWealth} botsOpen={botsOpen} />
           <FeeStrip c={c} />
+          {!c.readOnly && <PortfolioMargin address={c.address} provider={provider} />}
           <SummaryPanel c={c} />
           <div id="pfx-sections">
             <Sections c={c} w={w} provider={provider} section={section} setSection={setSection} onOpenMarket={onOpenMarket} onOpenTab={onOpenTab} onWealth={goWealth} />

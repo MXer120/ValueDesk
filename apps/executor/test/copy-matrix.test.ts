@@ -58,7 +58,7 @@ const noWs = (): WebSocketLike => ({ readyState: 0, send() {}, close() {}, onope
 
 function make(env: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'vd-exec-'));
-  const cfg = loadConfig({ EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', EXECUTOR_KIND: 'hosted', ...env });
+  const cfg = loadConfig({ EXECUTOR_PRACTICE_BOTS: '1', EXECUTOR_DATA_DIR: dir, EXECUTOR_EDGE: 'none', EXECUTOR_KIND: 'hosted', ...env });
   const db = new ExecutorDb(':memory:');
   const svc = new ExecutorService(cfg, db, new Secrets(dir), { fetch: fakeFetch, factory: noWs, log: { debug() {}, info() {}, warn() {}, error() {} } });
   return { svc, cleanup: async () => { await svc.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); } };
@@ -155,7 +155,7 @@ test('a running copy refuses a change of its trader, of paper or live, of copy o
     await act('pause', { id });
     assert.equal(await code(act('resume', { id }, us)), '451:region');
     assert.equal(await code(act('stop', { id, close: true }, us)), 'ok');
-    // From the EEA: allowed (the 2x cap is the planner's, packages/copy-engine/test/matrix-planner.test.ts).
+    // From the EEA: allowed (no regional leverage cap since 2026-11-10).
     assert.equal(await code(sub(rules({ leader: { venue: 'sodex', address: LEADER2 } }), { viewerCountry: 'DE' })), 'ok');
     assert.ok(svc.consents(w.address).some((c) => c.action === 'stop'));
   } finally {

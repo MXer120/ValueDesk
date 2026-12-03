@@ -13,9 +13,18 @@ import { CoinIcon } from '../CoinIcon';
 import { VENUE_BRAND } from '../venueBrand';
 import { DASH, fmtUsd, shortAddr } from '../../format';
 import { VENUE_LABEL, vsApi, type BoardWindow, type CardPeek, type TraderRow, type Window } from '../../vsApi';
+/* This view reads venues in its first render: their code comes with its page (exchange/venuesLazy.ts). */
+import * as venuesModule from '../../exchange/venues';
+import { bindVenues } from '../../exchange/venuesLazy';
 import { explainScore, scoreBand, type CopyScore } from './copyScore';
-import { fmtSignedPct, fmtSignedUsd } from './setup';
+import { fmtSignedPct, fmtSignedUsd } from './fmtSigned';
 import { markOffscreen } from '../../offscreen';
+import { serverCards } from '../../exchange/copyCards';
+bindVenues(venuesModule);
+
+/** How long a pointer rests on a card before its copy setup's reads start (a sweep over the grid starts none). */
+const HOVER_INTENT_MS = 150;
+import { cardShown, PROFILE_WINDOW } from '@sign/valuedesk/cardPeek.js';
 
 /* ------------------------------------------------------------ the peek ----- */
 
@@ -74,23 +83,19 @@ function peekProfile(venue: TraderRow['venue'], address: string, window: Window)
   return p;
 }
 
-const PROFILE_WINDOW: Record<BoardWindow, Window> = { '1d': '1d', '7d': '7d', '30d': '30d', '90d': 'all', ytd: 'all', all: 'all' };
-
-function peekOf(p: CardPeek, w: BoardWindow): TraderPeek {
-  const series = p.equity[PROFILE_WINDOW[w]] ?? p.equity['30d'] ?? [];
-  const pnl = series.flatMap((pt) => (pt.pnl === null ? [] : [pt.pnl]));
-  const spark = pnl.length > 1 ? pnl : p.summary.spark && p.summary.spark.length > 1 ? p.summary.spark : null;
-  return { spark, lastActive: p.summary.lastActive ?? null };
-}
+/** The server's cards, read ahead for every leader of the page (exchange/copyCards.ts). */
+const serverCard = serverCards();
 
 /** The card's curve and last trade, read once the element has been on screen. */
-export function useTraderPeek(row: TraderRow, w: BoardWindow): { ref: (el: HTMLElement | null) => void; peek: TraderPeek | null; loading: boolean } {
+export function useTraderPeek(row: TraderRow, w: BoardWindow): { ref: (el: HTMLElement | null) => void; peek: TraderPeek | null; loading: boolean; age: number | null } {
   const [el, setEl] = useState<HTMLElement | null>(null);
   const [seen, setSeen] = useState(false);
   const [done, setDone] = useState(false);
   const [peek, setPeek] = useState<TraderPeek | null>(
     row.spark && row.spark.length > 1 ? { spark: row.spark, lastActive: row.lastActive ?? null } : null,
   );
+  /** How old the shown curve is, when it is the server's and older than its refresh interval (null: current). */
+  const [age, setAge] = useState<number | null>(null);
 
   useEffect(() => {
     if (!el || seen) return;
@@ -105,15 +110,35 @@ export function useTraderPeek(row: TraderRow, w: BoardWindow): { ref: (el: HTMLE
   useEffect(() => {
     if (!seen) return;
     let dead = false;
-    void peekProfile(row.venue, row.address, PROFILE_WINDOW[w]).then((p) => {
+    const venueRead = () => peekProfile(row.venue, row.address, PROFILE_WINDOW[w]).then((p) => {
       if (dead) return;
-      if (p) setPeek(peekOf(p, w));
+      if (p) {
+        setPeek(cardShown(p, w));
+        setAge(null);
+      }
       setDone(true);
+    });
+    // The server's card first: shown at once. Within its refresh interval it is the answer; older, it is
+    // shown with its age and the venue is read here as before, replacing it when it comes.
+    void serverCard(row.venue, row.address, w).then((c) => {
+      if (dead) return;
+      if (!c) return void venueRead();
+      if (!('none' in c)) setPeek({ spark: c.spark, lastActive: c.lastActive });
+      if (c.fresh) return void setDone(true);
+      if (!('none' in c)) setAge(c.age);
+      return void venueRead();
     });
     return () => { dead = true; };
   }, [seen, row.venue, row.address, w]);
 
-  return { ref: setEl, peek, loading: !done && !peek };
+  return { ref: setEl, peek, loading: !done && !peek, age };
+}
+
+/** A curve older than its refresh interval: "2h old", in the card's small muted type. */
+export function AgeHint({ age, className }: { age: number | null; className?: string }) {
+  if (age === null) return null;
+  const read = fmtAgo(Date.now() - age);
+  return <span className={`cpy-card__age ${className ?? ''}`} title={`Curve read ${read}; updating from the venue`}>{read.replace(' ago', ' old')}</span>;
 }
 
 /* ------------------------------------------------------------ the parts ---- */
@@ -150,18 +175,26 @@ export function Spark({ values, className, loading }: { values: number[] | null;
   return (
     <svg className={`cpy-spark ${className ?? ''}`} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
       <defs>
-        <linearGradient id={`${id}-f`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor={up ? 'var(--pos)' : 'var(--neg)'} stopOpacity="0.28" />
-          <stop offset="1" stopColor={up ? 'var(--pos)' : 'var(--neg)'} stopOpacity="0" />
+        {/* The glow takes the line's colour where it is (owner 2026-11-27): green above the zero line, fading down to it;
+            red below it, fading up to it. */}
+        <linearGradient id={`${id}-fp`} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2={zero}>
+          <stop offset="0" stopColor="var(--pos)" stopOpacity="0.32" />
+          <stop offset="1" stopColor="var(--pos)" stopOpacity="0.04" />
+        </linearGradient>
+        <linearGradient id={`${id}-fn`} gradientUnits="userSpaceOnUse" x1="0" y1={H} x2="0" y2={zero}>
+          <stop offset="0" stopColor="var(--neg)" stopOpacity="0.42" />
+          <stop offset="1" stopColor="var(--neg)" stopOpacity="0.08" />
         </linearGradient>
         <clipPath id={`${id}-a`}><rect x="0" y="0" width={W} height={zero} /></clipPath>
         <clipPath id={`${id}-b`}><rect x="0" y={zero} width={W} height={H - zero} /></clipPath>
       </defs>
-      <path d={`${line}L${W},${H}L0,${H}Z`} fill={`url(#${id}-f)`} />
+      <path d={`${line}L${W},${zero}L0,${zero}Z`} fill={`url(#${id}-fp)`} clipPath={`url(#${id}-a)`} />
+      <path d={`${line}L${W},${zero}L0,${zero}Z`} fill={`url(#${id}-fn)`} clipPath={`url(#${id}-b)`} />
       <line x1="0" x2={W} y1={zero} y2={zero} className="cpy-spark__zero" />
       <path d={line} className="cpy-spark__line cpy-spark__line--pos" clipPath={`url(#${id}-a)`} />
       <path d={line} className="cpy-spark__line cpy-spark__line--neg" clipPath={`url(#${id}-b)`} />
-      <circle cx={x(values.length - 1)} cy={y(values[values.length - 1]!)} r="2.5" className={up ? 'cpy-spark__dot--pos' : 'cpy-spark__dot--neg'} />
+      {/* The end dot as a round cap drawn in screen pixels: a circle would stretch with the box (preserveAspectRatio none). */}
+      <path d={`M${x(values.length - 1).toFixed(1)},${y(values[values.length - 1]!).toFixed(1)}h0`} className={`cpy-spark__dot ${up ? 'cpy-spark__dot--pos' : 'cpy-spark__dot--neg'}`} />
     </svg>
   );
 }
@@ -308,7 +341,7 @@ export interface TraderCardProps {
 }
 
 export function TraderCard({ row, score, window: w, unit, kind = 'copy', onOpen, onCopy, copying, copyable = true }: TraderCardProps) {
-  const { ref, peek, loading } = useTraderPeek(row, w);
+  const { ref, peek, loading, age } = useTraderPeek(row, w);
   const pnl = row.pnl[w] ?? null;
   const big = unit === 'usd' ? fmtSignedUsd(pnl, 0) : fmtSignedPct(score.roi, 1);
   const bigVal = unit === 'usd' ? pnl : score.roi;
@@ -317,9 +350,20 @@ export function TraderCard({ row, score, window: w, unit, kind = 'copy', onOpen,
   // The glare stops while the card is scrolled away (offscreen.ts, CopyHome.css).
   const glow = useRef<HTMLSpanElement>(null);
   useEffect(() => (glow.current ? markOffscreen(glow.current) : undefined), []);
+  // The copy setup's reads started on a hover that stays (or focus, or a press): usually in before the click (useCopy.ts prefetchCopy).
+  // useCopy is loaded here, not imported: it brings the copy engine, which a page of cards (Explore) does not draw with.
+  const intent = useRef<number | null>(null);
+  const warm = () => { if (copyable) void import('./useCopy').then((m) => m.prefetchCopy(row.venue, row.address, row.accountValue), () => {}); };
+  const hoverOn = () => { if (intent.current === null) intent.current = window.setTimeout(() => { intent.current = null; warm(); }, HOVER_INTENT_MS); };
+  const hoverOff = () => { if (intent.current !== null) { window.clearTimeout(intent.current); intent.current = null; } };
+  useEffect(() => hoverOff, []);
   return (
     <article
       ref={ref}
+      onPointerEnter={hoverOn}
+      onPointerLeave={hoverOff}
+      onPointerDown={warm}
+      onFocus={warm}
       className={`cpy-card cpy-card--${kind} cpy-card--${scoreBand(score.score)}`}
       tabIndex={0}
       onClick={() => onOpen(row)}
@@ -351,7 +395,10 @@ export function TraderCard({ row, score, window: w, unit, kind = 'copy', onOpen,
           <span className="cpy-card__eq">{row.accountValue == null ? DASH : fmtUsd(row.accountValue, 0)}</span>
           <span className="cpy-card__lbl">Equity</span>
         </div>
-        <Spark values={peek?.spark ?? null} loading={loading} className="cpy-card__spark" />
+        <div className="cpy-card__chart">
+          <Spark values={peek?.spark ?? null} loading={loading} className="cpy-card__spark" />
+          <AgeHint age={age} />
+        </div>
       </div>
 
       <footer className="cpy-card__foot">

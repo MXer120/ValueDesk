@@ -361,6 +361,9 @@ Against this inventory, HOSTED_ROUTES should be:
   without a token, about one address only - it decides what the page offers (Bots, the
   advanced algo orders), never what runs: the executor asks the list again for the wallet
   that signed (routes/builder.ts, apps/web/src/beta/access.ts).
+- **Add**: `GET /api/vs/bots/access` (cls `read`): whether real bots are open for every wallet
+  (`VALUEDESK_BOTS_OPEN` on this server, owner 2026-11-13); no input, nobody's data. The two beta
+  answers above carry `bots` too (listed, or open for all), which the executor's live-bot gate reads.
 - **Add**: `GET /api/vs/status` (cls `read`): the public status page's report - each
   service's last probe and its 90 days, built from `status.db` at most every 30 s and
   cacheable at the edge as long (`perf.ts`); no input (routes/status.ts, ops/status.ts).
@@ -387,6 +390,74 @@ Against this inventory, HOSTED_ROUTES should be:
 - **Add**: `GET /api/vs/profile?address=`, `GET /api/vs/username/check?name=` (cls `read`), `POST /api/vs/username` and
   `POST /api/vs/username/change` (cls `write`, 1 and 4 KB, one limit of 12 a minute per client): a wallet's username.
   The first needs no signature, a change is signed by the wallet (routes/profiles.ts, `profiles.db`).
+- **Add**: `GET /api/vs/indexes?owner=&limit=&before=`, `GET /api/vs/indexes/:id`, `GET /api/vs/indexes/image/:hash`
+  (cls `read`, one limit of 300 a minute per client), `POST /api/vs/indexes/publish` (cls `write`, 160 KiB: the picture)
+  and `POST /api/vs/indexes/unpublish` (cls `write`, 8 KiB), one limit of 12 a minute per client for both: published
+  ValueDesk indexes, a name, a line, an optional picture and 2 to 12 SoDEX Wealth funds with weights, for everyone to
+  browse (routes/vdIndexes.ts, `indexes.db`, owner 2026-11-28). Publishing, changing and taking one down are the owner's
+  free EIP-712 signature (indexes/claim.ts), never a transaction; a taken-down index is marked, never deleted. The list
+  carries each owner's username from `profiles.db`. Nothing about buying is sent or kept. No upstream.
+  The picture: the wallet signs its SHA-256 (`image`, '' for none), the publish body carries its bytes as base64
+  (`{action, image}`; an update keeping the index's current picture may leave them out). The server decodes strictly
+  (one spelling), takes at most 96 KiB, refuses bytes whose SHA-256 is not the signed one, and runs ops/imageCheck.ts:
+  a whole PNG, JPEG or WebP judged by its bytes (never a name or a Content-Type), nothing after the image's end, no
+  markup (`<script`, `<svg`, `<html`, ...) anywhere in it, at most 512 x 512. Kept once per hash (`index_images`) and
+  served only while an index that is up shows it, only as the checked type, with `X-Content-Type-Options: nosniff`,
+  `Content-Disposition: inline` and a `default-src 'none'; sandbox` CSP (hosted mode's deny-all CSP replaces it), so the
+  bytes can never run as a page or a script on the site's origin. Never a URL: a published index cannot point a viewer
+  anywhere. The answer is content-addressed and never changes: `public, max-age=31536000, immutable` for the browser;
+  the edge keeps it at most 60 s (api-proxy.cjs EDGE_MAX_TTL_S), so a taken-down picture leaves the edge within a minute
+  but stays in a browser that showed it.
+- **Add**: `GET /api/vs/invites/check?code=`, `GET /api/vs/invites/me?address=` (cls `read`)
+  and `POST /api/vs/invites/join` (cls `write`, 4 KB, 12 a minute per client): invite codes, a signed join, a wallet's fee
+  credits (routes/invites.ts, `invites.db`). Upstream: one SoDEX `checkEligibility` read per code never seen before (whose code it is, kept); the credits come from the builder ledger on this server.
+- **Add**: `POST /api/vs/sopoints/log` (cls `write`, 64 KiB, 6 a minute per client): a signed-in wallet's SoPoints weeks (Season 1 and Layer 1 lists, summary, squad bonus) as SoDEX answered its page, kept in `sopoints.db` one row per wallet, season and week for the points formula fit (routes/sopointsLog.ts). No token or signature is sent. No upstream.
+- **Add**: `POST /api/vs/sopoints/estimate` (cls `write`, 32 KiB, 120 a minute per client): the SoPoints estimate. The page sends
+  the weeks it wants priced (volumes, positions, holdings) and, signed in, the wallet's scored weeks as SoDEX gave them; the answer is
+  each week's own points in a typical, a busy and a quiet week, made the wallet's own by its past weeks (routes/sopointsEstimate.ts,
+  valuedesk/sodex/sopointsModel.ts). The model's numbers come from a private file on the server (VALUESCAN_SOPOINTS_MODEL, else
+  `sopoints-model.json` in the data dir), never from the repository; without it, 503. No address is sent, nothing is kept. No upstream.
+- **Add**: `GET /api/vs/nft/floors` (cls `upstream`, cached ten minutes here and five in the browser): ValueChain NFT floor
+  prices per collection and rarity tier, for the Portfolio's NFTs (routes/nftFloors.ts, valuedesk/nftFloors.ts). Upstream: valuemint.store's
+  summary and open listings every ten minutes, and once per listed token its tier (a SoDEX box's token URI on ValueChain's RPC, any other
+  token's metadata on ValueChain's explorer), kept. No address is sent; the answer is the same for everyone.
+- **Add**: `GET /api/vs/sodex/mm-daily?from=` (cls `upstream`, cached an hour): per UTC day, SoDEX accounts 1002 + 23342's volume (from 2026-11-06, our index) and SoDEX's internal pair's open interest (its sizes now x each day's mark close), for the SoPoints difficulty (valuedesk/sodex/mmDaily.ts). Upstream: one mark-candle read per market the pair holds (>= 0.2% of its USD) and one positions read, per hour.
+- **Add**: `GET /api/vs/sodex/lottery/rewards` (cls `read`, refreshed every ten minutes in the route, five in the browser): what
+  SoDEX Blind Boxes paid per tier, NFT drops left out (routes/boxRewards.ts, valuedesk/boxRewards.ts). Upstream: ValueChain's RPC
+  only, the box contract's OpenRequested and the distribute contract's Distributed logs since the last read (19k-block steps; the
+  whole history once, then only new blocks, the state in `box-rewards.json` in the data dir) and `boxLevels` for the boxes paid.
+- **Add**: `GET /api/vs/sodex/lottery/u/*` (cls `upstream`, 120 a minute per client in the route) and `POST
+  /api/vs/sodex/lottery/u/box/open`, `.../box/merge`, `.../treasure/open` (cls `write`: the site Origin exactly, 20 a minute per
+  client in the route): the signed-in Blind Box relay (routes/sodexLotteryUser.ts, owner 2026-11-28). mainnet-lottery.sodex.dev
+  sends no CORS, so the wallet's SoDEX token (Authorization, from the SoPoints sign-in) passes here to it: reads by allow-list
+  (boxes, pfps, progress, treasures, history, ledger, jobs, one job, draw entries, the sign params), their query keys checked;
+  an open or a merge rebuilt from its four fields and carried only with the wallet's own EIP-712 signature (RequestOpen /
+  RequestMerge on SoDEXTreasureBox, chain 286623), which names the owner; a claim of earned boxes. Nothing stored or logged, no
+  header set but Accept, Content-Type and the user's own Authorization. The edge passes Authorization and POST for this prefix.
+- **Add**: `POST /api/vs/sodex-auth/nonce` and `POST /api/vs/sodex-auth/verify` (cls `auth`: the site Origin exactly,
+  capped per client and overall): the SoPoints sign-in relay (routes/pointsAuth.ts, owner 2026-11-16). SoDEX's two
+  sign-in calls only, its own sign-in text only, `type` sign_in and `autoSign` false fixed, no forged headers, nothing
+  stored or logged, the token alone back. Upstream: one sodex.com/auth/v2 call per request.
+- **Add**: `POST /api/vs/wealth/ssi-quote` (cls `upstream`, 4 KiB, 30 a minute per client): the SSI index quote relay
+  (routes/ssiQuote.ts, owner 2026-11-28 "everything doable on valuedesk"). ANT Believers Index is bought against a
+  maker's signed order that SoDEX hands out only on wealth.sodex.dev, which answers no browser but sodex.com. Only that
+  quote call passes (fund id, side, address, base units, checked), SoDEX's `data` back as it is, nothing stored or
+  logged, no key involved: the browser checks and simulates the order before the wallet signs. Upstream: one
+  wealth.sodex.dev call per request.
+- **Add**: `GET /api/vs/wealth/listing` (cls `read`, 60 a minute per client): which Wealth funds sodex.com lists right
+  now (its CMS: visibility `listed` and on a homepage shelf), so ValueDesk offers only those and shows the rest as
+  coming soon (owner 2026-11-28). From the CMS file the fund info relay already keeps for 5 minutes; no extra upstream.
+- **Add**: `GET /api/vs/wealth/history?fund=Morpho-Earn` (cls `read`, 60 a minute per client): USDC Earn's daily
+  share price for the index lines (routes/wealthInfo.ts), which SoDEX's price-history does not send. From Morpho's
+  public API for the vault behind it (SoDEX's stable-earn identity, Base), one call an hour at most; Morpho retires
+  that API 2027-01-25. Only this fund; nothing about the asker is kept.
+- **Add**: `GET /api/vs/wealth/info?fund=&lang=` (cls `upstream`, 60 a minute per client): what SoDEX publishes about a
+  Wealth fund, for its page (routes/wealthInfo.ts, owner 2026-11-28 "a full info page for every asset"). SoDEX's CMS
+  (alpha-biz.sodex.dev, one file, kept 5 minutes like sodex.com keeps it), the underlying ETF's holdings and quote
+  (keystone.sosovalue.com, 30 and 10 minutes), a vault's facts (wealth.sodex.dev, 10 minutes), ANT Believers Index's
+  text (sodex.com's locale file, an hour); the answer per fund and language 5 minutes. FAQ HTML becomes text and https
+  links on the server. Relayed because keystone and wealth.sodex.dev answer only sodex.com, and a direct call would
+  hand the visitor's IP and Cloudflare cookies to SoDEX. Nothing about the asker is kept.
 - **Add**: `POST /api/vs/a` (cls `write`, 16 KB, `application/json` or `text/plain`): the app's own
   analytics, sent only after the visitor allowed analytics (ops/analyticsModel.ts says what one batch
   holds; routes/analytics.ts). The Vercel function lets POST + `Content-Type` through on this path and adds
@@ -396,7 +467,9 @@ Against this inventory, HOSTED_ROUTES should be:
   session), `/me`, `/signout`, `/sessions/revoke`, `/tickets`, `/ticket`, `/ticket/image`,
   `/ticket/reply`, `/ticket/status`, `/builder`, `/users`, `/analytics`, `/status`, `/audit`,
   `/page-error` (an error the page hit, into the audit log), `/beta`, `/beta/add`, `/beta/remove` (the
-  wallets that may use beta.valuedesk.so; add and remove signed). The gate
+  wallets that may use beta.valuedesk.so; add and remove signed), `/infra` (Bots & servers: the executors'
+  own overview) and `/fees`, `/fees/add`, `/fees/end`, `/fees/lookup`, `/codes`, `/codes/add`, `/codes/remove` (VIP referral codes; added 2026-11-25; fee programs; added 2026-11-10 after
+  they were 404 in production for lack of this list). The gate
   takes only the suite's Origin for them (VALUESCAN_ADMIN_ORIGINS, never the site's); the route answers
   404 to everything while no admin password is set, needs the session on every route but the sign-in and
   a fresh `AdminAction` signature on every write. The Vercel function passes POST, `Content-Type` and

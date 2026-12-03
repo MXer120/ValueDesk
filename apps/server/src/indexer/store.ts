@@ -62,9 +62,15 @@
  * `src/indexer/compact.ts` is run once with the indexer stopped.
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync, writevSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Checkpointer, type CheckpointStatus } from './checkpointer.js';
+import { WarmPool, warmThreads, type ScanAnswer, type WarmActivity, type WarmBook, type WarmFill, type WarmLiq } from './warmPool.js';
+import { DayScanPool, dayScanThreads, type DayScanResult } from './dayScanPool.js';
+import {
+  ACTIVITY_DAY, ACTIVITY_HOUR, CTL_WANT, FILL_UPSERT, LIQ_ADDR_INSERT, LIQ_CUR_DELETE, LIQ_CUR_INSERT, LIQ_LOG_INSERT, WRITER_DONE_META, COHORT_REV_META, MEMBER_PUT, STREAM_DROP, type MemberWire, WriterStopped, WriterThread, writerThreadOn,
+  type ActivityWire, type LiqChangedWire, type LiqClosedWire, type WriterAnswer, type WriterPending, type WriterStatus,
+} from './writerThread.js';
 import { deviceKeyPath } from '../deviceKey.js';
 import { VENUES, type BoardWindow, type Venue } from '../valuedesk/types.js';
 import type { BoardFilter, Side } from './windows.js';
@@ -72,14 +78,110 @@ import { closeRuns, type CloseFill } from '../valuedesk/winRate.js';
 import { mayPrune } from '../retention.js';
 
 export const SCHEMA_VERSION = 1;
+/** Meta keys: the newest t of cohort_series and cohort_mix (lastT). */
+const SERIES_LAST_T_META = 'cohort_series_last_t';
+/** Rows per transaction of a sliced cohort write (putCohortSeriesSliced / putCohortMixSliced). */
+const COHORT_SLICE_ROWS = 500;
+const COHORT_MIX_SLICE_ROWS = 50;
+const MIX_LAST_T_META = 'cohort_mix_last_t';
+const LIQ_HIST_LAST_T_META = 'liq_hist_last_t';
+/** Rows of a wallet's range read at a time when its stream copies are dropped (dropStreamRowsAsync): at most, at least, first. */
+/** Stream copies deleted per op of the writer thread (dropStreamOffThread). */
+const DROP_IDS = 2_000;
+const DROP_SCAN = 2_000;
+const DROP_SCAN_MIN = 50;
+const DROP_SCAN_FIRST = 250;
+/** What one slice of dropStreamRowsAsync (its read and its delete) should take on the indexer's thread, in ms. */
+export const DROP_SLICE_MS = 25;
+/** Keys counted per read by fillCountAsync before the loop is let in. */
+const FILL_COUNT_PAGE = 1_000;
+
+/**
+ * The next slice of dropStreamRowsAsync from how long the last one took: halved when it took over twice DROP_SLICE_MS,
+ * doubled when under half of it. Each row of the range read costs a lookup of its `src` in the table (fills_t does not hold
+ * it), and on rows out of the OS's cache that is milliseconds a row: 2,000 rows a read held the indexer's thread 10-17 s
+ * (production stall profiles 2026-11-22 21:20, 2026-11-23 00:45 and 01:11).
+ */
+export function nextDropPage(page: number, ms: number): number {
+  if (ms > 2 * DROP_SLICE_MS) return Math.max(DROP_SCAN_MIN, Math.floor(page / 2));
+  if (ms < DROP_SLICE_MS / 2) return Math.min(DROP_SCAN, page * 2);
+  return page;
+}
+/** The held rows read late (a handover) hand the thread back this often (ms). */
+const HELD_SLICE_MS = 20;
 /**
  * The writer connection's page cache at most, in KiB (PRAGMA cache_size). Its own memory: nothing else on the machine can
  * push it out, as a backup's reads did to the OS's cache (a 413 s stall, 2026-11-05). Taken as used; the server has 46 GB.
  */
-export const WRITER_CACHE_KB = 6 * 1024 * 1024;
+export const WRITER_CACHE_KB = 1024 * 1024; // 6 GB until 2026-11-25: two connections write, so each one's cache is emptied by the other's commits, and 12 GB were the OS's cache to lose
+// With the writer thread (writerThread.ts) two connections write, and SQLite empties a connection's page cache whenever the
+// other commits. PRAGMA mmap_size was tried against that on 2026-11-09 (writeBench.ts -mmap modes) and is NOT set: node's
+// SQLite is built with SQLITE_MAX_MMAP_SIZE 0x7fff0000, so only the first 2 GiB of the 50 GB file could be mapped, and on
+// the bench's 1.6 GB file (all of it mapped) it cut the reads' p99 from 0.5-0.85 ms to 0.37-0.41 ms but not the board-like
+// reads' (p99 1.8-4.2 ms against 2.2-3.4 ms). It would also turn a disk read error into SIGBUS instead of an SQLite error.
 
 export function defaultDbPath(): string {
   return process.env.VALUESCAN_INDEX_DB?.trim() || join(dirname(deviceKeyPath()), 'valuescan-index.db');
+}
+
+/**
+ * THE LEVEL CHANGE LOG'S OWN FILE (2026-11-12). liq_addr, liq_log and liq_cur were in the index file. A writer thread
+ * transaction there waits for every write of the indexer's thread: the two share one write lock, and the thread gives way
+ * to each of them (writerThread.ts ctl[WANT]). On 2026-11-12 a quarter-hour step of 45,807 rows took 574 s, about 80 rows
+ * a second, while the same rows go in at 0.12-0.18 ms each with the lock to themselves (measured on a 20M-row copy of the
+ * table). In a file of their own they have a write lock of their own: the writer thread writes them on a second connection
+ * and gives way to nothing.
+ *
+ * A file whose index still holds liq_log (one from before, until tools/liqSplit.ts has moved the rows during an indexer
+ * stop) keeps the tables there and is written exactly as before. liqSplit.ts renames them liq_*_old in the index; they stay
+ * until the owner says they can go.
+ */
+export function liqDbPath(indexPath: string): string {
+  if (indexPath === ':memory:') return ':memory:';
+  const env = process.env.VALUESCAN_LIQ_DB?.trim();
+  if (env) return env;
+  return indexPath.endsWith('.db') ? `${indexPath.slice(0, -3)}-liq.db` : `${indexPath}-liq`;
+}
+
+/** The level change log's writer-thread page cache, KiB (VALUESCAN_LIQ_CACHE_MB, default 2 GB; the server has 46 GB). */
+export function liqCacheKb(): number {
+  const mb = Number(process.env.VALUESCAN_LIQ_CACHE_MB);
+  return (Number.isFinite(mb) && mb > 0 ? mb : 2048) * 1024;
+}
+
+/**
+ * Every position's liquidation level as a change log (cohortTracker.ts logLevels), for the history's wallet filter: a row
+ * when a position opens, flips, closes (usd 0) or its level or size moves past LIQ_LOG_MOVE / USD_LOG_MOVE, at the
+ * history's 15-minute steps. Addresses by id. From 2026-10-29 a row also keeps the position as it stood: the venue's
+ * symbol, signed size, entry, the mark then, isolated or cross with its leverage, the account's perps equity and cross
+ * cash, and when its book was last read (null before).
+ */
+export const LIQ_SCHEMA = `
+CREATE TABLE IF NOT EXISTS liq_addr (id INTEGER PRIMARY KEY, address TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS liq_log (
+  aid INTEGER NOT NULL, coin TEXT NOT NULL, venue INTEGER NOT NULL, t INTEGER NOT NULL,
+  side INTEGER NOT NULL, liq REAL NOT NULL, usd INTEGER NOT NULL,
+  sym TEXT, sz REAL, entry REAL, mark REAL, iso INTEGER, lev REAL, eq REAL, cash REAL, read_at INTEGER,
+  PRIMARY KEY (aid, coin, venue, t)) WITHOUT ROWID;
+-- Who sat in one price cell at one time (liqAt): every row of a coin by level, then each
+-- position's state at that time by its key.
+CREATE INDEX IF NOT EXISTS liq_log_cell ON liq_log (coin, liq, t);
+-- The last logged state of every open position: what the next step compares with, across a restart.
+CREATE TABLE IF NOT EXISTS liq_cur (
+  aid INTEGER NOT NULL, coin TEXT NOT NULL, venue INTEGER NOT NULL,
+  side INTEGER NOT NULL, liq REAL NOT NULL, usd INTEGER NOT NULL, t INTEGER NOT NULL,
+  PRIMARY KEY (aid, coin, venue)) WITHOUT ROWID;
+`;
+/** liq_log's columns added after it was made: an index file from before has them added (LIQ_SCHEMA has them). */
+export const LIQ_ADDED_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['sym', 'TEXT'], ['sz', 'REAL'], ['entry', 'REAL'], ['mark', 'REAL'], ['iso', 'INTEGER'], ['lev', 'REAL'], ['eq', 'REAL'], ['cash', 'REAL'], ['read_at', 'INTEGER'],
+];
+/** liq_log's columns in order: what liqSplit.ts copies. */
+export const LIQ_LOG_COLS = 'aid, coin, venue, t, side, liq, usd, sym, sz, entry, mark, iso, lev, eq, cash, read_at';
+
+/** Whether `db`'s main file has table `name`. */
+export function hasTable(db: DatabaseSync, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 }
 
 /** History kinds a coverage row can describe. HL has one fill history; SoDEX one per engine plus closes. */
@@ -160,6 +262,8 @@ export interface WalletFillRow {
   fee: number | null;
   closed_pnl: number | null;
   oid: string | null;
+  /** 1: from the venue's REST answer; 0: a public-stream print (indexer/walletFills.ts answers REST rows only). */
+  src: number;
 }
 
 export interface CloseRow {
@@ -306,6 +410,7 @@ export interface WindowStats {
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS cohort_pnl_flow (address TEXT PRIMARY KEY, flow REAL NOT NULL, u0 REAL NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS accounts (
   venue TEXT NOT NULL, address TEXT NOT NULL, account_id INTEGER, label TEXT,
   account_value REAL, av_at INTEGER,
@@ -391,22 +496,7 @@ CREATE TABLE IF NOT EXISTS cohort_series (
 CREATE TABLE IF NOT EXISTS cohort_hist (
   span INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY (span, kind, key)) WITHOUT ROWID;
--- Every position's liquidation level as a change log (cohortTracker.ts logLevels), for the
--- history's wallet filter: a row when a position opens, flips, closes (usd 0) or its level or size
--- moves past LIQ_LOG_MOVE / USD_LOG_MOVE, at the history's 15-minute steps. Addresses by id.
-CREATE TABLE IF NOT EXISTS liq_addr (id INTEGER PRIMARY KEY, address TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS liq_log (
-  aid INTEGER NOT NULL, coin TEXT NOT NULL, venue INTEGER NOT NULL, t INTEGER NOT NULL,
-  side INTEGER NOT NULL, liq REAL NOT NULL, usd INTEGER NOT NULL,
-  PRIMARY KEY (aid, coin, venue, t)) WITHOUT ROWID;
--- Who sat in one price cell at one time (liqAt): every row of a coin by level, then each
--- position's state at that time by its key.
-CREATE INDEX IF NOT EXISTS liq_log_cell ON liq_log (coin, liq, t);
--- The last logged state of every open position: what the next step compares with, across a restart.
-CREATE TABLE IF NOT EXISTS liq_cur (
-  aid INTEGER NOT NULL, coin TEXT NOT NULL, venue INTEGER NOT NULL,
-  side INTEGER NOT NULL, liq REAL NOT NULL, usd INTEGER NOT NULL, t INTEGER NOT NULL,
-  PRIMARY KEY (aid, coin, venue)) WITHOUT ROWID;
+-- The level change log (liq_addr, liq_log, liq_cur) is in a file of its own: LIQ_SCHEMA.
 CREATE TABLE IF NOT EXISTS liq_hist (
   coin TEXT NOT NULL, t INTEGER NOT NULL, data TEXT NOT NULL,
   PRIMARY KEY (coin, t)) WITHOUT ROWID;
@@ -467,18 +557,6 @@ const ADDED_COLUMNS: ReadonlyArray<[string, string, string]> = [
   // stablecoins), and when a read last looked at the spot state (cohortSource.ts).
   ['cohort_book', 'collateral', 'REAL'],
   ['cohort_book', 'spot_at', 'INTEGER'],
-  // The liquidation change log's position as it stood (cohortTracker.ts logLevels, from 2026-10-29):
-  // the venue's symbol, signed size, entry, the mark then, isolated or cross with its leverage,
-  // the account's perps equity and cross cash, and when its book was last read. Null before.
-  ['liq_log', 'sym', 'TEXT'],
-  ['liq_log', 'sz', 'REAL'],
-  ['liq_log', 'entry', 'REAL'],
-  ['liq_log', 'mark', 'REAL'],
-  ['liq_log', 'iso', 'INTEGER'],
-  ['liq_log', 'lev', 'REAL'],
-  ['liq_log', 'eq', 'REAL'],
-  ['liq_log', 'cash', 'REAL'],
-  ['liq_log', 'read_at', 'INTEGER'],
   // The account's cross cash for its liquidation prices (valuedesk/liquidations/math.ts).
   ['cohort_book', 'cash', 'REAL'],
   // What a day row must carry once its raw rows are gone (retention): how many
@@ -513,7 +591,8 @@ const SCHEMA_TABLES: readonly string[] = [...SCHEMA.matchAll(/CREATE TABLE IF NO
  * ALTER TABLE ... ADD COLUMN with a constant default rewrites nothing (SQLite keeps the default in
  * the schema); the two indexes are one pass over each table at the first start.
  */
-const COHORT_REV_META = 'cohort_rev';
+/** The version of one venue's trader_win rows for a window (writeTraderWin moves it; traderWinVersion reads it). */
+const TRADER_WIN_META = (venue: Venue, window: BoardWindow): string => `tw|${venue}|${window}`;
 /** A new number whenever the sequence starts over (a fresh file, a restored one): a reader then loads in full. */
 const COHORT_REV_EPOCH_META = 'cohort_rev_epoch';
 /** The newest tombstone pruned: a reader whose last load is older has missed removals and loads in full. */
@@ -660,7 +739,7 @@ type ScanJob = { venue: Venue; address: string; from: number; to: number; cursor
  * A finished day's fills from some time on, as the scan ate them (partialDayAsync): a later start
  * in that day is summed from these, not read again. `sym` indexes `syms`; null PnL and fee are NaN.
  */
-type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Float64Array; pnl: Float64Array; fee: Float64Array; side: Int8Array; src: Int8Array; sym: Uint16Array; syms: string[] };
+type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Float64Array; pnl: Float64Array; fee: Float64Array; side: Int8Array; src: Int8Array; sym: Uint16Array; syms: string[]; pre?: number };
 /**
  * Rows held for partial days, in all and per day (~45 bytes a row, off the JS heap but for the names).
  *
@@ -672,10 +751,42 @@ type HeldRows = { ver: number; from: number; n: number; t: Float64Array; v: Floa
 const HELD_ROWS_MAX = 30_000_000;
 const HELD_DAY_MAX = 5_000_000;
 /**
+ * Rows read ahead for the day after 00:00 UTC (prereadDays), held ON TOP of HELD_ROWS_MAX until a build first uses them
+ * (`pre` = when read): counted in the cap, they would push out the first days today's builds still read, and at the
+ * cap's edge that thrashes (above). Not used within PRE_KEEP_MS: they count like any other held day again.
+ */
+const PREREAD_ROWS_MAX = 20_000_000;
+const PRE_KEEP_MS = 4 * 3_600_000;
+
+/** Rows as the held cache keeps them, or null when the arrays could not give one back as it was read. */
+function packHeld(ver: number, from: number, rows: ScanRow[]): HeldRows | null {
+  const n = rows.length;
+  const h: HeldRows = {
+    ver, from, n, t: new Float64Array(n), v: new Float64Array(n), pnl: new Float64Array(n), fee: new Float64Array(n),
+    side: new Int8Array(n), src: new Int8Array(n), sym: new Uint16Array(n), syms: [],
+  };
+  const ix = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const r = rows[i]!;
+    if (!Number.isInteger(r.side) || r.side < -128 || r.side > 127 || (r.src !== 0 && r.src !== 1)) return null;
+    let k = ix.get(r.symbol);
+    if (k === undefined) {
+      if (h.syms.length >= 65_535) return null;
+      ix.set(r.symbol, (k = h.syms.length));
+      h.syms.push(r.symbol);
+    }
+    h.t[i] = r.t; h.v[i] = r.v; h.pnl[i] = r.closed_pnl ?? Number.NaN; h.fee[i] = r.fee ?? Number.NaN;
+    h.side[i] = r.side; h.src[i] = r.src; h.sym[i] = k;
+  }
+  return h;
+}
+/**
  * The held rows written beside the index when the writer stops and read back when the next one
  * starts. Tied to the scan's own SQL: a release that reads the fills differently starts cold.
  */
 const HELD_FILE = 'held-partial-days.bin';
+/** Arrays per writev call (IOV_MAX on Linux is 1,024). */
+const HELD_IOV = 1_024;
 const HELD_FORMAT = 'held-1|SELECT t, symbol, side, px * sz AS v, closed_pnl, fee, src FROM fills ORDER BY t';
 /** Rows per scan step: a few ms of work. */
 const SCAN_CHUNK = 1_000;
@@ -755,9 +866,17 @@ const WAL_LIMIT_BYTES = 1024 * 1024 * 1024;
  * for a full checkpoint. Past Checkpointer's HUNG_MS, so a hung thread is ended first: an error here would lose a write.
  */
 const WRITER_BUSY_MS = 200_000;
+/** A write transaction part (lock wait, body, commit) longer than this is logged (tx). */
+const SLOW_TX_MS = 5_000;
 const WAL_CHECKPOINT_PAGES = 16_000;
 /** Rows per transaction when a history page is written a slice at a time: 2,000 rows were seconds of the thread. */
 const FILL_SLICE = 50;
+/**
+ * Wallets whose "day rows exist" and "frozen up to" answers are kept (aggReady, frozenTo). At 50,000 a flush naming more
+ * wallets than that emptied them over and over, and every row asked SQLite again: in writeBench.ts (200,000 wallets) those
+ * two lookups were 2.7 s of the 3.2 s this thread spent on a 200,000-row write. A key and a number each: tens of MB.
+ */
+const WALLET_MEMO_MAX = 500_000;
 
 /** A settled stretch of one trader's old days: summed, frozen, then deleted. */
 interface FreezeJob {
@@ -818,9 +937,23 @@ export const liqTurnMs = (elapsedMs: number): number => Math.min(600, 100 + (500
 /**
  * In key order (aid, coin, venue): each insert lands next to the last in the log's and the state's
  * b-trees instead of on a page of its own (dev, 30k rows: 2.1 s -> 0.66 s, with the cache 0.36 s).
+ * (LIQ_LOG_INSERT itself lives in writerThread.ts, which runs the same statement.)
  */
-const LIQ_LOG_INSERT = `INSERT OR REPLACE INTO liq_log (aid, coin, venue, t, side, liq, usd, sym, sz, entry, mark, iso, lev, eq, cash, read_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+/** Statements that write: counted while they run (IndexStore.writing). */
+const WRITE_SQL = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i;
+/** What the store keeps about an op it gave the writer thread. */
+interface WriterExtra {
+  /** drop: how many of its rows went. */
+  dropped?: { n: number };
+  /** Fills: for each row, the row it was copied from (-1: none; takeFills). */
+  derived?: number[];
+  /** Days of the op's rows (inflightDays), released when it settles. */
+  days?: string[];
+  /** A liq step as asked, for writing it here if the thread is gone. */
+  liq?: { t: number; newAddrs: readonly string[]; changed: ReadonlyArray<{ aid: number | string; coin: string; venue: number; side: number; liq: number; usd: number } & LiqLogExtra>; closed: ReadonlyArray<{ aid: number; coin: string; venue: number; mark?: number | null }> };
+  /** Never spilled again (a part replayed from the spill: still there until its transaction). */
+  replay?: boolean;
+}
 const finiteOrNull = (v: number | null | undefined): number | null => (v === undefined || v === null || !Number.isFinite(v) ? null : v);
 
 function liqLogOrder<T extends { aid: number | string; coin: string; venue: number }>(rows: readonly T[]): T[] {
@@ -830,6 +963,13 @@ function liqLogOrder<T extends { aid: number | string; coin: string; venue: numb
 
 export class IndexStore {
   readonly db: DatabaseSync;
+  /**
+   * The level change log's connection (LIQ_SCHEMA): `db` itself while the index file still holds liq_log, else one to
+   * its own file (liqDbPath). Null: a reader before that file exists (the log reads as empty).
+   */
+  private lqDb: DatabaseSync | null = null;
+  private lqStmts = new Map<string, StatementSync>();
+  private lqDepth = 0;
   private stmts = new Map<string, StatementSync>();
   /** Bumped on every write that can change an address's stats or coverage (in-process cache key). */
   private versions = new Map<string, number>();
@@ -837,6 +977,16 @@ export class IndexStore {
   private aggReady = new Map<string, boolean>();
   /** `venue|address|day` whose aggregate is behind its fills. */
   private dirtyDays = new Set<string>();
+  /** `venue|address|day` -> ops with rows of that day sent to the writer thread and not settled (writerThread.ts). */
+  private inflightDays = new Map<string, number>();
+  private writer: WriterThread<WriterExtra> | null = null;
+  private liqWriter: WriterThread<WriterExtra> | null = null;
+  private warmer: WarmPool | null = null;
+  private hadWriter = false;
+  /** The writer thread's control array, while one runs: this thread's writes are counted in it (writing()). */
+  private ctl: Int32Array | null = null;
+  /** How long a stop waits for the writer thread to park before it ends it (writerThread.ts stopSync). */
+  private writerStopWaitMs = 15_000;
   /**
    * Traders whose aggregates are being built, a slice of days at a time
    * (buildAggregates): `next` is the start of the next slice, `end` where the
@@ -915,13 +1065,16 @@ export class IndexStore {
    * the file. A file the writer has not brought to this code's schema yet is
    * for the caller to refuse (schemaReady).
    */
-  constructor(readonly path: string = defaultDbPath(), opts: { readOnly?: boolean; aggRefreshMs?: number; retainDays?: number } = {}) {
+  constructor(readonly path: string = defaultDbPath(), opts: { readOnly?: boolean; aggRefreshMs?: number; retainDays?: number; deferHeld?: boolean } = {}) {
     if (path !== ':memory:' && !opts.readOnly) mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path, opts.readOnly ? { readOnly: true } : {});
     this.readOnly = !!opts.readOnly;
     this.aggRefreshMs = opts.aggRefreshMs ?? 10 * 60_000;
     this.retainDays = opts.retainDays ?? retainDays();
     this.db.exec('PRAGMA busy_timeout = 5000');
+    // Sorts and DISTINCT / GROUP BY b-trees in memory, not in temp files on the disk the index already keeps busy
+    // (pnlRanked's ORDER BY over up to ~100k rows, hasTrades' DISTINCT; 2026-11-08).
+    this.db.exec('PRAGMA temp_store = MEMORY');
     if (!opts.readOnly) {
       this.db.exec(`PRAGMA busy_timeout = ${WRITER_BUSY_MS}`);
       // Only takes effect on a file with no table yet: pages freed later can then be
@@ -967,7 +1120,12 @@ export class IndexStore {
         this.totalsSaved = JSON.stringify(this.totals);
       }
     } catch { /* a file from before the retention: nothing in flight */ }
-    if (!this.readOnly && path !== ':memory:') this.loadHeld();
+    // A reader whose file cannot be read reads the log as empty (as the rest: "not indexed yet"); the writer must have it.
+    if (this.readOnly) {
+      try { this.openLiq(); } catch { this.lqDb = null; }
+    } else this.openLiq();
+    // A handover (handover.ts): the outgoing process writes its held rows after it let go of the lock; loadHeldLate reads them.
+    if (!this.readOnly && path !== ':memory:' && !opts.deferHeld) this.loadHeld();
   }
 
   /** Every SoDEX wallet with what the index recorded of it: the wallet backfill's order. */
@@ -980,25 +1138,385 @@ export class IndexStore {
     });
   }
 
-  /** `lap`: called after each step with its name (the stop's timing line, worker.ts). */
-  close(lap: (step: string) => void = () => {}): void {
+  /**
+   * `lap`: called after each step with its name (the stop's timing line, worker.ts).
+   *
+   * `exiting`: the process ends right after (worker.ts), so the connection is left open instead of closed. The stop of
+   * 2026-11-08 22:46 took 351 s, 228 s of it in `database close`: the connection that closes last runs a checkpoint of the
+   * whole WAL into the 50 GB file and deletes the WAL (measured here: a 50 MB WAL 149 ms, the same close with a second
+   * connection open 1 ms). Every committed transaction is in the WAL already, so leaving it is safe: the next start goes on
+   * from it and the checkpoint thread copies it then. A connection left open at a process exit is not closed (no
+   * checkpoint, tested), and the writer thread's, closed as its thread ends, is not the last while this one is open.
+   */
+  close(lap: (step: string) => void = () => {}, o: { exiting?: boolean } = {}): void {
+    this.dayScans?.stop();
+    this.dayScans = null;
+    // Rows the writer thread holds still: written here (the indexer's stop has spilled them already: engine.stop).
+    this.stopWriter();
+    lap('writer thread');
     this.checkpointer?.stop();
     this.checkpointer = null;
     lap('checkpoint thread');
     if (!this.readOnly && this.path !== ':memory:') this.saveHeld();
     lap('held rows');
+    if (o.exiting && !this.readOnly && this.path !== ':memory:') {
+      lap('database left open for the exit');
+      return;
+    }
     this.db.close();
+    if (this.lqDb && this.lqDb !== this.db) this.lqDb.close();
+    this.lqDb = null;
     lap('database close');
+  }
+
+  /**
+   * A handover's outgoing side (handover.ts), before it lets go of the writer lock: the writer thread (its rows spilled
+   * by engine.stop already) and the checkpoint thread stopped, the connection left open for the exit. The held rows
+   * are a file, not the index: writeHeld writes them after the lock is gone, while the incoming process already writes.
+   */
+  releaseForHandover(lap: (step: string) => void = () => {}): void {
+    this.dayScans?.stop();
+    this.dayScans = null;
+    this.stopWriter();
+    lap('writer thread');
+    this.checkpointer?.stop();
+    this.checkpointer = null;
+    lap('checkpoint thread');
+  }
+
+  /** The held rows to their file now (close() does it on a classic stop). Rows held: how many were written. */
+  writeHeld(): number {
+    if (this.readOnly || this.path === ':memory:') return 0;
+    this.saveHeld();
+    return this.heldRows;
+  }
+
+  /**
+   * A handover's incoming side: the outgoing process's held rows, once it has written them. A day this process wrote to
+   * meanwhile is left out (its version moved on: the rows held would be stale), the rest is used as after a classic start.
+   */
+  loadHeldLate(): void {
+    if (this.readOnly || this.path === ':memory:') return;
+    this.loadHeld();
+  }
+
+  /**
+   * loadHeldLate a slice at a time, the thread handed back every HELD_SLICE_MS: read in one go, 29M rows held the
+   * indexer's thread 293 s (2026-11-09 17:24, the gate rolled the release back). The streams run meanwhile: a day one
+   * writes to before its rows are in is left out as in the one-go read, and one written to after is not used (partialDay
+   * checks a held day's version), so a reader never sees stale rows.
+   */
+  async loadHeldLateAsync(): Promise<void> {
+    if (this.readOnly || this.path === ':memory:') return;
+    const file = this.heldPath();
+    if (!existsSync(file)) return;
+    let rows = 0;
+    let stale = 0;
+    let days = 0;
+    try {
+      const buf = readFileSync(file);
+      const hl = buf.readUInt32LE(0);
+      const head = JSON.parse(buf.subarray(4, 4 + hl).toString('utf8')) as { format: string; days: Array<{ dk: string; from: number; n: number; syms: string[] }> };
+      if (head.format !== HELD_FORMAT) return;
+      let off = 4 + hl;
+      const take = <T extends Float64Array | Int8Array | Uint16Array>(make: (n: number) => T, n: number): T => {
+        const a = make(n);
+        const bytes = a.byteLength;
+        if (off + bytes > buf.length) throw new Error('short file');
+        new Uint8Array(a.buffer).set(buf.subarray(off, off + bytes));
+        off += bytes;
+        return a;
+      };
+      let turn = Date.now();
+      for (const d of head.days) {
+        const f64 = (n: number) => new Float64Array(n);
+        const i8 = (n: number) => new Int8Array(n);
+        const h: HeldRows = {
+          ver: 0, from: d.from, n: d.n, syms: d.syms,
+          t: take(f64, d.n), v: take(f64, d.n), pnl: take(f64, d.n), fee: take(f64, d.n),
+          side: take(i8, d.n), src: take(i8, d.n), sym: take((n) => new Uint16Array(n), d.n),
+        };
+        days++;
+        if ((this.dayVersion.get(d.dk) ?? 0) !== 0 || this.held.has(d.dk)) stale += h.n;
+        else { this.held.set(d.dk, h); this.heldRows += h.n; rows += h.n; }
+        if (Date.now() - turn >= HELD_SLICE_MS) {
+          await new Promise<void>((r) => setImmediate(r));
+          turn = Date.now();
+        }
+      }
+      if (off !== buf.length) throw new Error('long file');
+      console.log(`[index] held rows read: ${days} days, ${rows} rows${stale ? ` (${stale} more left out: written to since)` : ''}`);
+    } catch (e) {
+      this.dropHeld();
+      console.warn(`[index] held rows not read: ${String(e)}`);
+    } finally {
+      try { rmSync(file, { force: true }); } catch { /* gone */ }
+    }
   }
 
   private checkpointer: Checkpointer | null = null;
 
   /** The WAL's checkpoints go to a thread of their own (checkpointer.ts). The production writer only. */
-  startCheckpointer(o: { everyMs?: number; restartFrames?: number; restartGapMs?: number } = {}): void {
+  startCheckpointer(o: { everyMs?: number; restartFrames?: number; restartGapMs?: number; restartMaxBehind?: number; restartMaxPassiveMs?: number } = {}): void {
     if (this.readOnly || this.path === ':memory:' || this.checkpointer) return;
     this.checkpointer = new Checkpointer(this.path, (on) => {
-      this.db.exec(`PRAGMA wal_autocheckpoint = ${on ? WAL_CHECKPOINT_PAGES : 0}`);
+      this.selfCheckpoint = on;
+      this.applyAutoCheckpoint();
     }, o);
+  }
+
+  /** False while the checkpoint thread does the WAL's checkpoints; true without one (none started, or it is gone). */
+  private selfCheckpoint = true;
+
+  /**
+   * Who checkpoints when the checkpoint thread does not: the writer thread while it is up, this connection only without it.
+   * A COMMIT that crosses wal_autocheckpoint copies the WAL into the file in the committing thread's time. On this
+   * connection that is the indexer's thread: on 2026-11-23 00:34 the checkpoint thread was ended after a 195 s run
+   * (checkpoint.maxMs), and the next two commits here took 32.4 s and 23.1 s - one 57 s stall (putPnlFlows,
+   * putCohortMembers). The writer thread commits all the time anyway (the stream rows), so it keeps the WAL bounded.
+   */
+  private applyAutoCheckpoint(): void {
+    if (this.readOnly) return;
+    const writerUp = this.writer?.state.running === true;
+    try {
+      this.db.exec(`PRAGMA wal_autocheckpoint = ${this.selfCheckpoint && !writerUp ? WAL_CHECKPOINT_PAGES : 0}`);
+    } catch { /* closed: nothing left to checkpoint here */ }
+    this.writer?.setAutoCheckpoint(this.selfCheckpoint ? WAL_CHECKPOINT_PAGES : 0);
+  }
+
+  // --- the writer thread (writerThread.ts) ------------------------------------------------------
+
+  /**
+   * The bulk writes (fills, activity, the liquidation change log) go to a thread of their own from here on. The running
+   * indexer only (worker.ts); off with VALUESCAN_WRITER_THREAD=0 and in the tests unless `force`.
+   */
+  startWriter(o: { force?: boolean; targetMs?: number; maxRows?: number; hungMs?: number; restartAfterMs?: number; cacheKb?: number; liqCacheKb?: number; stopWaitMs?: number } = {}): boolean {
+    this.writerStopWaitMs = o.stopWaitMs ?? 15_000;
+    if (this.readOnly || this.path === ':memory:' || this.writer) return false;
+    if (!o.force && !writerThreadOn()) return false;
+    // Made here, before the thread can be asked to replay a part of it.
+    this.spillTable();
+    this.writer = new WriterThread<WriterExtra>(this.path, {
+      rows: (p, from, to, changed) => this.writerRows(p, from, to, changed),
+      inline: (p, from) => this.writerInline(p, from),
+      settled: (p) => this.writerSettled(p),
+      committed: () => this.getMeta(WRITER_DONE_META),
+      locked: (fn) => this.tx(fn),
+      log: (line) => console.warn(line),
+      up: () => this.applyAutoCheckpoint(),
+    }, {
+      cacheKb: o.cacheKb ?? WRITER_CACHE_KB, busyMs: WRITER_BUSY_MS, walLimit: WAL_LIMIT_BYTES,
+      autoCkpt: this.selfCheckpoint ? WAL_CHECKPOINT_PAGES : 0, noLiq: this.liqFile !== null,
+      targetMs: o.targetMs, maxRows: o.maxRows, hungMs: o.hungMs, restartAfterMs: o.restartAfterMs,
+    });
+    this.ctl = this.writer.ctl;
+    this.hadWriter = true;
+    const warm = warmThreads();
+    if (warm > 0 && !this.warmer) this.warmer = new WarmPool(this.path, this.liqFile, warm);
+    // The level change log's file has a thread of its own (2026-11-23): one thread wrote both files and took the log's steps
+    // first, and they were 59% of its time that day (66 steps, 35,216 s) - the stream rows waited behind them, 14.5M deep.
+    if (this.liqFile) {
+      this.liqWriter = new WriterThread<WriterExtra>(this.path, {
+        rows: () => {},
+        inline: (p, from) => this.writerInline(p, from),
+        settled: () => {},
+        committed: () => null,
+        locked: (fn) => fn(),
+        log: (line) => console.warn(line.replace('writer thread', 'liquidation writer thread')),
+      }, {
+        liqOnly: true, liqPath: this.liqFile, liqCacheKb: o.liqCacheKb ?? liqCacheKb(), liqAutoCkpt: WAL_CHECKPOINT_PAGES,
+        cacheKb: 2_000, busyMs: WRITER_BUSY_MS, walLimit: WAL_LIMIT_BYTES, autoCkpt: 0,
+        targetMs: o.targetMs, maxRows: o.maxRows, hungMs: o.hungMs, restartAfterMs: o.restartAfterMs,
+      });
+    }
+    return true;
+  }
+
+  /** True while ops go to the writer thread (false: no thread, or it is down and every write is inline). */
+  get writerOn(): boolean {
+    return !!this.writer?.on;
+  }
+
+  /** A writer thread was started and not stopped (it may be down for a minute after a death). */
+  get hasWriter(): boolean {
+    return this.writer !== null;
+  }
+
+  get writerStatus(): WriterStatus | null {
+    const s = this.writer?.state;
+    if (!s) return null;
+    const l = this.liqWriter?.state;
+    if (!l) return s;
+    return {
+      ...s, liqFile: true, liqRows: l.liqRows, liqTxs: l.liqTxs, liqLastTxMs: l.liqLastTxMs, liqMaxTxMs: l.liqMaxTxMs, liqMaxLockMs: l.liqMaxLockMs,
+      liqPendingRows: l.pendingRows, liqRestarts: l.restarts, liqLastError: l.lastError,
+    };
+  }
+
+  /** The pages these rows will be written to, read side by side first (warmPool.ts); never throws. */
+  async warmFills(rows: readonly FillRow[]): Promise<void> {
+    const p = this.warmer;
+    if (!p?.on || rows.length < 8) return;
+    const keys: WarmFill[] = [];
+    const wallets = new Map<string, [string, string]>();
+    const add = (venue: string, f: FillRow): void => {
+      keys.push([venue, f.address, f.id, f.t]);
+      wallets.set(`${venue}|${f.address}`, [venue, f.address]);
+    };
+    for (const f of rows) {
+      add(f.venue, f);
+      if (f.venue === 'hyperliquid' && f.symbol.startsWith(XYZ)) add('tradexyz', f);
+    }
+    await Promise.all([p.warm('wallets', [...wallets.values()]), p.warm('fills', keys)]);
+  }
+
+  async warmActivity(rows: ReadonlyArray<{ venue: Venue; acct: string; hour: number }>): Promise<void> {
+    const p = this.warmer;
+    if (!p?.on || rows.length < 8) return;
+    await p.warm('activity', rows.map((r): WarmActivity => [r.venue, r.acct, r.hour]));
+  }
+
+  /** The pages of these cohort rows, read by the warm-up threads first (the write itself then waits for no disk). */
+  async warmCohort(kind: 'members' | 'books', keys: ReadonlyArray<WarmBook>): Promise<void> {
+    if (!this.warmer?.on || keys.length < 8) return;
+    await this.warmer.warm(kind, keys);
+  }
+
+  get warmStatus(): WarmPool['state'] | null {
+    return this.warmer?.state ?? null;
+  }
+
+  /** Rows sent to the writer thread and not in the file yet. */
+  get writerPendingRows(): number {
+    return this.writer?.state.pendingRows ?? 0;
+  }
+
+  /** For a test: the writer thread dies. */
+  killWriter(): Promise<number> {
+    return this.writer ? this.writer.kill() : Promise.resolve(0);
+  }
+
+  private sendFills(rows: FillRow[], derived: number[], spillId?: number, prio = false): Promise<WriterAnswer> {
+    const w = this.writer!;
+    const due = new Uint8Array(rows.length);
+    const days = new Set<string>();
+    // Asked once a wallet: aggIsReady's memo holds 50,000 wallets, and a flush of a busy hour names more.
+    const ready = new Map<string, boolean>();
+    for (let i = 0; i < rows.length; i++) {
+      const f = rows[i]!;
+      const wk = `${f.venue}|${f.address}`;
+      days.add(`${wk}|${Math.floor(f.t / DAY)}`);
+      // What markDay would decide for a changed row: the thread writes the mark with the fill (frozen days were refused).
+      let r = ready.get(wk);
+      if (r === undefined) ready.set(wk, (r = !this.readOnly && this.aggIsReady(f.venue, f.address)));
+      if (r) due[i] = 1;
+    }
+    const list = this.holdDays(days);
+    return w.send({ kind: 'fills', rows, due, spillId, ...(prio && spillId === undefined ? { prio: true } : {}) }, rows.length, { derived, days: list, replay: spillId !== undefined });
+  }
+
+  private holdDays(days: Set<string>): string[] {
+    for (const d of days) this.inflightDays.set(d, (this.inflightDays.get(d) ?? 0) + 1);
+    return [...days];
+  }
+
+  /** Rows [from, to) of an op are in the file: what putFills did in its transaction for the ones that changed, done now. */
+  private writerRows(p: WriterPending<WriterExtra>, from: number, to: number, changed: readonly number[] | null): void {
+    if (p.op.kind === 'drop' && p.extra.dropped) p.extra.dropped.n += changed ? changed.length : to - from;
+    if (p.op.kind !== 'fills') return;
+    const rows = p.op.rows as FillRow[];
+    const due = p.op.due;
+    const idx: number[] = changed ? [...changed] : Array.from({ length: to - from }, (_, k) => from + k);
+    if (!idx.length) return;
+    for (const a of new Set(idx.map((i) => `${rows[i]!.venue}|${rows[i]!.address}`))) {
+      const [venue, address] = a.split('|') as [Venue, string];
+      this.bump(venue, address);
+    }
+    // A drop of the wallet's old rows begun since the rows were sent: they are wanted after all (keepWallet, as at insert).
+    if (this.dropping.size) for (const i of idx) this.keepWallet(rows[i]!.venue, rows[i]!.address, rows[i]!.t);
+    // `changed` null (the thread died before its answer): every row is taken as changed; the marks on disk are those of
+    // the rows that did, so the others are written here.
+    // Once a day, with its earliest changed row: everything markDay decides from a row's time is "some row at or before",
+    // and a day's version is a cache key. Per row it was most of this thread's share of a write (writeBench.ts).
+    const first = new Map<string, number>();
+    for (const i of idx) {
+      const f = rows[i]!;
+      const dk = `${f.venue}|${f.address}|${Math.floor(f.t / DAY)}`;
+      const at = first.get(dk);
+      if (at === undefined || f.t < rows[at]!.t) first.set(dk, i);
+    }
+    for (const i of first.values()) this.markDay(rows[i]!.venue, rows[i]!.address, rows[i]!.t, changed !== null && due[i] === 1);
+  }
+
+  /** What is left of an op written on this thread (the writer thread is gone). */
+  private writerInline(p: WriterPending<WriterExtra>, from: number): WriterAnswer {
+    const op = p.op;
+    if (op.kind === 'liqLog') {
+      const l = p.extra.liq!;
+      return { ids: [...this.putLiqLog(l.t, l.newAddrs, l.changed, l.closed)] };
+    }
+    if (op.kind === 'drop') {
+      let n = 0;
+      this.tx(() => { for (const id of op.rows.slice(from)) n += Number(this.q(STREAM_DROP).run(op.venue, op.address, id).changes); });
+      if (p.extra.dropped) p.extra.dropped.n += n;
+      return {};
+    }
+    if (op.kind === 'members') {
+      this.putCohortMembers(op.venue as Venue, op.rows.slice(from).map(([address, pnl, equity, label, pnl1d, pnl7d, pnl30d]): CohortMemberRow => ({ address, pnl, equity, label, pnl1d, pnl7d, pnl30d })), op.at);
+      return {};
+    }
+    const spillId = op.spillId;
+    this.tx(() => {
+      if (spillId !== undefined && Number(this.q('DELETE FROM write_spill WHERE id = ?').run(spillId).changes) === 0) return;
+      if (op.kind === 'fills') this.writeFillRows((op.rows as FillRow[]).slice(from));
+      else this.addActivity((op.rows as Array<ActivityWire & { venue: Venue }>).slice(from));
+    });
+    return {};
+  }
+
+  private writerSettled(p: WriterPending<WriterExtra>): void {
+    for (const d of p.extra.days ?? []) {
+      const n = (this.inflightDays.get(d) ?? 1) - 1;
+      if (n <= 0) this.inflightDays.delete(d);
+      else this.inflightDays.set(d, n);
+    }
+  }
+
+  /**
+   * Stop the writer thread now (writerThread.ts stopSync). `spill`: gets the rows it did not write - fills (copies whose
+   * original was not written either left out: the replay copies them again) and activity - and runs holding the write lock,
+   * so they go to the spill in the transaction that settles what the thread wrote. Without `spill` they are written here.
+   * Replayed parts stay in the spill; a liq step not written is refused (the tracker writes it again from the same state).
+   */
+  stopWriter(spill?: (rows: { fills: FillRow[]; activity: Array<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }> }) => void): void {
+    const w = this.writer;
+    if (!w) return;
+    this.writer = null;
+    const lw = this.liqWriter;
+    this.liqWriter = null;
+    this.warmer?.stop();
+    this.warmer = null;
+    // A step not written is refused (the tracker writes it again from the same state).
+    lw?.stopSync(() => {}, this.writerStopWaitMs);
+    try {
+      w.stopSync(!spill ? null : (left) => {
+        const fills: FillRow[] = [];
+        const activity: Array<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }> = [];
+        for (const p of left) {
+          if (p.extra.replay) continue;
+          if (p.op.kind === 'fills') {
+            const rows = p.op.rows as FillRow[];
+            const derived = p.extra.derived ?? [];
+            for (let i = p.done; i < p.n; i++) if (!((derived[i] ?? -1) >= p.done)) fills.push(rows[i]!);
+          } else if (p.op.kind === 'activity') {
+            activity.push(...(p.op.rows as Array<ActivityWire & { venue: Venue }>).slice(p.done));
+          }
+        }
+        spill({ fills, activity });
+      }, this.writerStopWaitMs);
+    } finally {
+      this.ctl = null;
+    }
   }
 
   get checkpointStatus(): CheckpointStatus | null {
@@ -1036,9 +1554,24 @@ export class IndexStore {
       len.writeUInt32LE(head.length);
       const fd = openSync(tmp, 'w');
       try {
-        writeSync(fd, len);
-        writeSync(fd, head);
-        for (const [, h] of keep) for (const a of IndexStore.heldArrays(h)) writeSync(fd, a);
+        // Many arrays to a call (writev), not one write each: seven per held day, up to hundreds of thousands of calls.
+        let batch: Uint8Array[] = [len, head];
+        const flush = () => {
+          for (let i = 0; i < batch.length; i += HELD_IOV) {
+            const part = batch.slice(i, i + HELD_IOV);
+            let want = 0;
+            for (const b of part) want += b.byteLength;
+            const n = writevSync(fd, part);
+            // A short write (rare, a full disk): the rest one at a time, which writeSync carries on to the end.
+            if (n < want) writeSync(fd, Buffer.concat(part).subarray(n));
+          }
+          batch = [];
+        };
+        for (const [, h] of keep) {
+          for (const a of IndexStore.heldArrays(h)) if (a.byteLength) batch.push(a);
+          if (batch.length >= HELD_IOV * 64) flush();
+        }
+        flush();
       } finally {
         closeSync(fd);
       }
@@ -1080,10 +1613,16 @@ export class IndexStore {
         rows += d.n;
       }
       if (off !== buf.length) throw new Error('long file');
-      // Day versions start at 0 in this process; the first row written for a day moves it on.
-      for (const [dk, h] of held) this.held.set(dk, h);
-      this.heldRows = rows;
-      console.log(`[index] held rows read: ${held.length} days, ${rows} rows`);
+      // Day versions start at 0 in this process; the first row written for a day moves it on. Read late (a handover), a
+      // day already written to here is left out: its rows held are older than what the fills say now.
+      let stale = 0;
+      for (const [dk, h] of held) {
+        if ((this.dayVersion.get(dk) ?? 0) !== 0 || this.held.has(dk)) { stale += h.n; continue; }
+        this.held.set(dk, h);
+      }
+      rows -= stale;
+      this.heldRows += rows;
+      console.log(`[index] held rows read: ${held.length} days, ${rows} rows${stale ? ` (${stale} more left out: written to since)` : ''}`);
     } catch (e) {
       this.dropHeld();
       console.warn(`[index] held rows not read: ${String(e)}`);
@@ -1093,8 +1632,11 @@ export class IndexStore {
   }
 
   /** The partial days held in memory (partialDayAsync), for the status. */
-  get heldPartials(): { days: number; rows: number; hits: number; scans: number; evicted: number } {
-    return { days: this.held.size, rows: this.heldRows, hits: this.heldHits, scans: this.heldScans, evicted: this.heldEvicted };
+  get heldPartials(): { days: number; rows: number; hits: number; scans: number; evicted: number; preRows: number; preReads: number; preUsed: number } {
+    return {
+      days: this.held.size, rows: this.heldRows, hits: this.heldHits, scans: this.heldScans, evicted: this.heldEvicted,
+      preRows: this.preRows, preReads: this.preReads, preUsed: this.preUsed,
+    };
   }
 
   /**
@@ -1277,9 +1819,48 @@ export class IndexStore {
     let s = this.stmts.get(sql);
     if (!s) {
       s = this.db.prepare(sql);
+      if (!this.readOnly && WRITE_SQL.test(sql)) this.counted(s);
       this.stmts.set(sql, s);
     }
     return s;
+  }
+
+  /** A writing statement's runs counted in `ctl[WANT]` (writing()): the writer thread lets them in first. */
+  private counted(s: StatementSync): void {
+    const run = s.run.bind(s);
+    const get = s.get.bind(s);
+    const all = s.all.bind(s);
+    type Any = (...a: never[]) => unknown;
+    const wrap = <F extends Any>(f: F): F => ((...a: Parameters<F>) => this.writing(() => f(...a))) as F;
+    s.run = wrap(run);
+    s.get = wrap(get);
+    s.all = wrap(all);
+  }
+
+  /**
+   * A write of this thread, counted while it waits for the lock and runs, so the writer thread commits at once and starts
+   * nothing new meanwhile (writerThread.ts). Free with no thread; inside a transaction the transaction counts.
+   *
+   * Counted: every statement q() prepares that starts INSERT / UPDATE / DELETE / REPLACE (checked 2026-11-09: every q()
+   * statement of the store starts with SELECT, PRAGMA freelist_count or one of those four), every tx(), spillTable() and
+   * reclaimStep()'s incremental_vacuum. Not counted, and why that is fine:
+   *   - the constructor's schema, columns and migrations: they run before startWriter, with no thread to wait for;
+   *   - PRAGMA wal_autocheckpoint / cache_size switches: settings of the connection, no lock;
+   *   - the checkpoint thread's FULL checkpoint (checkpointer.ts): it holds the lock 250 ms at most, against either writer;
+   *   - compact.ts: offline, the indexer stopped; flow/ledgerWorker.ts opens the index read-only;
+   *   - tests that write through `store.db` directly.
+   * A write added through `this.db.prepare` or `this.db.exec` instead of q() / tx() would wait for the thread uncounted
+   * (a transaction of the thread, TARGET_MS, in place of a row and a commit): use q() or tx(), or wrap it in writing().
+   */
+  private writing<T>(fn: () => T): T {
+    const c = this.ctl;
+    if (!c || this.depth > 0) return fn();
+    Atomics.add(c, CTL_WANT, 1);
+    try {
+      return fn();
+    } finally {
+      if (Atomics.sub(c, CTL_WANT, 1) === 1) Atomics.notify(c, CTL_WANT);
+    }
   }
 
   private depth = 0;
@@ -1294,18 +1875,40 @@ export class IndexStore {
         this.depth--;
       }
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    this.depth = 1;
-    try {
-      const out = fn();
-      this.db.exec('COMMIT');
-      return out;
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    } finally {
-      this.depth = 0;
-    }
+    return this.writing(() => {
+      // Timed (2026-11-08): single small writes held the indexer's thread 93 s and 161 s, the whole budget of a turn being
+      // 2 s - a lock, the disk or the work? Any part over SLOW_TX_MS is logged with its split.
+      const t0 = performance.now();
+      this.db.exec('BEGIN IMMEDIATE');
+      const t1 = performance.now();
+      this.noteLockWait(t1 - t0);
+      this.depth = 1;
+      try {
+        const out = fn();
+        const t2 = performance.now();
+        this.db.exec('COMMIT');
+        const t3 = performance.now();
+        if (t1 - t0 > SLOW_TX_MS || t2 - t1 > SLOW_TX_MS || t3 - t2 > SLOW_TX_MS) {
+          console.log(`[indexer] slow write: lock wait ${Math.round(t1 - t0)} ms, body ${Math.round(t2 - t1)} ms, commit ${Math.round(t3 - t2)} ms, checkpoint ${this.checkpointer?.state.running ? 'thread' : 'writer'}`);
+        }
+        return out;
+      } catch (e) {
+        this.db.exec('ROLLBACK');
+        throw e;
+      } finally {
+        this.depth = 0;
+      }
+    });
+  }
+
+  /** This thread's waits for the write lock (BEGIN IMMEDIATE), for the status and writeBench.ts. */
+  readonly lockWaits = { n: 0, maxMs: 0, over100: 0, samples: null as number[] | null };
+  private noteLockWait(ms: number): void {
+    const w = this.lockWaits;
+    w.n++;
+    if (ms > w.maxMs) w.maxMs = ms;
+    if (ms > 100) w.over100++;
+    w.samples?.push(ms);
   }
 
   // --- meta ------------------------------------------------------------------
@@ -1373,40 +1976,50 @@ export class IndexStore {
    * (`xyz:*`) are also filed under `tradexyz`, which is ranked on its own.
    */
   putFills(input: readonly FillRow[]): void {
-    if (!input.length) return;
-    const maxT = Date.now() + MAX_AHEAD_MS;
+    const rows = this.takeFills(input);
+    if (rows.length) this.writeFillRows(rows);
+  }
+
+  /**
+   * The rows of `input` the index takes, as putFills always chose them (and the xyz copies it files under trade.xyz).
+   * `derived`: for each row taken, the index of the row it was copied from (-1: none), so a stop spills a copy only when
+   * its original was written already.
+   */
+  private takeFills(input: readonly FillRow[], derived?: number[]): FillRow[] {
     const rows: FillRow[] = [];
-    const take = (f: FillRow): void => {
+    if (!input.length) return rows;
+    const maxT = Date.now() + MAX_AHEAD_MS;
+    const take = (f: FillRow, from: number): boolean => {
       // A time no venue can have produced (0, seconds, microseconds): never stored.
-      if (!(f.t >= MIN_ROW_T && f.t <= maxT)) return this.noteBad(f.venue, f.address, f.id, f.t);
+      if (!(f.t >= MIN_ROW_T && f.t <= maxT)) {
+        this.noteBad(f.venue, f.address, f.id, f.t);
+        return false;
+      }
       if (f.src === 0 && this.restAnswered(f.venue, f.address, f.t)) {
         this.streamUnderRest++;
-        return;
+        return false;
       }
       // The day is frozen: its rows were complete when they were summed, so this is a re-read of one of them.
       if (this.frozenDay(f.venue, f.address, Math.floor(f.t / DAY))) {
         this.totals.late++;
-        return;
+        return false;
       }
       rows.push(f);
+      derived?.push(from);
+      return true;
     };
     for (const f of input) {
-      take(f);
-      if (f.venue === 'hyperliquid' && f.symbol.startsWith(XYZ)) take({ ...f, venue: 'tradexyz' });
+      const took = take(f, -1);
+      if (f.venue === 'hyperliquid' && f.symbol.startsWith(XYZ)) take({ ...f, venue: 'tradexyz' }, took ? rows.length - 1 : -1);
     }
-    if (!rows.length) return;
     if (this.dropping.size) for (const f of rows) this.keepWallet(f.venue, f.address, f.t);
-    const ins = this.q(
-      `INSERT INTO fills (venue, address, id, t, symbol, side, px, sz, fee, closed_pnl, oid, src)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (venue, address, id) DO UPDATE SET
-         t = excluded.t, symbol = excluded.symbol, side = excluded.side, px = excluded.px, sz = excluded.sz,
-         fee = excluded.fee, closed_pnl = excluded.closed_pnl, oid = excluded.oid, src = excluded.src
-       WHERE excluded.src > fills.src OR (excluded.src = fills.src AND (
-         excluded.t IS NOT fills.t OR excluded.symbol IS NOT fills.symbol OR excluded.side IS NOT fills.side OR
-         excluded.px IS NOT fills.px OR excluded.sz IS NOT fills.sz OR excluded.fee IS NOT fills.fee OR
-         excluded.closed_pnl IS NOT fills.closed_pnl OR excluded.oid IS NOT fills.oid))`,
-    );
+    return rows;
+  }
+
+  /** Rows putFills took, written on this thread in one transaction with what changed rows mark. */
+  private writeFillRows(rows: readonly FillRow[]): void {
+    if (!rows.length) return;
+    const ins = this.q(FILL_UPSERT);
     // Only a row that is new or differs marks its day (and its trader's version): a re-read of rows
     // already held changed nothing, yet marked every day it touched dirty - and dropped the day sums
     // kept to go on from (liveDays), so a market maker's day was summed whole again on every read.
@@ -1424,8 +2037,25 @@ export class IndexStore {
     });
   }
 
+  /**
+   * putFills through the writer thread (writerThread.ts): the rows are chosen here and now, written there, and what the
+   * changed ones mark is done here when the answer comes. Resolves once every row is in the file. With the thread off,
+   * putFills itself, within the call.
+   */
+  async putFillsAsync(input: readonly FillRow[], o: { stream?: boolean } = {}): Promise<void> {
+    // A wallet read's pages are warmed here; the streams' flush did it before it took its rows (engine.ts handOver).
+    if (!o.stream && this.writer?.on && this.warmer?.on) await this.warmFills(input);
+    if (!this.writer?.on) return this.putFills(input);
+    const derived: number[] = [];
+    const rows = this.takeFills(input, derived);
+    // A wallet read (not the streams' flush): ahead of the stream backlog, so its lane is not held behind it.
+    if (rows.length) await this.sendFills(rows, derived, undefined, !o.stream);
+  }
+
   /** putFills a slice at a time, `pause()` between: one page of a busy trader's history is 2,000 rows, written from the caller's turn. */
   async putFillsSliced(input: readonly FillRow[], pause: () => Promise<void>): Promise<void> {
+    // The writer thread takes the page whole: its transactions are cut by time there, and this thread is not held.
+    if (this.writer?.on) return this.putFillsAsync(input);
     for (let i = 0; i < input.length; i += FILL_SLICE) {
       if (i) await pause();
       this.putFills(input.slice(i, i + FILL_SLICE));
@@ -1477,11 +2107,18 @@ export class IndexStore {
    * (indexer/walletFills.ts).
    */
   walletFillRows(venue: Venue, address: string, fromT: number, toT: number, limit: number, beforeId?: string): WalletFillRow[] {
-    const cols = 'SELECT id, t, symbol, side, px, sz, fee, closed_pnl, oid FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND t >= ? AND t <= ?';
+    const cols = 'SELECT id, t, symbol, side, px, sz, fee, closed_pnl, oid, src FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND t >= ? AND t <= ?';
     const rows = beforeId === undefined
       ? this.q(`${cols} ORDER BY t DESC, id DESC LIMIT ?`).all(venue, address, fromT, toT, limit)
       : this.q(`${cols} AND (t < ? OR id < ?) ORDER BY t DESC, id DESC LIMIT ?`).all(venue, address, fromT, toT, toT, beforeId, limit);
     return rows as unknown as WalletFillRow[];
+  }
+
+  /** The signed size each symbol's fills in (fromT, toT] add up to - a walk of fills_t over that span. Read-only (indexer/walletFills.ts positionsAt). */
+  fillsNetBySymbol(venue: Venue, address: string, fromT: number, toT: number): Array<{ symbol: string; net: number }> {
+    if (!(toT > fromT)) return [];
+    return this.q('SELECT symbol, SUM(CASE WHEN side > 0 THEN sz ELSE -sz END) AS net FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND t > ? AND t <= ? GROUP BY symbol')
+      .all(venue, address, fromT, toT) as Array<{ symbol: string; net: number }>;
   }
 
   /** The time of the wallet's newest fills row of any source (null: none) - one step down fills_t. Read-only (indexer/walletFills.ts lastTrades). */
@@ -1501,6 +2138,16 @@ export class IndexStore {
    * if the two touch or overlap; otherwise the newer range wins (the gap is
    * refilled by the next backfill).
    */
+  /**
+   * The held range's last REST check moved to `now` without a read: the stream covers it to now (hlSyncFills). The range
+   * and the wallet's version stay (nothing new was stored, so no board figure needs summing again).
+   */
+  touchRest(venue: Venue, address: string, kind: HistoryKind, now: number): void {
+    if (this.readOnly) return;
+    if (venue === 'hyperliquid' && kind === 'fills') this.touchRest('tradexyz', address, kind, now);
+    this.q('UPDATE coverage SET rest_at = ? WHERE venue = ? AND address = ? AND kind = ? AND rest_at < ?').run(now, venue, address, kind, now);
+  }
+
   addCoverage(venue: Venue, address: string, kind: HistoryKind, span: { fromT: number; toT: number; exhausted?: boolean; capped?: boolean }, now: number): Coverage {
     // A Hyperliquid fill history is also the xyz dex's history over the same span.
     if (venue === 'hyperliquid' && kind === 'fills') this.addCoverage('tradexyz', address, kind, span, now);
@@ -1592,7 +2239,7 @@ export class IndexStore {
     if (d === undefined) {
       const r = this.q('SELECT MAX(day) AS d FROM fill_day WHERE venue = ? AND address = ? AND frozen = 1').get(venue, address) as { d: number | null } | undefined;
       d = r?.d == null ? 0 : r.d + 1;
-      if (this.frozenTo.size > 50_000) this.frozenTo.clear();
+      if (this.frozenTo.size > WALLET_MEMO_MAX) this.frozenTo.clear();
       this.frozenTo.set(k, d);
     }
     return d;
@@ -1661,11 +2308,12 @@ export class IndexStore {
     if (hit !== undefined) return hit;
     const ready = !!this.q('SELECT 1 AS x FROM fill_agg WHERE venue = ? AND address = ?').get(venue, address);
     this.aggReady.set(k, ready);
-    if (this.aggReady.size > 50_000) this.aggReady.clear();
+    if (this.aggReady.size > WALLET_MEMO_MAX) this.aggReady.clear();
     return ready;
   }
 
-  private markDay(venue: Venue, address: string, t: number): void {
+  /** `onDisk`: the writer thread wrote the day's `fill_dirty` row with the fill (writerThread.ts); only the memory is behind. */
+  private markDay(venue: Venue, address: string, t: number, onDisk = false): void {
     if (this.readOnly) return;
     const d = Math.floor(t / DAY);
     const dk = `${venue}|${address}|${d}`;
@@ -1687,7 +2335,10 @@ export class IndexStore {
     const b = this.building.get(`${venue}|${address}`) ?? this.rebuilding.get(`${venue}|${address}`);
     if (b) b.touched.add(d);
     // Day rows exist: this one is behind its fills from now on.
-    if (this.aggIsReady(venue, address)) this.dirty(venue, address, d);
+    if (this.aggIsReady(venue, address)) {
+      if (onDisk) this.dirtyDays.add(`${venue}|${address}|${d}`);
+      else this.dirty(venue, address, d);
+    }
   }
 
   /**
@@ -1704,7 +2355,11 @@ export class IndexStore {
 
   /** The day's row is level with its fills again (unless a row arrived since it was summed). */
   private clean(venue: Venue, address: string, day: number): void {
-    if (this.dirtyDays.has(`${venue}|${address}|${day}`)) return;
+    const k = `${venue}|${address}|${day}`;
+    if (this.dirtyDays.has(k)) return;
+    // Rows of the day are with the writer thread: its mark may be in the file already and the answer not here yet. Gone
+    // now, the day's row would be short for good should the process die before the answer.
+    if (this.inflightDays.has(k)) return;
     this.q('DELETE FROM fill_dirty WHERE venue = ? AND address = ? AND day = ?').run(venue, address, day);
   }
 
@@ -2094,6 +2749,25 @@ export class IndexStore {
     const gone = this.rowsGone.get(wk) ?? 0;
     const key = `${wk}|${fromT}|${ver}|${gone}`;
     if (this.partialMemo.has(key)) return this.partialMemo.get(key);
+    // One read per key at a time: the boards ask for a pick's first day ahead of time (prefetchPartials) and again
+    // when they sum it, and two windows can share a start.
+    const flying = this.partialFlying.get(key);
+    if (flying) return flying;
+    const p = this.partialDayRead(venue, address, fromT, pause, { d0, dk, ver, wk, gone, key });
+    this.partialFlying.set(key, p);
+    try {
+      return await p;
+    } finally {
+      this.partialFlying.delete(key);
+    }
+  }
+  private partialFlying = new Map<string, Promise<DayAgg | undefined>>();
+
+  private async partialDayRead(
+    venue: Venue, address: string, fromT: number, pause: () => Promise<void>,
+    k: { d0: number; dk: string; ver: number; wk: string; gone: number; key: string },
+  ): Promise<DayAgg | undefined> {
+    const { d0, dk, ver, wk, gone, key } = k;
     const end = (d0 + 1) * DAY;
     const job = this.newJob(venue, address, fromT, end);
     // The start moves on every quarter (and the 1d window's first day is yesterday's last
@@ -2106,11 +2780,28 @@ export class IndexStore {
       this.held.delete(dk);
       this.held.set(dk, held);
       this.heldHits++;
+      if (held.pre !== undefined) {
+        held.pre = undefined;
+        this.preRows -= held.n;
+        this.preUsed++;
+      }
       await this.eatHeld(job, held, pause);
     } else {
       this.heldScans++;
       if (held) this.letGo(dk);
       const gen = this.heldGen;
+      // On a reader thread when there are some (dayScanPool.ts): the same loop over the same SQL, off this thread.
+      let pooled: DayScanResult | null = null;
+      if (this.dayScans?.on) pooled = await this.dayScans.scan({ venue, address, fromT, end, keep: end <= Date.now() }).catch(() => null);
+      if (pooled) {
+        if (pooled.held && (this.dayVersion.get(dk) ?? 0) === ver && this.heldGen === gen && (this.rowsGone.get(wk) ?? 0) === gone) {
+          pooled.held.ver = ver;
+          this.putHeld(dk, pooled.held);
+        }
+        if (this.partialMemo.size >= 50_000) this.partialMemo.clear();
+        this.partialMemo.set(key, pooled.agg);
+        return pooled.agg;
+      }
       if (end <= Date.now()) job.keep = [];
       while (!this.step(job)) {
         if (job.keep && job.keep.length > HELD_DAY_MAX) job.keep = undefined;
@@ -2126,6 +2817,49 @@ export class IndexStore {
     this.partialMemo.set(key, out);
     return out;
   }
+
+  /**
+   * What partialDayAsync's own loop gives for [fromT, end), in one go: a reader thread's read (dayScanPool.ts). `keep`:
+   * the rows packed for the held cache too, when there are not over HELD_DAY_MAX of them.
+   */
+  scanDayForThread(venue: Venue, address: string, fromT: number, end: number, keep: boolean): { agg: DayAgg | undefined; held: HeldRows | null } {
+    const job = this.newJob(venue, address, fromT, end);
+    if (keep) job.keep = [];
+    while (!this.scanStep(job, SCAN_CHUNK)) {
+      if (job.keep && job.keep.length > HELD_DAY_MAX) job.keep = undefined;
+    }
+    const held = job.keep && job.keep.length <= HELD_DAY_MAX ? packHeld(0, fromT, job.keep) : null;
+    job.keep = undefined;
+    return { agg: this.finish(job).get(Math.floor(fromT / DAY)), held };
+  }
+
+  /**
+   * The first days of these wallets' windows from `fromT`, read side by side on the reader threads ahead of the board's
+   * sums (engine.ts buildBoard), which then find them done. Nothing without reader threads: the sums read inline then.
+   */
+  async prefetchPartials(venue: Venue, addresses: Iterable<string>, fromT: number, pause: () => Promise<void>): Promise<void> {
+    if (!this.dayScans?.on) return;
+    const reads: Array<Promise<unknown>> = [];
+    for (const address of addresses) {
+      if (!this.withAgg(venue, address, false)) continue;
+      if (this.firstDay(venue, address, fromT).whole) continue;
+      reads.push(this.partialDayAsync(venue, address, fromT, pause).catch(() => undefined));
+    }
+    await Promise.all(reads);
+  }
+
+  /** Reader threads for the first days (dayScanPool.ts); the writer's process only, never a reader or a test's memory file. */
+  startDayScans(threads = dayScanThreads()): boolean {
+    if (this.readOnly || this.path === ':memory:' || this.dayScans || threads <= 0) return false;
+    this.dayScans = new DayScanPool(this.path, threads);
+    return true;
+  }
+  private dayScans: DayScanPool | null = null;
+  get dayScanStatus(): { threads: number; on: boolean; flying: number; done: number; failed: number; spentMs: number } | null {
+    const p = this.dayScans;
+    return p ? { threads: p.threads, on: p.on, flying: p.flying, done: p.done, failed: p.failed, spentMs: p.spentMs } : null;
+  }
+
   private held = new Map<string, HeldRows>();
   private heldRows = 0;
   private heldGen = 0;
@@ -2135,29 +2869,26 @@ export class IndexStore {
   private heldEvicted = 0;
 
   private hold(dk: string, ver: number, from: number, rows: ScanRow[]): void {
-    const n = rows.length;
-    const h: HeldRows = {
-      ver, from, n, t: new Float64Array(n), v: new Float64Array(n), pnl: new Float64Array(n), fee: new Float64Array(n),
-      side: new Int8Array(n), src: new Int8Array(n), sym: new Uint16Array(n), syms: [],
-    };
-    const ix = new Map<string, number>();
-    for (let i = 0; i < n; i++) {
-      const r = rows[i]!;
-      // Anything the arrays could not give back as it was read is not held.
-      if (!Number.isInteger(r.side) || r.side < -128 || r.side > 127 || (r.src !== 0 && r.src !== 1)) return;
-      let k = ix.get(r.symbol);
-      if (k === undefined) {
-        if (h.syms.length >= 65_535) return;
-        ix.set(r.symbol, (k = h.syms.length));
-        h.syms.push(r.symbol);
-      }
-      h.t[i] = r.t; h.v[i] = r.v; h.pnl[i] = r.closed_pnl ?? Number.NaN; h.fee[i] = r.fee ?? Number.NaN;
-      h.side[i] = r.side; h.src[i] = r.src; h.sym[i] = k;
-    }
+    const h = packHeld(ver, from, rows);
+    if (h) this.putHeld(dk, h);
+  }
+
+  private putHeld(dk: string, h: HeldRows): void {
+    const n = h.n;
+    this.letGo(dk);
     this.held.set(dk, h);
     this.heldRows += n;
-    for (const old of this.held.keys()) {
-      if (this.heldRows <= HELD_ROWS_MAX) break;
+    if (h.pre !== undefined) this.preRows += n;
+    if (this.heldRows - this.preRows <= HELD_ROWS_MAX) return;
+    const now = Date.now();
+    for (const [old, x] of this.held) {
+      if (this.heldRows - this.preRows <= HELD_ROWS_MAX) break;
+      if (x.pre !== undefined) {
+        // Read ahead and not used yet: kept, until PRE_KEEP_MS says nobody will.
+        if (now - x.pre < PRE_KEEP_MS) continue;
+        x.pre = undefined;
+        this.preRows -= x.n;
+      }
       this.letGo(old);
       this.heldEvicted++;
     }
@@ -2168,12 +2899,67 @@ export class IndexStore {
     if (!h) return;
     this.held.delete(dk);
     this.heldRows -= h.n;
+    if (h.pre !== undefined) this.preRows -= h.n;
   }
 
   private dropHeld(): void {
     this.held.clear();
     this.heldRows = 0;
+    this.preRows = 0;
     this.heldGen++;
+  }
+  /** Held rows read ahead and not used yet (`pre`), and since this start: read-ahead reads, and days a build found so. */
+  private preRows = 0;
+  private preReads = 0;
+  private preUsed = 0;
+
+  /**
+   * Read ahead (2026-11-29): the whole UTC day starting `dayStart` for these wallets, on the reader threads as a low read
+   * (dayScanPool.ts), held as partialDayRead would hold it, so a later start inside that day is summed from memory.
+   *
+   * Why: at 00:00 UTC the 7d / 30d / 90d windows' first days move to a day nobody has read from a start inside it, and
+   * those days are cold on disk. The first build after midnight read them for every pick (3 reader threads in disk wait,
+   * ~250 reads/s each) and took 40 min on 2026-11-28, 55 min on 11-27, 45+ on 11-29: the boards stood that long,
+   * against an hour to "degraded". engine.ts prereadTomorrow asks for them in the hours before; the figures are those
+   * the same read gives at 00:00 (same rows, same loop), and a day written to meanwhile (dayVersion) is not kept.
+   * Only a finished day, only on reader threads (never on the indexer's thread), `inFlight` reads at a time, at most
+   * PREREAD_ROWS_MAX rows waiting. Returns the reads made.
+   */
+  async prereadDays(venue: Venue, addresses: Iterable<string>, dayStart: number, inFlight = 1): Promise<number> {
+    const pool = this.dayScans;
+    const end = dayStart + DAY;
+    if (!pool?.on || dayStart % DAY !== 0 || end > Date.now()) return 0;
+    const d0 = dayStart / DAY;
+    const heldFor = (dk: string): boolean => {
+      const h = this.held.get(dk);
+      return !!h && h.ver === (this.dayVersion.get(dk) ?? 0) && h.from <= dayStart;
+    };
+    const todo: string[] = [];
+    for (const address of new Set(addresses)) {
+      if (!this.withAgg(venue, address, false) || this.frozenDay(venue, address, d0)) continue;
+      if (!heldFor(`${venue}|${address}|${d0}`)) todo.push(address);
+    }
+    let made = 0;
+    let i = 0;
+    const lane = async (): Promise<void> => {
+      while (i < todo.length && pool.on && this.preRows < PREREAD_ROWS_MAX) {
+        const address = todo[i++]!;
+        const wk = `${venue}|${address}`;
+        const dk = `${wk}|${d0}`;
+        if (heldFor(dk)) continue;
+        const ver = this.dayVersion.get(dk) ?? 0;
+        const gen = this.heldGen;
+        const gone = this.rowsGone.get(wk) ?? 0;
+        const r = await pool.scan({ venue, address, fromT: dayStart, end, keep: true }, true).catch(() => null);
+        made++;
+        this.preReads++;
+        if (!r?.held || this.preRows + r.held.n > PREREAD_ROWS_MAX) continue;
+        if ((this.dayVersion.get(dk) ?? 0) !== ver || this.heldGen !== gen || (this.rowsGone.get(wk) ?? 0) !== gone || heldFor(dk)) continue;
+        this.putHeld(dk, { ...r.held, ver, from: dayStart, pre: Date.now() });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, inFlight) }, lane));
+    return made;
   }
 
   /**
@@ -2404,6 +3190,43 @@ export class IndexStore {
     return { count: Math.min(cap, count + f.n), minT: first === null ? m : m === null ? first : Math.min(first, m) };
   }
 
+  /** fillExtent's minT alone: the oldest held fill of the address (raw or behind a frozen day), without counting rows. */
+  fillMinT(venue: Venue, address: string): number | null {
+    const first = this.oldestRaw(venue, address);
+    if (this.frozenUpTo(venue, address) === 0) return first;
+    const m = num((this.q('SELECT MIN(first_t) AS m FROM fill_day WHERE venue = ? AND address = ? AND frozen = 1').get(venue, address) as { m: number | null }).m);
+    return first === null ? m : m === null ? first : Math.min(first, m);
+  }
+
+  /**
+   * fillExtent's count, read in pages of keys from fills_t with `pause()` between them: the rows held for the address, raw
+   * plus those behind frozen days, counted up to `cap`. fillExtent counted up to 50,000 keys in one go at the end of every
+   * Hyperliquid fill sync, out of the OS's cache 6.5-19 s of the indexer's thread (production stall profiles 2026-11-23
+   * 01:00 and 01:11, hlSyncFills -> fillExtent).
+   */
+  async fillCountAsync(venue: Venue, address: string, cap: number, pause: () => Promise<void>): Promise<number> {
+    let count = 0;
+    const keys = this.q('SELECT t, id FROM fills INDEXED BY fills_t WHERE venue = ? AND address = ? AND (t, id) > (?, ?) AND t < ? ORDER BY t, id LIMIT ?');
+    for (const [a, b] of this.rawSpans(venue, address, 0, END)) {
+      let atT = a;
+      let atId = '';
+      while (count < cap) {
+        const want = Math.min(FILL_COUNT_PAGE, cap - count);
+        const rows = keys.all(venue, address, atT, atId, b, want) as Array<{ t: number; id: string }>;
+        count += rows.length;
+        if (rows.length < want) break;
+        const last = rows[rows.length - 1]!;
+        atT = last.t;
+        atId = last.id;
+        await pause();
+      }
+      if (count >= cap) return cap;
+    }
+    if (this.frozenUpTo(venue, address) === 0) return count;
+    const f = this.q('SELECT COALESCE(SUM(fills), 0) AS n FROM fill_day WHERE venue = ? AND address = ? AND frozen = 1').get(venue, address) as { n: number };
+    return Math.min(cap, count + f.n);
+  }
+
   /** The days in [fromT, toT] that can hold rows (from the trader's oldest raw row on) are summed again. */
   private markRange(venue: Venue, address: string, fromT: number, toT: number, first: number | null): void {
     if (first === null) return;
@@ -2463,18 +3286,37 @@ export class IndexStore {
    * maker's month of stream rows is 100k+ rows: one DELETE held the loop.
    */
   async dropStreamRowsAsync(venue: Venue, address: string, fromT: number, toT: number, pause: () => Promise<void>): Promise<void> {
-    const slice = this.q(
-      `DELETE FROM fills WHERE (venue, address, id) IN (
-         SELECT venue, address, id FROM fills WHERE venue = ? AND address = ? AND src = 0 AND t >= ? AND t <= ? LIMIT 2000)`,
-    );
+    // One pass over the range by (t, id), DROP_SCAN rows a read, and a write only for a slice that holds stream rows.
+    // It was a DELETE ... IN (the first 2,000 stream rows of the range) run again until fewer came back: each run walked the
+    // range from its start through every REST row (src is not in fills_t), and each was a write transaction of its own -
+    // 39 s of a 60 s production profile on the indexer's thread (2026-11-09), holding the lock the writer thread waited on.
+    // Nearly always nothing is dropped (the REST read already replaced the copies): then nothing is written at all.
+    // Slices sized by time (nextDropPage), not a fixed 2,000 rows: a read of rows out of the OS's cache is milliseconds a row.
+    const scan = this.q('SELECT id, t, src FROM fills WHERE venue = ? AND address = ? AND (t, id) > (?, ?) AND t <= ? ORDER BY t, id LIMIT ?');
+    const del = this.q('DELETE FROM fills WHERE venue = ? AND address = ? AND id = ? AND src = 0');
+    let page = DROP_SCAN_FIRST;
     for (const v of venue === 'hyperliquid' ? [venue, 'tradexyz' as Venue] : [venue]) {
       this.noteRestSpan(v, address, fromT, toT);
       const first = this.oldestRaw(v, address);
       let gone = 0;
+      if (this.warmer?.on && this.writer?.on) {
+        gone = await this.dropStreamOffThread(v, address, fromT, toT, first);
+        if (gone >= 0) continue;
+        gone = 0; // not answered: read here, as without the threads
+      }
+      let atT = fromT;
+      let atId = '';
       for (;;) {
-        const n = Number(slice.run(v, address, fromT, toT).changes);
-        gone += n;
-        if (n < 2000) break;
+        const t0 = performance.now();
+        const rows = scan.all(v, address, atT, atId, toT, page) as Array<{ id: string; t: number; src: number }>;
+        if (!rows.length) break;
+        const ids = rows.filter((r) => r.src === 0).map((r) => r.id);
+        if (ids.length) this.tx(() => { for (const id of ids) gone += Number(del.run(v, address, id).changes); });
+        const last = rows[rows.length - 1]!;
+        atT = last.t;
+        atId = last.id;
+        if (rows.length < page) break;
+        page = nextDropPage(page, performance.now() - t0);
         await pause();
       }
       // The partial-day sums are keyed on their day's version, which markRange moves. Until
@@ -2482,12 +3324,37 @@ export class IndexStore {
       // or not, and the boards summed every trader's first day again from the fills: partialDayAsync
       // was 44% of the indexer's thread in that night's production profile.
       if (gone > 0) {
+        // Only this wallet's days in the range moved; every other memo entry still stands (2026-11-08: the clear of all
+        // of them on each drop - most Hyperliquid pages of a tracked wallet - had every board candidate's first day
+        // summed again from the fills).
         this.markRange(v, address, fromT, toT, first);
-        this.partialMemo.clear();
         // Held rows are not cleared: markRange has moved the version of every day that lost rows.
       }
     }
     this.bump(venue, address);
+  }
+
+  /**
+   * A wallet's stream copies found by a read-ahead thread and deleted by the writer thread (2026-11-25: here they were 47% of
+   * the indexer's thread, a small transaction a slice with the lock waited for each time, and one wallet's read took over
+   * 15 min). Returns how many went; -1: the threads did not answer.
+   */
+  private async dropStreamOffThread(venue: Venue, address: string, fromT: number, toT: number, first: ReturnType<IndexStore['oldestRaw']>): Promise<number> {
+    const dropped = { n: 0 };
+    let at: [number, string] | null = [fromT, ''];
+    try {
+      while (at) {
+        const a: ScanAnswer | null = (await this.warmer?.scan([venue, address, at[0], at[1], toT, DROP_IDS])) ?? null;
+        // Not answered, also midway: read here, so no copy stays to count beside its REST row.
+        if (!a || (a.ids.length && !this.writer?.on)) return -1;
+        if (a.ids.length) await this.writer!.send({ kind: 'drop', venue, address, rows: a.ids, prio: true }, a.ids.length, { dropped });
+        at = a.next;
+      }
+    } finally {
+      // Also when a stop came in between: what was deleted has its days summed again.
+      if (dropped.n) this.markRange(venue, address, fromT, toT, first);
+    }
+    return dropped.n;
   }
 
   /**
@@ -2830,6 +3697,10 @@ export class IndexStore {
     let done = false;
     while (!(done = this.step(j.scan)) && !over()) { /* next chunk */ }
     if (!done) return;
+    // Rows of the stretch still with the writer thread: frozen now, they would land behind the day rows, never counted.
+    if (!j.stale && this.inflightDays.size) {
+      for (let d = j.lo; d < j.hi && !j.stale; d++) if (this.inflightDays.has(`${j.venue}|${j.address}|${d}`)) j.stale = true;
+    }
     if (j.stale) {
       // Rows changed under the sum (a read in progress): sum again, a few times at most, else the next sweep.
       if (++j.tries > 3) {
@@ -3013,7 +3884,7 @@ export class IndexStore {
     const free = Number((this.q('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined)?.freelist_count) || 0;
     const n = Math.min(maxPages, free - reservePages);
     if (n <= 0) return 0;
-    this.db.exec(`PRAGMA incremental_vacuum(${n})`);
+    this.writing(() => this.db.exec(`PRAGMA incremental_vacuum(${n})`));
     this.totals.reclaimedPages += n;
     return n;
   }
@@ -3031,20 +3902,21 @@ export class IndexStore {
    */
   addActivity(rows: ReadonlyArray<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }>): void {
     if (!rows.length) return;
-    const hour = this.q(
-      `INSERT INTO activity_hour (venue, acct, hour, trades, volume) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (venue, hour, acct) DO UPDATE SET trades = trades + excluded.trades, volume = volume + excluded.volume`,
-    );
-    const day = this.q(
-      `INSERT INTO activity_day (venue, acct, day, trades, volume) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (venue, day, acct) DO UPDATE SET trades = trades + excluded.trades, volume = volume + excluded.volume`,
-    );
+    const hour = this.q(ACTIVITY_HOUR);
+    const day = this.q(ACTIVITY_DAY);
     this.tx(() => {
       for (const r of rows) {
         hour.run(r.venue, r.acct, r.hour, r.trades, r.volume);
         day.run(r.venue, r.acct, Math.floor(r.hour / 24), r.trades, r.volume);
       }
     });
+  }
+
+  /** addActivity through the writer thread; resolves once every row is in the file. With the thread off, addActivity now. */
+  async addActivityAsync(rows: ReadonlyArray<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }>): Promise<void> {
+    if (!rows.length) return;
+    if (!this.writer?.on) return this.addActivity(rows);
+    await this.writer.send({ kind: 'activity', rows: rows as ActivityWire[] }, rows.length, {});
   }
 
   /**
@@ -3072,6 +3944,14 @@ export class IndexStore {
   }
 
   /** Accounts with at least `minTrades` stream trades since the start, most volume first. */
+  /** Volume per UTC day of named accounts, from `fromDay` on (SoPoints difficulty: valuedesk/sodex/mmDaily.ts). */
+  accountDays(venue: Venue, accts: readonly string[], fromDay: number): Array<{ acct: string; day: number; volume: number }> {
+    if (!accts.length) return [];
+    const marks = accts.map(() => '?').join(',');
+    return (this.q(`SELECT acct, day, volume FROM activity_day WHERE venue = ? AND acct IN (${marks}) AND day >= ?`).all(venue, ...accts, fromDay) as Array<{ acct: string; day: number; volume: number }>)
+      .map((r) => ({ acct: String(r.acct), day: Number(r.day), volume: Number(r.volume) }));
+  }
+
   activeAccounts(
     venue: Venue,
     from: { hour: number } | { day: number },
@@ -3186,7 +4066,11 @@ export class IndexStore {
 
   // --- netting ---------------------------------------------------------------------------
 
-  /** Replace one venue's rows for a window. */
+  /**
+   * Replace one venue's rows for a window. In the same transaction its version (meta `tw|venue|window`, TRADER_WIN_META)
+   * moves on: the API keeps the netted ranking it builds from these rows until one of their versions moves
+   * (read.ts netPage), so a reader never answers from rows this replaced.
+   */
   writeTraderWin(venue: Venue, window: BoardWindow, rows: readonly TraderWin[]): void {
     this.tx(() => {
       this.q('DELETE FROM trader_win WHERE venue = ? AND win = ?').run(venue, window);
@@ -3200,17 +4084,39 @@ export class IndexStore {
           r.accountValue, r.label, JSON.stringify(r.assets.slice(0, 3)), r.winExact ? 1 : 0,
         );
       }
+      // Never the same value twice, across restarts too: one more than the last, or the clock when that is later.
+      const key = TRADER_WIN_META(venue, window);
+      this.setMeta(key, String(Math.max((Number(this.getMeta(key)) || 0) + 1, Date.now())));
     });
+  }
+
+  /**
+   * The version of these venues' trader_win rows for a window (and of the file's schema), as one text: it moves whenever
+   * writeTraderWin replaces any of them. Null when one has none yet (a file an older writer filled): nothing is kept then.
+   */
+  traderWinVersion(venues: readonly Venue[], window: BoardWindow): string | null {
+    if (!venues.length) return null;
+    const keys = ['schema', ...venues.map((v) => TRADER_WIN_META(v, window))];
+    const rows = this.q(`SELECT key, value FROM meta WHERE key IN (${keys.map(() => '?').join(', ')})`).all(...keys) as Array<{ key: string; value: string | null }>;
+    const by = new Map(rows.map((r) => [r.key, r.value]));
+    const out: string[] = [];
+    for (const k of keys) {
+      const v = by.get(k);
+      if (typeof v !== 'string') return null;
+      out.push(v);
+    }
+    return out.join('|');
   }
 
   /**
    * Every address in a selected venue's `side` pool, with its figures summed
    * over the selected venues (an address has one row per venue it trades on).
+   * One statement per number of venues, compiled once (it was compiled on every leaderboard read).
    */
   netCandidates(venues: readonly Venue[], window: BoardWindow, side: Side): NetRow[] {
     if (!venues.length) return [];
     const inList = venues.map(() => '?').join(', ');
-    const rows = this.db.prepare(
+    const rows = this.q(
       `SELECT t.address, t.venue, t.pnl, t.volume, t.trades, t.exact, t.wins, t.closes, t.account_value, t.label, t.assets,
          t.win_exact, a.account_id
        FROM trader_win t
@@ -3254,11 +4160,48 @@ export class IndexStore {
   putCohortMembers(venue: Venue, rows: ReadonlyArray<CohortMemberRow>, at: number): void {
     if (!rows.length) return;
     this.tx(() => {
-      const ins = this.q(
-        'INSERT OR REPLACE INTO cohort_member (venue, address, pnl, equity, label, at, pnl_1d, pnl_7d, pnl_30d, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      );
+      const ins = this.q(MEMBER_PUT);
       let rev = this.takeRevs(rows.length);
       for (const r of rows) ins.run(venue, r.address, r.pnl, r.equity, r.label, at, r.pnl1d ?? null, r.pnl7d ?? null, r.pnl30d ?? null, rev++);
+    });
+  }
+
+  /**
+   * putCohortMembers on the writer thread (2026-11-25: 18-22% of the indexer's thread was these small transactions, each
+   * waiting for the lock and the disk). Each row takes its rev in the transaction that writes it; written twice after a
+   * death, it is the same row under a newer rev. Not written by a stop: WriterStopped (the next start's pass writes it).
+   */
+  async putCohortMembersAsync(venue: Venue, rows: ReadonlyArray<CohortMemberRow>, at: number): Promise<void> {
+    if (!rows.length) return;
+    await this.warmCohort('members', rows.map((r): [string, string] => [venue, r.address]));
+    if (!this.writer?.on) {
+      if (this.hadWriter && !this.writer) throw new WriterStopped();
+      return this.putCohortMembers(venue, rows, at);
+    }
+    await this.writer.send({
+      kind: 'members', venue, at, prio: true,
+      rows: rows.map((r): MemberWire => [r.address, r.pnl, r.equity, r.label, r.pnl1d ?? null, r.pnl7d ?? null, r.pnl30d ?? null]),
+    }, rows.length, {});
+  }
+
+  /** Every Hyperliquid account's PnL flow since its perp PnL read, as saved (cohortTracker). */
+  pnlFlowRows(): Array<{ address: string; flow: number; u0: number }> {
+    return this.q('SELECT address, flow, u0 FROM cohort_pnl_flow').all() as Array<{ address: string; flow: number; u0: number }>;
+  }
+
+  /**
+   * Flows that changed since the last save, and accounts whose flow ended. Row by row (2026-11-08: the whole map as one
+   * 11 MB meta value every 5 min was the biggest single share of the indexer's 10-30 s stalls).
+   */
+  putPnlFlows(rows: ReadonlyArray<readonly [string, number, number]>, gone: readonly string[] = []): void {
+    if (!rows.length && !gone.length) return;
+    this.tx(() => {
+      const ins = this.q('INSERT OR REPLACE INTO cohort_pnl_flow (address, flow, u0) VALUES (?, ?, ?)');
+      for (const [a, flow, u0] of rows) ins.run(a, flow, u0);
+      if (gone.length) {
+        const del = this.q('DELETE FROM cohort_pnl_flow WHERE address = ?');
+        for (const a of gone) del.run(a);
+      }
     });
   }
 
@@ -3327,16 +4270,21 @@ export class IndexStore {
     return num(r?.equity);
   }
 
+  /**
+   * Write book rows; `meta` (key, value) is set in the same transaction (cohortTracker writes its prints-through mark
+   * with the last batch of a flush, so the saved books and the mark move together).
+   */
   putCohortBooks(rows: ReadonlyArray<{
     venue: Venue; address: string; equity: number | null; positions: ReadonlyArray<BookPosition>; at: number;
     collateral?: number | null; spotAt?: number | null; cash?: number | null;
-  }>): void {
+  }>, meta?: readonly [string, string]): void {
     this.tx(() => {
       const ins = this.q('INSERT OR REPLACE INTO cohort_book (venue, address, equity, positions, at, collateral, spot_at, cash, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
       let rev = rows.length ? this.takeRevs(rows.length) : 0;
       for (const r of rows) {
         ins.run(r.venue, r.address, r.equity, JSON.stringify(r.positions.map(bookEntry)), r.at, r.collateral ?? null, r.spotAt ?? null, r.cash ?? null, rev++);
       }
+      if (meta) this.setMeta(meta[0], meta[1]);
     });
   }
 
@@ -3380,6 +4328,7 @@ export class IndexStore {
     this.tx(() => {
       const ins = this.q('INSERT OR REPLACE INTO cohort_series (scope, cohort, t, lng, shrt, wallets, covered, src) VALUES (?, ?, ?, ?, ?, 0, 0, ?)');
       for (const r of rows) ins.run(r.scope, r.cohort, r.t, r.long, r.short, r.rebuilt ? 1 : 0);
+      this.keepLastT(SERIES_LAST_T_META, rows);
     });
   }
 
@@ -3397,8 +4346,7 @@ export class IndexStore {
   }
 
   cohortSeriesLastT(): number {
-    const r = this.q('SELECT MAX(t) AS t FROM cohort_series').get() as { t: number | null } | undefined;
-    return r?.t ?? 0;
+    return this.lastT(SERIES_LAST_T_META, 'cohort_series');
   }
 
   pruneCohortSeries(beforeT: number): void {
@@ -3409,7 +4357,50 @@ export class IndexStore {
     this.tx(() => {
       const ins = this.q('INSERT OR REPLACE INTO cohort_mix (scope, cohort, t, data, src) VALUES (?, ?, ?, ?, ?)');
       for (const r of rows) ins.run(r.scope, r.cohort, r.t, r.data, r.rebuilt ? 1 : 0);
+      this.keepLastT(MIX_LAST_T_META, rows);
     });
+  }
+
+  /**
+   * putCohortSeries / putCohortMix a few rows per transaction with `pause` between (2026-11-09 12:16, v0.2.202's first
+   * start: a cohort record writing its missed hours held the indexer's thread 43 s in one transaction, 37% of it
+   * garbage collection, and the indexer gate rolled the release back). Each slice keeps the last-t meta as before.
+   */
+  async putCohortSeriesSliced(rows: ReadonlyArray<{ scope: string; cohort: string; t: number; long: number; short: number; rebuilt?: boolean }>, pause: () => Promise<void>): Promise<void> {
+    for (let i = 0; i < rows.length; i += COHORT_SLICE_ROWS) {
+      if (i) await pause();
+      this.putCohortSeries(rows.slice(i, i + COHORT_SLICE_ROWS));
+    }
+  }
+
+  async putCohortMixSliced(rows: ReadonlyArray<{ scope: string; cohort: string; t: number; data: string; rebuilt?: boolean }>, pause: () => Promise<void>): Promise<void> {
+    // A mix row carries a JSON blob per cohort: fewer of them a slice.
+    for (let i = 0; i < rows.length; i += COHORT_MIX_SLICE_ROWS) {
+      if (i) await pause();
+      this.putCohortMix(rows.slice(i, i + COHORT_MIX_SLICE_ROWS));
+    }
+  }
+
+  /** The newest t written to a cohort table, kept in meta (inside the write's transaction). */
+  private keepLastT(key: string, rows: ReadonlyArray<{ t: number }>): void {
+    let t = 0;
+    for (const r of rows) if (r.t > t) t = r.t;
+    if (!t) return;
+    const was = Number(this.getMeta(key)) || 0;
+    if (t > was) this.setMeta(key, String(t));
+  }
+
+  /**
+   * The newest t of a cohort table: from meta, or once by MAX(t) - a scan of the whole table, as its key starts with
+   * scope and cohort (2026-11-08: 22% and 16% of a 27 s start-up stall for cohort_mix and cohort_series).
+   */
+  private lastT(key: string, table: 'cohort_series' | 'cohort_mix'): number {
+    const kept = Number(this.getMeta(key));
+    if (kept > 0) return kept;
+    const r = this.q(`SELECT MAX(t) AS t FROM ${table}`).get() as { t: number | null } | undefined;
+    const t = r?.t ?? 0;
+    if (t) this.setMeta(key, String(t));
+    return t;
   }
 
   /** Hourly per-coin and per-sector [long, short] of a cohort. */
@@ -3460,8 +4451,7 @@ export class IndexStore {
   }
 
   cohortMixLastT(): number {
-    const r = this.q('SELECT MAX(t) AS t FROM cohort_mix').get() as { t: number | null } | undefined;
-    return r?.t ?? 0;
+    return this.lastT(MIX_LAST_T_META, 'cohort_mix');
   }
 
   pruneCohortMix(beforeT: number): void {
@@ -3474,6 +4464,7 @@ export class IndexStore {
     this.tx(() => {
       const ins = this.q('INSERT OR REPLACE INTO liq_hist (coin, t, data) VALUES (?, ?, ?)');
       for (const [coin, data] of rows) ins.run(coin, t, data);
+      if (rows.length) this.keepLastT(LIQ_HIST_LAST_T_META, [{ t }]);
     });
   }
 
@@ -3503,6 +4494,15 @@ export class IndexStore {
   /** One coin's snapshot at `t` (data as written), or null. */
   liqHistAt(coin: string, t: number): string | null {
     return (this.q('SELECT data FROM liq_hist WHERE coin = ? AND t = ?').get(coin, t) as { data: string } | undefined)?.data ?? null;
+  }
+
+  /**
+   * One coin's snapshots in [fromT, toT] (inclusive), oldest first: one range scan of the primary key (coin, t), not a
+   * point lookup per snapshot (liqTiles.ts reads a run of listed snapshots at once: 979 ETH snapshots in 42 ms against
+   * 160 ms point by point, page cache warm, 2026-11-17).
+   */
+  liqHistRange(coin: string, fromT: number, toT: number): Array<{ t: number; data: string }> {
+    return this.q('SELECT t, data FROM liq_hist WHERE coin = ? AND t >= ? AND t <= ? ORDER BY t').all(coin, fromT, toT) as Array<{ t: number; data: string }>;
   }
 
   /** Fine layers of the snapshots at `t` (deflated JSON, levels.ts FineSnap). */
@@ -3537,6 +4537,17 @@ export class IndexStore {
       .all(coin, fromT, toT, hi, lo) as Array<{ t: number; lo: number; hi: number; data: Uint8Array }>;
   }
 
+  /** The bands of liqHistFineBands without their data (newest snapshot first): what a tile reads is picked from them. */
+  liqHistFineBandKeys(coin: string, fromT: number, toT: number, lo: number, hi: number): Array<{ t: number; lo: number }> {
+    return this.q('SELECT t, lo FROM liq_hist_fine_band WHERE coin = ? AND t >= ? AND t <= ? AND lo < ? AND hi > ? ORDER BY t DESC, lo')
+      .all(coin, fromT, toT, hi, lo) as Array<{ t: number; lo: number }>;
+  }
+
+  /** One fine band's data (null: gone). */
+  liqHistFineBandAt(coin: string, t: number, lo: number): Uint8Array | null {
+    return (this.q('SELECT data FROM liq_hist_fine_band WHERE coin = ? AND t = ? AND lo = ?').get(coin, t, lo) as { data: Uint8Array } | undefined)?.data ?? null;
+  }
+
   /** When a coin's fine bands begin (null: none yet). */
   liqHistFineBandFrom(coin: string): number | null {
     return (this.q('SELECT MIN(t) AS t FROM liq_hist_fine_band WHERE coin = ?').get(coin) as { t: number | null }).t;
@@ -3558,12 +4569,29 @@ export class IndexStore {
 
   /** The coins of the newest snapshot. */
   liqHistCoins(): string[] {
-    return (this.q('SELECT coin FROM liq_hist WHERE t = (SELECT MAX(t) FROM liq_hist)').all() as Array<{ coin: string }>).map((r) => r.coin);
+    // Walked coin by coin on the primary key (coin, t): two seeks per coin. `WHERE t = (SELECT MAX(t))` scanned the whole
+    // table twice - 0.57 s on server 1 with it cached (2026-11-07), on the API's thread, on every history answer.
+    const next = this.q('SELECT coin FROM liq_hist WHERE coin > ? ORDER BY coin LIMIT 1');
+    const last = this.q('SELECT MAX(t) AS t FROM liq_hist WHERE coin = ?');
+    const newest: Array<{ coin: string; t: number }> = [];
+    for (let r = next.get('') as { coin: string } | undefined; r; r = next.get(r.coin) as { coin: string } | undefined) {
+      newest.push({ coin: r.coin, t: Number((last.get(r.coin) as { t: number | null }).t ?? 0) });
+    }
+    const top = Math.max(0, ...newest.map((x) => x.t));
+    return newest.filter((x) => x.t === top).map((x) => x.coin);
   }
 
+  /**
+   * The newest step: from meta, or once by MAX(t) - a scan of the whole table (its key starts with the coin): 27 s of an
+   * 81 s start-up stall on 2026-11-09, every stream's socket waiting.
+   */
   liqHistLastT(): number {
+    const kept = Number(this.getMeta(LIQ_HIST_LAST_T_META));
+    if (kept > 0) return kept;
     const r = this.q('SELECT MAX(t) AS t FROM liq_hist').get() as { t: number | null } | undefined;
-    return r?.t ?? 0;
+    const t = r?.t ?? 0;
+    if (t) this.setMeta(LIQ_HIST_LAST_T_META, String(t));
+    return t;
   }
 
   /** Drop everything before `beforeT`, and between it and `thinBeforeT` all but the hourly snapshots (and their fine layers). */
@@ -3579,32 +4607,131 @@ export class IndexStore {
 
   // --- the level change log (liq_addr, liq_log, liq_cur) ------------------------------------
 
+  /** The change log's own file (LIQ_SCHEMA), null while the index file holds it. */
+  get liqFile(): string | null {
+    return this.lqDb && this.lqDb !== this.db ? liqDbPath(this.path) : null;
+  }
+
+  /** The change log's connection (a test's look at its rows; null: a reader with no log yet). */
+  get liqDb(): DatabaseSync | null {
+    return this.lqDb;
+  }
+
+  /**
+   * The change log's connection: the index's own while it holds liq_log, else its own file's. The writer makes that file
+   * and the tables; a reader opens it read-only once it is there.
+   */
+  private openLiq(): void {
+    if (this.lqDb && this.lqDb !== this.db) {
+      try { this.lqDb.close(); } catch { /* closing a connection that failed */ }
+    }
+    this.lqStmts.clear();
+    this.lqDb = null;
+    let db: DatabaseSync;
+    if (hasTable(this.db, 'liq_log')) {
+      db = this.db;
+    } else {
+      const p = liqDbPath(this.path);
+      if (this.readOnly && !existsSync(p)) return;
+      db = new DatabaseSync(p, this.readOnly ? { readOnly: true } : {});
+      db.exec(`PRAGMA busy_timeout = ${this.readOnly ? 5_000 : WRITER_BUSY_MS}`);
+      db.exec('PRAGMA temp_store = MEMORY');
+      if (!this.readOnly) {
+        // Before the first table, as the index's: pages freed later can be handed back in slices.
+        db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+        db.exec('PRAGMA journal_mode = WAL');
+        db.exec('PRAGMA synchronous = NORMAL');
+        db.exec(`PRAGMA journal_size_limit = ${WAL_LIMIT_BYTES}`);
+      }
+    }
+    if (!this.readOnly) {
+      db.exec(LIQ_SCHEMA);
+      const have = new Set((db.prepare('PRAGMA table_info(liq_log)').all() as Array<{ name: string }>).map((c) => c.name));
+      for (const [column, type] of LIQ_ADDED_COLUMNS) if (!have.has(column)) db.exec(`ALTER TABLE liq_log ADD COLUMN ${column} ${type}`);
+    }
+    this.lqDb = db;
+  }
+
+  /** A statement on the change log's connection (q() when that is the index's: counted for the writer thread). */
+  private lq(sql: string): StatementSync {
+    const db = this.lqDb!;
+    if (db === this.db) return this.q(sql);
+    let st = this.lqStmts.get(sql);
+    if (!st) {
+      st = db.prepare(sql);
+      this.lqStmts.set(sql, st);
+    }
+    return st;
+  }
+
+  /**
+   * One transaction on the change log's connection: tx() when that is the index's, else its own file's write lock, which
+   * only the writer thread's change log connection shares (nothing to count for it). Nested calls join the outer one.
+   */
+  private lqTx<T>(fn: () => T): T {
+    const db = this.lqDb!;
+    if (db === this.db) return this.tx(fn);
+    if (this.lqDepth > 0) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    this.lqDepth = 1;
+    try {
+      const out = fn();
+      db.exec('COMMIT');
+      return out;
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    } finally {
+      this.lqDepth = 0;
+    }
+  }
+
+  /**
+   * A read of the change log. A reader with no log file yet reads it as empty, and one opened while the index still held
+   * the tables finds the new file once tools/liqSplit.ts has moved them (an API that kept running through the split).
+   */
+  private lqRead<T>(fn: () => T, empty: T): T {
+    if (!this.lqDb && this.readOnly) this.openLiq();
+    if (!this.lqDb) return empty;
+    try {
+      return fn();
+    } catch (e) {
+      if (!this.readOnly || !/no such table/i.test(String(e))) throw e;
+      this.openLiq();
+      return this.lqDb ? fn() : empty;
+    }
+  }
+
   /** Every address the log knows, by id (the tracker holds them; a new one gets its id in putLiqLog). */
   liqAddrs(): Map<string, number> {
-    const out = new Map<string, number>();
-    for (const r of this.q('SELECT id, address FROM liq_addr').all() as Array<{ id: number; address: string }>) out.set(r.address, r.id);
-    return out;
+    return this.lqRead(() => {
+      const out = new Map<string, number>();
+      for (const r of this.lq('SELECT id, address FROM liq_addr').all() as Array<{ id: number; address: string }>) out.set(r.address, r.id);
+      return out;
+    }, new Map<string, number>());
   }
 
   /** Ids of `addresses` the log knows (a reader: none are made). */
   liqAddrIds(addresses: readonly string[]): Map<string, number> {
-    const out = new Map<string, number>();
-    const q = this.q('SELECT id FROM liq_addr WHERE address = ?');
-    for (const a of addresses) {
-      const r = q.get(a) as { id?: number } | undefined;
-      if (r?.id !== undefined) out.set(a, r.id);
-    }
-    return out;
+    return this.lqRead(() => {
+      const out = new Map<string, number>();
+      const q = this.lq('SELECT id FROM liq_addr WHERE address = ?');
+      for (const a of addresses) {
+        const r = q.get(a) as { id?: number } | undefined;
+        if (r?.id !== undefined) out.set(a, r.id);
+      }
+      return out;
+    }, new Map<string, number>());
   }
 
   /** The change log's first step (null: empty). A whole scan: once, at the writer's first step. */
   liqLogFrom(): number | null {
-    return (this.q('SELECT MIN(t) AS t FROM liq_log').get() as { t: number | null }).t;
+    return this.lqRead(() => (this.lq('SELECT MIN(t) AS t FROM liq_log').get() as { t: number | null }).t, null);
   }
 
   /** Every open position's last logged state. */
   liqCur(): Array<{ aid: number; coin: string; venue: number; side: number; liq: number; usd: number; t: number }> {
-    return this.q('SELECT aid, coin, venue, side, liq, usd, t FROM liq_cur').all() as Array<{ aid: number; coin: string; venue: number; side: number; liq: number; usd: number; t: number }>;
+    return this.lqRead(() => this.lq('SELECT aid, coin, venue, side, liq, usd, t FROM liq_cur').all() as Array<{ aid: number; coin: string; venue: number; side: number; liq: number; usd: number; t: number }>, []);
   }
 
   /**
@@ -3621,8 +4748,8 @@ export class IndexStore {
     const ids = new Map<string, number>();
     changed = liqLogOrder(changed);
     closed = liqLogOrder(closed);
-    this.tx(() => {
-      const addr = this.q('INSERT INTO liq_addr (address) VALUES (?) ON CONFLICT (address) DO UPDATE SET address = excluded.address RETURNING id');
+    this.lqTx(() => {
+      const addr = this.lq(LIQ_ADDR_INSERT);
       for (const a of newAddrs) {
         const r = addr.get(a) as { id: number };
         ids.set(a, r.id);
@@ -3634,14 +4761,14 @@ export class IndexStore {
   }
 
   private liqChangedRow(t: number, aid: number, c: { coin: string; venue: number; side: number; liq: number; usd: number } & LiqLogExtra): void {
-    this.q(LIQ_LOG_INSERT).run(aid, c.coin, c.venue, t, c.side, c.liq, c.usd, c.sym ?? null, finiteOrNull(c.sz), finiteOrNull(c.entry), finiteOrNull(c.mark),
+    this.lq(LIQ_LOG_INSERT).run(aid, c.coin, c.venue, t, c.side, c.liq, c.usd, c.sym ?? null, finiteOrNull(c.sz), finiteOrNull(c.entry), finiteOrNull(c.mark),
       c.iso === undefined || c.iso === null ? null : c.iso ? 1 : 0, finiteOrNull(c.lev), finiteOrNull(c.eq), finiteOrNull(c.cash), finiteOrNull(c.readAt));
-    this.q('INSERT OR REPLACE INTO liq_cur (aid, coin, venue, side, liq, usd, t) VALUES (?, ?, ?, ?, ?, ?, ?)').run(aid, c.coin, c.venue, c.side, c.liq, c.usd, t);
+    this.lq(LIQ_CUR_INSERT).run(aid, c.coin, c.venue, c.side, c.liq, c.usd, t);
   }
 
   private liqClosedRow(t: number, c: { aid: number; coin: string; venue: number; mark?: number | null }): void {
-    this.q(LIQ_LOG_INSERT).run(c.aid, c.coin, c.venue, t, 0, 0, 0, null, 0, null, finiteOrNull(c.mark), null, null, null, null, null);
-    this.q('DELETE FROM liq_cur WHERE aid = ? AND coin = ? AND venue = ?').run(c.aid, c.coin, c.venue);
+    this.lq(LIQ_LOG_INSERT).run(c.aid, c.coin, c.venue, t, 0, 0, 0, null, 0, null, finiteOrNull(c.mark), null, null, null, null, null);
+    this.lq(LIQ_CUR_DELETE).run(c.aid, c.coin, c.venue);
   }
 
   /**
@@ -3657,6 +4784,26 @@ export class IndexStore {
     pause: () => Promise<void>,
     now: () => number = Date.now,
   ): Promise<Map<string, number>> {
+    // The writer thread takes the step whole (its transactions cut by time there): 54 min for one step on 2026-11-08, on
+    // this thread a slice at a time between everything else.
+    if (this.writer?.on) {
+      const wire: LiqChangedWire[] = changed.map((c) => [c.aid, c.coin, c.venue, c.side, c.liq, c.usd, c.sym ?? null, finiteOrNull(c.sz), finiteOrNull(c.entry), finiteOrNull(c.mark),
+        c.iso === undefined || c.iso === null ? null : c.iso ? 1 : 0, finiteOrNull(c.lev), finiteOrNull(c.eq), finiteOrNull(c.cash), finiteOrNull(c.readAt)]);
+      const gone: LiqClosedWire[] = closed.map((c) => [c.aid, c.coin, c.venue, finiteOrNull(c.mark)]);
+      // The step's pages first, read side by side (a step of 92k rows was 14 min of one read after another on 2026-11-25).
+      if (this.warmer?.on && this.liqFile) {
+        const keys: WarmLiq[] = [];
+        for (const c of changed) if (typeof c.aid === 'number') keys.push([c.aid, c.coin, c.venue, t, c.liq]);
+        for (const c of closed) keys.push([c.aid, c.coin, c.venue, t, 0]);
+        for (let i = 0; i < keys.length; i += 8_000) {
+          await this.warmer?.warm('liq', keys.slice(i, i + 8_000));
+          await pause();
+        }
+        if (!this.writer) throw new WriterStopped();
+      }
+      const a = await (this.liqWriter ?? this.writer).send({ kind: 'liqLog', t, newAddrs: [...newAddrs], changed: wire, closed: gone }, wire.length + gone.length, { liq: { t, newAddrs, changed, closed } });
+      return new Map(a.ids ?? []);
+    }
     const ids = this.putLiqLog(t, newAddrs, [], []);
     const known = liqLogOrder(changed.map((c) => (typeof c.aid === 'number' ? c : { ...c, aid: ids.get(c.aid)! })));
     const gone = liqLogOrder(closed);
@@ -3666,7 +4813,7 @@ export class IndexStore {
       for (let i = 0; i < rows.length; ) {
         const until = now() + liqTurnMs(now() - started);
         const end = Math.min(rows.length, i + LIQ_LOG_SLICE);
-        this.tx(() => {
+        this.lqTx(() => {
           do write(rows[i++]!);
           while (i < end && ((i & 7) !== 0 || now() < until));
         });
@@ -3686,11 +4833,15 @@ export class IndexStore {
    */
   liqLog(aids: readonly number[], coin: string, fromT: number): Array<{ aid: number; venue: number; t: number; side: number; liq: number; usd: number; sz: number | null; mark: number | null; iso: number | null; lev: number | null; eq: number | null }> {
     type Row = { aid: number; venue: number; t: number; side: number; liq: number; usd: number; sz: number | null; mark: number | null; iso: number | null; lev: number | null; eq: number | null };
+    return this.lqRead(() => this.liqLogRead<Row>(aids, coin, fromT), []);
+  }
+
+  private liqLogRead<Row extends { t: number; usd: number }>(aids: readonly number[], coin: string, fromT: number): Row[] {
     const out: Row[] = [];
     const cols = 'aid, venue, t, side, liq, usd, sz, mark, iso, lev, eq';
-    const before = this.q(`SELECT ${cols} FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t < ? ORDER BY t DESC LIMIT 1`);
-    const venues = this.q('SELECT DISTINCT venue FROM liq_log WHERE aid = ? AND coin = ?');
-    const after = this.q(`SELECT ${cols} FROM liq_log WHERE aid = ? AND coin = ? AND t >= ? ORDER BY t`);
+    const before = this.lq(`SELECT ${cols} FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t < ? ORDER BY t DESC LIMIT 1`);
+    const venues = this.lq('SELECT DISTINCT venue FROM liq_log WHERE aid = ? AND coin = ?');
+    const after = this.lq(`SELECT ${cols} FROM liq_log WHERE aid = ? AND coin = ? AND t >= ? ORDER BY t`);
     for (const aid of aids) {
       for (const v of venues.all(aid, coin) as Array<{ venue: number }>) {
         const r = before.get(aid, coin, v.venue, fromT) as Row | undefined;
@@ -3709,12 +4860,16 @@ export class IndexStore {
    * and its next row after `t` (what happened next: a move, a close - null while unchanged).
    */
   liqAt(coin: string, venues: readonly number[], t: number, lo: number, hi: number, side: 1 | -1 | 0 = 0): LiqAtRow[] {
-    const cand = this.q('SELECT DISTINCT aid, venue FROM liq_log WHERE coin = ? AND liq >= ? AND liq < ? AND t <= ?').all(coin, lo, hi, t) as Array<{ aid: number; venue: number }>;
-    const at = this.q(`SELECT l.aid, a.address, l.venue, l.t, l.side, l.liq, l.usd, l.sym, l.sz, l.entry, l.mark, l.iso, l.lev, l.eq, l.cash, l.read_at
+    return this.lqRead(() => this.liqAtRead(coin, venues, t, lo, hi, side), []);
+  }
+
+  private liqAtRead(coin: string, venues: readonly number[], t: number, lo: number, hi: number, side: 1 | -1 | 0): LiqAtRow[] {
+    const cand = this.lq('SELECT DISTINCT aid, venue FROM liq_log WHERE coin = ? AND liq >= ? AND liq < ? AND t <= ?').all(coin, lo, hi, t) as Array<{ aid: number; venue: number }>;
+    const at = this.lq(`SELECT l.aid, a.address, l.venue, l.t, l.side, l.liq, l.usd, l.sym, l.sz, l.entry, l.mark, l.iso, l.lev, l.eq, l.cash, l.read_at
       FROM liq_log l JOIN liq_addr a ON a.id = l.aid WHERE l.aid = ? AND l.coin = ? AND l.venue = ? AND l.t <= ? ORDER BY l.t DESC LIMIT 1`);
-    const lastClose = this.q('SELECT MAX(t) AS t FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t <= ? AND usd = 0');
-    const since = this.q('SELECT MIN(t) AS t FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t > ? AND t <= ?');
-    const next = this.q('SELECT t, side, liq, usd, mark FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t > ? ORDER BY t LIMIT 1');
+    const lastClose = this.lq('SELECT MAX(t) AS t FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t <= ? AND usd = 0');
+    const since = this.lq('SELECT MIN(t) AS t FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t > ? AND t <= ?');
+    const next = this.lq('SELECT t, side, liq, usd, mark FROM liq_log WHERE aid = ? AND coin = ? AND venue = ? AND t > ? ORDER BY t LIMIT 1');
     const want = new Set(venues);
     const out: LiqAtRow[] = [];
     for (const c of cand) {
@@ -3735,9 +4890,9 @@ export class IndexStore {
    * `beforeT` needs stays - each position's last row before it - and closes older than it go.
    */
   pruneLiqLog(beforeT: number): void {
-    this.q(`DELETE FROM liq_log WHERE t < ?1 AND EXISTS (
+    this.lq(`DELETE FROM liq_log WHERE t < ?1 AND EXISTS (
       SELECT 1 FROM liq_log b WHERE b.aid = liq_log.aid AND b.coin = liq_log.coin AND b.venue = liq_log.venue AND b.t > liq_log.t AND b.t < ?1)`).run(beforeT);
-    this.q('DELETE FROM liq_log WHERE t < ? AND usd = 0').run(beforeT);
+    this.lq('DELETE FROM liq_log WHERE t < ? AND usd = 0').run(beforeT);
   }
 
 
@@ -3764,6 +4919,18 @@ export class IndexStore {
   }
 
   /** All-time PnL of every wallet the venue's lists gave the index. */
+  /** pnlAll a page at a time, in address order after `after` (the cohort pass reads ~400k rows between breaths). */
+  pnlAllPage(venue: Venue, after: string, limit: number): Array<[string, number]> {
+    return (this.q("SELECT address, pnl FROM pnl_snap WHERE venue = ? AND win = 'all' AND address > ? ORDER BY address LIMIT ?").all(venue, after, limit) as Array<{ address: string; pnl: number }>)
+      .map((r) => [r.address, r.pnl]);
+  }
+
+  /** accountValues a page at a time, in address order after `after`. */
+  accountValuesPage(venue: Venue, after: string, limit: number): Array<[string, number]> {
+    return (this.q('SELECT address, account_value FROM accounts WHERE venue = ? AND address > ? AND account_value IS NOT NULL ORDER BY address LIMIT ?').all(venue, after, limit) as Array<{ address: string; account_value: number }>)
+      .map((r) => [r.address, r.account_value]);
+  }
+
   pnlAll(venue: Venue): Map<string, number> {
     const out = new Map<string, number>();
     for (const r of this.q("SELECT address, pnl FROM pnl_snap WHERE venue = ? AND win = 'all'").all(venue) as Array<{ address: string; pnl: number }>) out.set(r.address, r.pnl);
@@ -3792,11 +4959,17 @@ export class IndexStore {
     if (this.readOnly) return 0;
     let n = 0;
     // `onlyIndexed`: the venue's prints name sub-accounts; a wallet whose indices are unknown gets none.
+    // The venue is bound, not `= coverage.venue`: that made the list a correlated subquery, rebuilt from ext_index for
+    // every row the UPDATE visited. On production (2026-11-13: 1,771 Lighter rows, 92k indices) it took 9-14 s every
+    // 30 s on the indexer's thread - 45% of its stalled time, and behind most "indexer degraded" incidents. Bound: 47 ms.
     const sql = onlyIndexed
-      ? 'UPDATE coverage SET to_t = ? WHERE venue = ? AND kind = ? AND to_t >= ? AND to_t < ? AND address IN (SELECT address FROM ext_index WHERE venue = coverage.venue)'
+      ? 'UPDATE coverage SET to_t = ? WHERE venue = ? AND kind = ? AND to_t >= ? AND to_t < ? AND address IN (SELECT address FROM ext_index WHERE venue = ?)'
       : 'UPDATE coverage SET to_t = ? WHERE venue = ? AND kind = ? AND to_t >= ? AND to_t < ?';
     this.tx(() => {
-      for (const kind of kinds) n += Number(this.q(sql).run(now, venue, kind, upSince, now).changes);
+      for (const kind of kinds) {
+        const st = this.q(sql);
+        n += Number((onlyIndexed ? st.run(now, venue, kind, upSince, now, venue) : st.run(now, venue, kind, upSince, now)).changes);
+      }
     });
     return n;
   }
@@ -3939,11 +5112,33 @@ export class IndexStore {
     });
   }
 
-  readBoard(venue: Venue, window: BoardWindow, side: Side, filter: BoardFilter): { meta: BoardMeta; rows: BoardRow[] } | null {
+  /**
+   * A board's meta row alone (no rows): what a netted page shows of each board, and what tells a reader whether the board
+   * it kept is still the one written (writeBoard replaces both in one transaction and sets a new updated_at).
+   */
+  readBoardMeta(venue: Venue, window: BoardWindow, side: Side, filter: BoardFilter): BoardMeta | null {
     const m = this.q('SELECT * FROM board_meta WHERE venue = ? AND win = ? AND side = ? AND filter = ?').get(venue, window, side, filter) as
       | Record<string, unknown>
       | undefined;
     if (!m) return null;
+    return {
+      venue,
+      window,
+      side,
+      filter,
+      updatedAt: m.updated_at as number,
+      sourceAt: m.source_at as number,
+      complete: m.complete === 1,
+      pending: m.pending as number,
+      scanned: m.scanned as number,
+      note: typeof m.note === 'string' ? m.note : null,
+      rankSince: num(m.rank_since),
+    };
+  }
+
+  readBoard(venue: Venue, window: BoardWindow, side: Side, filter: BoardFilter): { meta: BoardMeta; rows: BoardRow[] } | null {
+    const meta = this.readBoardMeta(venue, window, side, filter);
+    if (!meta) return null;
     const rows = (this.q(
       'SELECT * FROM boards WHERE venue = ? AND win = ? AND side = ? AND filter = ? ORDER BY rank',
     ).all(venue, window, side, filter) as Array<Record<string, unknown>>).map((r): BoardRow => {
@@ -3971,22 +5166,7 @@ export class IndexStore {
         assets,
       };
     });
-    return {
-      meta: {
-        venue,
-        window,
-        side,
-        filter,
-        updatedAt: m.updated_at as number,
-        sourceAt: m.source_at as number,
-        complete: m.complete === 1,
-        pending: m.pending as number,
-        scanned: m.scanned as number,
-        note: typeof m.note === 'string' ? m.note : null,
-        rankSince: num(m.rank_since),
-      },
-      rows,
-    };
+    return { meta, rows };
   }
 
   // --- rows a stop did not write (engine.ts spillUnwritten / replaySpill) --------------------------
@@ -3997,17 +5177,49 @@ export class IndexStore {
   // by the writer when first needed, not in SCHEMA: a reader's schemaReady must not wait for it.
 
   private spillTable(): void {
-    this.db.exec('CREATE TABLE IF NOT EXISTS write_spill (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, rows TEXT NOT NULL)');
+    if (this.spillMade) return;
+    this.writing(() => this.db.exec('CREATE TABLE IF NOT EXISTS write_spill (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, rows TEXT NOT NULL)'));
+    this.spillMade = true;
   }
+  private spillMade = false;
 
   /** Parts of rows, in the order they were to be written, in one transaction. */
-  spillWrites(parts: ReadonlyArray<{ kind: 'fills'; rows: readonly FillRow[] } | { kind: 'activity'; rows: ReadonlyArray<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }> }>): void {
-    if (!parts.length) return;
+  spillWrites(parts: ReadonlyArray<{ kind: 'fills'; rows: readonly FillRow[] } | { kind: 'activity'; rows: ReadonlyArray<{ venue: Venue; acct: string; hour: number; trades: number; volume: number }> }>): number[] {
+    const ids: number[] = [];
+    if (!parts.length) return ids;
     this.spillTable();
     const ins = this.q('INSERT INTO write_spill (kind, rows) VALUES (?, ?)');
     this.tx(() => {
-      for (const p of parts) if (p.rows.length) ins.run(p.kind, JSON.stringify(p.rows));
+      for (const p of parts) if (p.rows.length) ids.push(Number(ins.run(p.kind, JSON.stringify(p.rows)).lastInsertRowid));
     });
+    return ids;
+  }
+
+  /** The next spilled parts after `afterId`, oldest first: read a few at a time (the ids of a 200,000-part spill alone took 72 s). */
+  spillBatch(afterId: number, limit: number): Array<{ id: number; kind: string; rows: unknown[] }> {
+    this.spillTable();
+    return (this.q('SELECT id, kind, rows FROM write_spill WHERE id > ? ORDER BY id LIMIT ?').all(afterId, limit) as Array<{ id: number; kind: string; rows: string }>)
+      .map((r) => ({ id: Number(r.id), kind: r.kind, rows: JSON.parse(r.rows) as unknown[] }));
+  }
+
+  /** Parts read by spillBatch through the writer thread, their pages warmed first; each part goes with its rows. */
+  async replayBatch(parts: ReadonlyArray<{ id: number; kind: string; rows: unknown[] }>): Promise<void> {
+    await this.warmFills(parts.flatMap((p) => (p.kind === 'fills' ? (p.rows as FillRow[]) : [])));
+    await this.warmActivity(parts.flatMap((p) => (p.kind === 'activity' ? (p.rows as Array<{ venue: Venue; acct: string; hour: number }>) : [])));
+    await Promise.all(parts.map((p): Promise<unknown> => {
+      if (!this.hasWriter) return Promise.reject(new WriterStopped());
+      if (!this.writer?.on) { this.replaySpill(p.id); return Promise.resolve(); }
+      if (p.kind === 'activity') return this.writer.send({ kind: 'activity', rows: p.rows as ActivityWire[], spillId: p.id }, p.rows.length, { replay: true });
+      if (p.kind !== 'fills') return Promise.reject(new Error(`write_spill ${p.id}: unknown kind ${p.kind}`));
+      const derived: number[] = [];
+      return this.sendFills(this.takeFills(p.rows as FillRow[], derived), derived, p.id);
+    }));
+  }
+
+  /** The spilled parts' ids, oldest first. Their rows are not read: counting them parses the whole backlog's JSON. */
+  spilledIds(): number[] {
+    this.spillTable();
+    return (this.q('SELECT id FROM write_spill ORDER BY id').all() as Array<{ id: number }>).map((r) => r.id);
   }
 
   /** The spilled parts, oldest first: each part's id and how many rows it holds. */
@@ -4027,6 +5239,26 @@ export class IndexStore {
       else throw new Error(`write_spill ${id}: unknown kind ${r.kind}`);
       this.q('DELETE FROM write_spill WHERE id = ?').run(id);
     });
+  }
+
+  /**
+   * replaySpill through the writer thread: the part's rows and its removal in one transaction there, as here. A stop before
+   * that leaves the part in the spill (it is not spilled again). With the thread off, replaySpill now.
+   */
+  async replaySpillAsync(id: number): Promise<void> {
+    if (!this.writer?.on) return this.replaySpill(id);
+    const r = this.q('SELECT kind, rows FROM write_spill WHERE id = ?').get(id) as { kind: string; rows: string } | undefined;
+    if (!r) return;
+    const rows = JSON.parse(r.rows) as unknown[];
+    if (r.kind === 'fills') {
+      const derived: number[] = [];
+      // Every row refused (all late, say): the part still goes, in the thread's transaction with no row.
+      await this.sendFills(this.takeFills(rows as FillRow[], derived), derived, id);
+    } else if (r.kind === 'activity') {
+      await this.writer.send({ kind: 'activity', rows: rows as ActivityWire[], spillId: id }, rows.length, { replay: true });
+    } else {
+      throw new Error(`write_spill ${id}: unknown kind ${r.kind}`);
+    }
   }
 
   /** Board rows for an address across every board (a trader's standing). */

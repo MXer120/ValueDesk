@@ -39,12 +39,20 @@
 import type { ConsentRecord, CopyMode } from '../types.ts';
 import type { OracleVenue } from '../oracle.ts';
 
-export type AlgoKind = 'twap' | 'vwap' | 'pov' | 'iceberg' | 'chase' | 'scale' | 'dca' | 'swarm' | 'conditional' | 'trailing' | 'basket' | 'bracket' | 'sweep' | 'mm' | 'grid';
+export type AlgoKind = 'twap' | 'vwap' | 'pov' | 'iceberg' | 'chase' | 'scale' | 'dca' | 'swarm' | 'conditional' | 'trailing' | 'basket' | 'bracket' | 'sweep' | 'mm' | 'grid' | 'hedge';
 
-export const ALGO_KINDS: readonly AlgoKind[] = ['twap', 'vwap', 'pov', 'iceberg', 'chase', 'scale', 'dca', 'swarm', 'conditional', 'trailing', 'basket', 'bracket', 'sweep', 'mm', 'grid'];
+export const ALGO_KINDS: readonly AlgoKind[] = ['twap', 'vwap', 'pov', 'iceberg', 'chase', 'scale', 'dca', 'swarm', 'conditional', 'trailing', 'basket', 'bracket', 'sweep', 'mm', 'grid', 'hedge'];
 
 /** The kinds that only ever run as bots (the Bots page): open-ended, two-sided, resting only. */
-export const BOT_KINDS: readonly AlgoKind[] = ['mm', 'grid'];
+export const BOT_KINDS: readonly AlgoKind[] = ['mm', 'grid', 'hedge'];
+
+/**
+ * The SoDEX exchange a volume maker or a grid trades on (2026-11-19): 'perps' (the futures markets, 'BTC-USD') or
+ * 'spot' (the spot markets, 'vBTC_vUSDC'; only the *_vUSDC pairs). On spot a bot never goes short: it sells only
+ * what it bought itself, never coin the wallet held before it.
+ */
+export type BotEngine = 'perps' | 'spot';
+export const BOT_ENGINES: readonly BotEngine[] = ['perps', 'spot'];
 
 export type Side = 'buy' | 'sell';
 
@@ -450,9 +458,16 @@ export interface BotLimits {
   volumeTargetUsd: number | null;
   /** Stop once its net PnL (at the mark, after all fees) is this far below 0, USD. null = no loss limit. */
   maxLossUsd: number | null;
+  /** Stop once its net PnL (at the mark, after all fees) reaches this, USD (absent or null: no take-profit). */
+  takeProfitUsd?: number | null;
   /** Stop at this time. null = until stopped. */
   endAt: number | null;
   onStop: BotStop;
+  /**
+   * false: its quotes and grid levels go out as plain limit orders, which may trade at once as a taker (and pay the
+   * taker fee); absent: post-only (the default, owner 2026-11-08: changeable per bot in its advanced settings).
+   */
+  postOnly?: false;
 }
 
 /**
@@ -464,6 +479,12 @@ export interface BotLimits {
  */
 export interface MmSpec extends AlgoBase, BotLimits {
   kind: 'mm';
+  /**
+   * The exchange it quotes on (BotEngine). Always set by parseAlgoSpec ('perps' when the input has none); optional in
+   * the type because a spec stored before 2026-11-19 has none, and that one is perps (engineOf).
+   * On 'spot' the ask quotes only what it bought itself (never short), the bid up to maxInventoryUsd.
+   */
+  engine?: BotEngine;
   /** Each quote, USD. */
   orderUsd: number;
   /** The most it holds either way, USD at the mark. */
@@ -541,6 +562,65 @@ export interface MmSpec extends AlgoBase, BotLimits {
   pauseMs?: number;
   /** With `ref`: a resting quote is cancelled this long after it went out, wherever the price is (0: off). */
   restMs?: number;
+  /**
+   * The patient-taker gate (absent: off; with or without `ref`). The patient taker (bots.ts PATIENT_TAKER_ACCOUNT,
+   * SoDEX account 1002) is the taker whose fills cost a maker little. While what it took on this market over the last
+   * windowMs is under minUsd the gate is closed: 'pause' pulls the quotes and holds, 'shrink' quotes orderUsd x shrink
+   * (never under SoDEX's minimum). For the first windowMs it watches a market the gate stays open.
+   */
+  flowGate?: FlowGate;
+  /** Quiet windows (absent: none; at most 6; with or without `ref`): inside one the quotes are pulled and it holds. */
+  quiet?: QuietWindow[];
+  /** true: the windows are the hours it trades in, and outside all of them it holds (absent: it pauses inside them). */
+  quietOnly?: boolean;
+  /** The news gate (absent: off): held from beforeMin before to afterMin after each timed US release of its level. */
+  news?: NewsGate;
+}
+
+/** MmSpec.news. */
+export interface NewsGate {
+  beforeMin: number;
+  afterMin: number;
+  /** 'high': CPI, jobs, FOMC, GDP, PCE; 'medium' adds PPI, JOLTS, ISM, retail sales and the like. */
+  level: 'high' | 'medium';
+}
+
+/** A dated release the host knows of (the economic calendar), for MmSpec.news. */
+export interface NewsEvent {
+  time: number;
+  short: string;
+  importance: 'high' | 'medium' | 'low';
+  /** Only the date is known: the gate skips it. */
+  allDay?: boolean;
+}
+
+/** MmSpec.flowGate. */
+export interface FlowGate {
+  /** USD the patient taker took here over windowMs under which the gate is closed (1,000..100,000,000). */
+  minUsd: number;
+  /** The window, ms (60,000..3,600,000; default 600,000). */
+  windowMs: number;
+  /** Closed: pull and hold, or quote smaller. */
+  action: 'pause' | 'shrink';
+  /** 'shrink': the share of orderUsd quoted while closed (0.1..1; default 0.5). Kept with 'pause' too. */
+  shrink: number;
+}
+
+/** MmSpec.quiet: from 'HH:MM' to 'HH:MM' (24 h, crossing midnight when from > to) in a zone's local time. */
+export interface QuietWindow {
+  from: string;
+  to: string;
+  /**
+   * UTC, the local time (DST included) of New York or London, or any IANA time zone ('Europe/Berlin',
+   * 'Asia/Kolkata': the bot's owner's own clock, its daylight saving followed). Owner 2026-11-08: time zones everywhere.
+   */
+  zone: 'utc' | 'new_york' | 'london' | (string & {});
+  /**
+   * Every day, Monday to Friday in that zone, or 'trading': the exchange's trading days there (NYSE for New York, the
+   * London Stock Exchange for London, Monday to Friday for UTC and any other zone), holidays skipped. A window past
+   * midnight goes by the day it began.
+   */
+  days: 'all' | 'weekdays' | 'trading';
 }
 
 /**
@@ -550,6 +630,8 @@ export interface MmSpec extends AlgoBase, BotLimits {
  */
 export interface GridSpec extends AlgoBase, BotLimits {
   kind: 'grid';
+  /** As MmSpec.engine. A spot grid is always a long grid (direction 'long'): it sells only what it bought. */
+  engine?: BotEngine;
   /** The lowest and the highest level. */
   low: number;
   high: number;
@@ -561,11 +643,50 @@ export interface GridSpec extends AlgoBase, BotLimits {
   spacing: 'linear' | 'geometric';
   /** The mark out of the range: keep the orders and wait, or stop. */
   outOfRange: 'wait' | 'stop';
+  /**
+   * neutral (absent): buys below the price and sells above from the start, so it may hold either way. long: only buys
+   * at first, and sells only what it bought - it never goes short. short: only sells at first, buys back only what it
+   * sold - it never goes long (owner 2026-11-13: "a normal good and customizable grid bot").
+   */
+  direction?: 'neutral' | 'long' | 'short';
+}
+
+/**
+ * Hedge (owner 2026-11-14, hedge.ts): open interest held market-neutral.
+ *   pair  this wallet's perp leg on `side`, and a second wallet's leg the other way (its own bot, role 'partner', the
+ *         same pairId, each naming the other). The main leg drives both: equal sizes, every liquidation kept at least
+ *         minLiqPct away by shrinking both legs, growing back to sizeUsd when the accounts have room at growLiqPct.
+ *   spot  a perp short in this account, as large as the coin this account holds in its futures balance (bought on spot
+ *         and moved there beforehand, where SoDEX counts it as margin), never larger.
+ * Its legs only ever take (IOC within maxSlipBps), so the two legs can never fill against each other.
+ */
+export interface HedgeSpec extends AlgoBase, BotLimits {
+  kind: 'hedge';
+  shape: 'pair' | 'spot';
+  /** main: drives the pair (sizes, trims, closes both legs). partner: the second wallet's leg, traded by the main. */
+  role: 'main' | 'partner';
+  /** Joins a pair's two legs (the same on both); null in the spot shape. */
+  pairId: string | null;
+  /** The other wallet of a pair, lower-case; null in the spot shape. */
+  partner: string | null;
+  /** Each leg's target, USD at the price when it starts (the OI per leg). */
+  sizeUsd: number;
+  /** Keep every leg's liquidation at least this far from the price, % (both legs shrink below it). */
+  minLiqPct: number;
+  /** Grow back only while every leg's liquidation stays at least this far, % (above minLiqPct). */
+  growLiqPct: number;
+  /** Each step's size per leg, USD. */
+  sliceUsd: number;
+  /** A taker leg's limit, bp from the mark. */
+  maxSlipBps: number;
+  /** Practice only: each leg's margin, USD (a real leg reads its account's equity from SoDEX). */
+  marginUsd: number;
 }
 
 export type AlgoSpec =
   | MmSpec
   | GridSpec
+  | HedgeSpec
   | SweepSpec
   | TwapSpec
   | VwapSpec
@@ -605,7 +726,14 @@ export interface ChildOrder {
   price: number;
   quantity: number;
   tif: ChildTif;
+  /** It only makes the algo's OWN position smaller (a bot: its own holding, never more). */
   reduceOnly: boolean;
+  /**
+   * Whether SoDEX's reduce-only flag went with it. SoDEX judges that flag against the account's whole position on the
+   * market, so a bot that shares its market (another bot, an order, your own position) unwinds its own holding without
+   * it: the bot's own book bounds the size instead (runtime.ts send, owner 2026-11-08). Absent: same as reduceOnly.
+   */
+  exchReduceOnly?: boolean;
   filled: number;
   /** Sum of fill qty x price. */
   value: number;
@@ -618,6 +746,11 @@ export interface ChildOrder {
   state: 'sending' | 'open' | 'done' | 'unknown';
   placedAt: number;
   updatedAt: number;
+  /**
+   * How much of `filled` a public print has been matched to (runtime.ts bookOwnPrint): a print of a fill the order
+   * update booked first belongs to this order, not to a new quote at the same price.
+   */
+  printed?: number;
   /** A cancel was sent for it. */
   cancelling: boolean;
   /** 'slice 3/40', 'clip 2', 'level 5', 'finish', 'trigger'... */
@@ -632,6 +765,8 @@ export interface ChildOrder {
    * Gone once any read or update lists it.
    */
   unlisted?: { at: number; cancelAt?: number; fill?: number; agree?: number };
+  /** Its send met SoDEX's maintenance (HTTP 503, or no answer then): most likely never placed (runtime.ts MAINT_SETTLE_MS). */
+  maint?: boolean;
 }
 
 /** An algo: what the trader asked for, and where it stands. One JSON document. */
@@ -700,8 +835,26 @@ export interface BotBook {
   tradeFees: number;
   builderFees: number;
   fills: number;
+  /**
+   * What it took over from the bot it replaced (a restart that keeps the position, runtime NewAlgo.takeOver): that
+   * bot's holding, signed, and its value at the price of the hand-over. Counted in what it holds and in its PnL (from
+   * the hand-over price, so it starts at zero), never in its volume.
+   */
+  carryQty?: number;
+  carryValue?: number;
+  /**
+   * The mark when it ended. An ended bot is valued at it, not at the mark now: what it kept (a "keep" stop, Stop all)
+   * is no longer its to manage, so its PnL and series stop moving at the stop.
+   */
+  endMark?: number;
   /** [time, volume so far, net PnL at the mark then, fees so far] - one point every few minutes, thinned as it grows. */
   series: Array<[number, number, number, number]>;
+  /**
+   * Who took its quotes, USD (owner 2026-11-08: the bot page shows the bot's own split, not the market's): the
+   * uninformed taker (account 1002), the informed one (23342), everyone else. From the trade stream, where a print
+   * names both accounts; a practice fill counts the print it filled against.
+   */
+  takers?: { t1002: number; t23342: number; other: number };
 }
 
 export type AlgoEventKind = 'status' | 'order' | 'fill' | 'cancel' | 'skip' | 'error' | 'info';
@@ -719,6 +872,10 @@ export interface AlgoEvent {
   price: number | null;
   qty: number | null;
   paper: boolean;
+  /** The order's kind (post-only, IOC...) for an order, cancel or fill line; absent on older lines. */
+  tif?: ChildTif;
+  /** A fill: whether it rested (maker) or took. */
+  maker?: boolean;
 }
 
 /** What a trader sees of one algo. */
@@ -752,6 +909,22 @@ export interface AlgoView {
   bot?: BotView | null;
 }
 
+/**
+ * One line of a bot's Watchdog (owner 2026-11-09): a part of what keeps it running, its state and the figure behind
+ * it. 'off': not used by this bot (a book maker has no oracle), or not known yet.
+ */
+export interface BotHealthCheck {
+  id: 'loop' | 'book' | 'oracle' | 'orders' | 'fills' | 'position' | 'key' | 'refusals' | 'service' | 'hold';
+  label: string;
+  state: 'ok' | 'warn' | 'bad' | 'off';
+  value: string;
+}
+export interface BotHealth {
+  /** When the executor took it (ms). */
+  at: number;
+  checks: BotHealthCheck[];
+}
+
 export interface BotView {
   /** USD traded, both sides. */
   volume: number;
@@ -770,8 +943,50 @@ export interface BotView {
   costPerMillion: number | null;
   fills: number;
   mark: number | null;
+  /** SoDEX's minimum order on its market at the mark now, USD (null: not known). Absent on an older executor. */
+  minOrderUsd?: number | null;
+  /** When its holding last matched SoDEX's position on the market (ms; the position check, BOT_POSITION_CHECK_MS). Absent: not yet. */
+  matchedAt?: number | null;
+  /** What it left on SoDEX under the minimum order when it ended (closeRest closes it). */
+  leftover?: { qty: number; side: 'long' | 'short'; usd: number; minUsd: number; at: number };
+  /** The Watchdog: every part that keeps it running, checked as the view is taken. Absent on an older executor. */
+  health?: BotHealth;
   /** Its quotes or levels on SoDEX now. */
   orders: Array<{ side: Side; price: number; quantity: number; tag: string }>;
   /** Stopping: closing what it holds. */
   closing: boolean;
+  /** Who took its quotes, USD (BotBook.takers); absent until a fill is seen on the trade stream. */
+  takers?: { t1002: number; t23342: number; other: number };
+  /** A hedge: both legs as last read (the main's view; the partner's shows the same pair). */
+  hedge?: HedgeView;
+}
+
+export interface HedgeLegView {
+  owner: string;
+  /** Signed position on the market. */
+  qty: number;
+  usd: number;
+  equity: number | null;
+  /** Liquidation price, and how far it is from the mark (share; null: none or unknown). */
+  liq: number | null;
+  liqDistance: number | null;
+  /** The coin it holds as futures margin (spot shape). */
+  coin?: number;
+}
+
+export interface HedgeView {
+  shape: 'pair' | 'spot';
+  role: 'main' | 'partner';
+  /** Waiting for the other wallet's leg. */
+  paired: boolean;
+  legs: HedgeLegView[];
+  /** Both legs' net PnL together, USD (the pair is what makes or loses). */
+  pairNet: number;
+  /** Both legs' volume. */
+  pairVolume: number;
+  /** What the accounts allow now at growLiqPct, base units per leg. */
+  room: number | null;
+  /** The last thing it did, in words. */
+  last: string | null;
+  at: number | null;
 }

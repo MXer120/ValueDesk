@@ -6,12 +6,10 @@
  *     Canada (owner's decision, 2026-10-27), and the countries under
  *     comprehensive sanctions or on FATF's call-for-action list. Nobody there
  *     may start or keep a copy, in any mode;
- *   - EEA (the EU plus Iceland, Liechtenstein, Norway): copies are capped at
- *     2x leverage - the retail limit ESMA's CFD product-intervention measures
- *     set for crypto, which ESMA said in February 2026 is likely to apply to
- *     perpetual futures. The cap applies to the leverage set on each copied
- *     position AND to the copy's gross exposure;
- *   - everyone else: the follower's own leverage cap.
+ *   - everyone else, the EEA included: the follower's own leverage cap. The EEA
+ *     2x cap (2026-10-23) is removed (owner 2026-11-10: "remove everywhere"):
+ *     copies, algo orders and bots use the leverage the follower sets, up to the
+ *     market's maximum. The region 'eea' is still told apart (records, tests).
  *
  * WHICH COUNTRY. The country the follower declares when accepting the terms,
  * and - where a server sees the request - the country of the IP address it
@@ -33,10 +31,36 @@
  * '.3': the United Kingdom and Canada excluded, sanctioned wallets screened by the executor, the domain www.valuedesk.so.
  * 2026-10-28: security incidents and the emergency brake, a hacked executor, rate limits, software errors named,
  * the follower's duties to report errors and limit what is at stake, the liability clause rewritten (BGB §§ 307-309).
+ * 2026-11-10: the EEA 2x leverage cap removed (owner 2026-11-10).
  * 2026-11-02: bots (the Bots page) - what they do, that they can lose, no wash trading, no fills between different
  * users' bots, and their 0.5 bp fee in place of the normal one (owner, 2026-11-02; charged 0.1 bp since 2026-11-04, BOT_FEE).
  */
-export const COPY_TERMS_VERSION = '2026-11-02';
+export const COPY_TERMS_VERSION = '2026-11-23';
+
+/**
+ * The oldest version whose signature still counts (owner 2026-11-23: "never need to sign it except once"). A new text
+ * no longer asks anybody again: a wallet that signed this version or any later one is done. 2026-11-10 = the version live before
+ * sign-once: owner 2026-11-23 "keep their old one" (those wallets stay bound by the text they signed). Raise it ONLY when the law
+ * or a change that takes rights away really needs a new signature from everybody, and only on the owner's word:
+ * terms-docs.test.ts pins it.
+ */
+export const COPY_TERMS_VALID_FROM = '2026-11-10';
+
+/** A terms version as numbers: 2026-10-24.2 -> [2026, 10, 24, 2]. Null when it is not one. */
+const versionParts = (v: string): number[] | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:\.(\d+))?$/.exec(v);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] ?? 0)] : null;
+};
+/** Whether a signed version is `from` or later. */
+export function termsVersionSince(v: unknown, from: string): boolean {
+  const a = typeof v === 'string' ? versionParts(v) : null;
+  const b = versionParts(from);
+  if (!a || !b) return false;
+  for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+  return true;
+}
+/** A signature of this version of the copy and bot terms still counts. */
+export const copyTermsValid = (v: unknown): boolean => termsVersionSince(v, COPY_TERMS_VALID_FROM);
 
 /** US and its territories (US persons). */
 export const US_REGIONS: readonly string[] = ['US', 'PR', 'VI', 'GU', 'AS', 'MP', 'UM'];
@@ -74,7 +98,7 @@ export const EEA_COUNTRIES: readonly string[] = [
   'RE', 'GP', 'MQ', 'GF', 'YT', 'MF', 'AX',
 ];
 
-/** ESMA's retail leverage limit for crypto CFDs: 50% initial margin. */
+/** ESMA's retail leverage limit for crypto CFDs (50% initial margin). No longer applied (owner 2026-11-10); kept for the records of copies made under it. */
 export const EEA_MAX_LEVERAGE = 2;
 
 /** The highest leverage the copier ever sets, whatever the market allows. */
@@ -154,16 +178,6 @@ export function regionPolicy(declared: string | null | undefined, observed?: str
       mismatch,
     };
   }
-  if (region === 'eea') {
-    return {
-      region,
-      allowed: true,
-      maxLeverage: EEA_MAX_LEVERAGE,
-      reason: `In the EU and EEA, copies are limited to ${EEA_MAX_LEVERAGE}x leverage (the retail limit for leveraged crypto products).`,
-      country,
-      mismatch,
-    };
-  }
   return { region, allowed: true, maxLeverage: null, reason: null, country, mismatch };
 }
 
@@ -215,6 +229,26 @@ export function copyFeeFor(volumeUsd: number | null | undefined, ladder: readonl
  * The terms of 2026-11-02 name 0.5 bp: a bot is charged less than they say, until their next version.
  */
 export const BOT_FEE = 1;
+
+/**
+ * THE BOT FEE LADDER (owner 2026-11-08, replacing the flat BOT_FEE): tenths of a bp by 14-day volume, from 0.5 bp
+ * down to 0.1 bp in steps SoDEX can carry (a builder fee is a whole number of tenths); since 2026-11-23 one step. VIP
+ * pays the lowest; a wallet on the beta list is VIP for its first 30 days (BETA_VIP_DAYS, from its first bot).
+ * The terms name 0.5 bp: the top step stays within them. Not live until the executor that uses it ships.
+ */
+export const BOT_FEE_LADDER: readonly CopyFeeStep[] = [
+  // Owner 2026-11-23: "Only have Tier 0 and vip": one step at 0.2 bp (0.002%); VIP pays 0.1 bp, from BOT_VIP_MIN_USD.
+  { fromUsd: 0, fee: 2 },
+];
+export const BOT_FEE_VIP = 1;
+/** VIP from this much of the wallet's own 14-day volume (owner 2026-11-23; the server's builder/service.ts VIP_MIN_USD). */
+export const BOT_VIP_MIN_USD = 1_000_000;
+export const BETA_VIP_DAYS = 30;
+
+/** The bot fee for a wallet: VIP (or beta in its first 30 days) the lowest step, else by its 14-day volume. */
+export function botFeeFor(volumeUsd: number | null | undefined, o: { vip?: boolean } = {}): number {
+  return o.vip ? BOT_FEE_VIP : copyFeeFor(volumeUsd, BOT_FEE_LADDER);
+}
 
 /** Tenths of a bp -> '0.025%'. */
 export const feePercent = (tenthsBps: number): string => `${(tenthsBps / 1000).toFixed(tenthsBps % 10 === 0 ? 2 : 3)}%`;

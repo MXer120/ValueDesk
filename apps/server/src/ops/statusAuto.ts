@@ -31,10 +31,10 @@
  * through the same rules, so the past outages get their entries too.
  */
 import type { NoticeStore } from './statusNotices.js';
-import { STATUS_SERVICES, fmtUtc, noticeSpan, type ServiceId, type ServiceState } from './statusModel.js';
+import { DAY_MIN, PUBLIC_HIDDEN, STATUS_SERVICES, fmtUtc, noticeSpan, type ServiceId, type ServiceState } from './statusModel.js';
 import { whyText } from './indexerJudge.js';
 
-export const AUTO = { downMin: 3, degradedMin: 10, clearMin: 5, gapMin: 5 } as const;
+export const AUTO = { downMin: DAY_MIN.down, degradedMin: DAY_MIN.degraded, clearMin: 5, gapMin: 5 } as const;
 
 /** How far back an incident may start (statusNotices.ts MAX_BACK_MS), less a minute's margin. */
 const BACK_MS = 7 * 86_400_000 - 60_000;
@@ -108,10 +108,17 @@ const minutes = (a: number, b: number): string => {
 
 const blankTrack = (): Track => ({ id: null, worst: null, badFrom: null, downFrom: null, upFrom: null, quiet: false });
 
+/**
+ * How bad an automatic incident is. The indexer down is never "major" (owner 2026-11-09: "errors are still named super
+ * drastically 'Major incident' when it's really just the indexer being down"): the site, trading and copies go on; only
+ * figures fall behind. The Data API, the website or the executor down is major.
+ */
+export const impactOf = (svc: ServiceId, bad: Bad): 'major' | 'minor' => (bad === 'down' && svc !== 'indexer' ? 'major' : 'minor');
+
 export class AutoIncidents {
   private s: AutoState;
 
-  constructor(private readonly notices: NoticeStore) {
+  constructor(private readonly notices: NoticeStore, private readonly hidden: ReadonlySet<ServiceId> = PUBLIC_HIDDEN) {
     this.s = this.load();
   }
 
@@ -159,7 +166,7 @@ export class AutoIncidents {
     const from = Math.max(fromMs, at - BACK_MS);
     if (this.covered(svc, from, at)) return null;
     const n = this.notices.create({
-      kind: 'incident', title: TITLE[svc][bad], components: [svc], impact: bad === 'down' ? 'major' : 'minor',
+      kind: 'incident', title: TITLE[svc][bad], components: [svc], impact: impactOf(svc, bad),
       startsAt: from, text: openText(svc, bad, from, why), stage: 'investigating',
     }, at);
     this.s.ids.push(n.id);
@@ -201,7 +208,10 @@ export class AutoIncidents {
     this.save();
   }
 
-  private step(svc: ServiceId, state: Seen, minute: number, at: number, why: readonly string[]): void {
+  private step(svc: ServiceId, observed: Seen, minute: number, at: number, why: readonly string[]): void {
+    // Kept off the public page (statusModel.ts PUBLIC_HIDDEN): no incident is opened for it, and one still open resolves
+    // as on any recovery (owner 2026-12-01: no notifications from the indexer being degraded).
+    const state: Seen = this.hidden.has(svc) ? 'up' : observed;
     const t = (this.s.tracks[svc] ??= blankTrack());
     // The service says it is stopping on purpose (the indexer's `stopping`, ops/status.ts): maintenance.
     // Nothing is opened from it and a bad run does not carry across it; an incident already open stays.
@@ -248,7 +258,7 @@ export class AutoIncidents {
         return;
       }
       if (downLong && t.worst !== 'down') {
-        this.notices.update(t.id, { impact: 'major', title: TITLE[svc].down, text: `Not answering at all since ${fmtUtc(t.downFrom! * 60_000)}.` }, at);
+        this.notices.update(t.id, { impact: impactOf(svc, 'down'), title: TITLE[svc].down, text: `Not answering at all since ${fmtUtc(t.downFrom! * 60_000)}.` }, at);
         t.worst = 'down';
       }
       // Something else is behind as well: said once, as an update to the same incident.

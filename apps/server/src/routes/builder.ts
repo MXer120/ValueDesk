@@ -16,8 +16,9 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { clientKey } from '../hosted.js';
-import { builderService, type BuilderService } from '../builder/service.js';
+import { VIP_DAYS, VIP_MIN_USD, botsOpen, builderService, vipByVolume, type BuilderService } from '../builder/service.js';
 import { ADDRESS_RE, NONCE_RE } from '../builder/terms.js';
+import type { Lowered } from '../builder/programs.js';
 import { SANCTIONED_WALLET_REASON, isSanctionedAddress } from '../builder/sanctions.js';
 import { AdminStore } from '../admin/store.js';
 
@@ -76,6 +77,17 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
    * request, so that secret alone would make one wallet's volume anyone's to
    * read. Without the token it is a 404, like any path that does not exist.
    */
+  /** The labels of the invites' programs (invites/service.ts programsFor): their fee goes out with a budget only. */
+  const INVITE_PERKS = new Set(['Invite welcome', 'Fee credits']);
+  /**
+   * How far back the executor can count a budget's use from its own fills (apps/executor service.ts PERK_FILLS_KEEP_MS):
+   * a budget read through before this is dropped there as used up, and the wallet paid the standard fee. Found
+   * 2026-11-30: a VIP-invite wallet (VIP until 12-05) not yet in the ledger (`through` 0: it never approved our fee)
+   * showed and would pay the standard 0.2 bp - its welcome (0 bp, budget) was the lowest fee, so the route sent only that
+   * and the executor dropped it. Such a wallet now gets the best fee without the invite perks: here its VIP.
+   */
+  const PERK_COUNT_MS = 6 * 60 * 60_000;
+
   app.get('/api/vs/builder/volume', async (req, reply) => {
     reply.header('Cache-Control', 'no-store, no-transform');
     const want = opts.internalToken ?? process.env.VALUESCAN_INTERNAL_TOKEN?.trim() ?? '';
@@ -87,11 +99,28 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
     if (!Number.isSafeInteger(builder) || builder <= 0) return bad('builder must be a SoDEX account id');
     const days = Number(q.days ?? 14);
     if (!Number.isSafeInteger(days) || days < 1 || days > 90) return bad('days must be a whole number from 1 to 90');
-    const usd = service.volumeUsd(builder, q.address.toLowerCase(), days);
+    // The ladder's volume: a wallet that joined through a referral reads at least REFERRED_START_USD (invites).
+    const usd = service.ladderVolumeUsd(builder, q.address.toLowerCase(), days);
     // The executor trades for this wallet: have the ledger verify it (a follower with no tab open is otherwise never counted).
     service.hint(q.address.toLowerCase(), 'executor');
     if (usd === null) return reply.code(503).send({ ok: false, code: 'unavailable', error: 'the builder ledger is not open' });
-    return { ok: true, usd, days };
+    // VIP and the dev page's programs for the executor's products (copy trading, bots): fee, until when (programs.ts).
+    const lw = service.loweredFor(q.address.toLowerCase());
+    // A fee lowered by the invite welcome or by fee credits comes with its budget: the executor stops at it
+    // (invites/service.ts perkBudget), so neither runs on past what pays for it.
+    const budget = INVITE_PERKS.has(lw.fees.copy?.why ?? '') || INVITE_PERKS.has(lw.fees.bots?.why ?? '') ? service.perkBudget(q.address.toLowerCase()) : null;
+    const countable = !!budget && budget.through >= service.clock() - PERK_COUNT_MS;
+    let rest: Lowered | null = null;
+    const pick = (p: 'copy' | 'bots') => {
+      const f = lw.fees[p];
+      if (!f) return null;
+      if (!INVITE_PERKS.has(f.why)) return { fee: f.fee, until: f.until };
+      // Not countable there yet: the best fee without the invite perks, when there is one; else the budget as before.
+      const g = countable ? undefined : (rest ??= service.loweredFor((q.address as string).toLowerCase(), undefined, INVITE_PERKS)).fees[p];
+      if (g) return { fee: g.fee, until: g.until };
+      return budget ? { fee: f.fee, until: f.until, budget } : null;
+    };
+    return { ok: true, usd, days, vip: lw.vip, fees: { copy: pick('copy'), bots: pick('bots') } };
   });
 
   /**
@@ -110,9 +139,12 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
     const q = (req.query ?? {}) as Record<string, unknown>;
     if (typeof q.address !== 'string' || !ADDRESS_RE.test(q.address)) return reply.code(400).send({ ok: false, error: 'a valid 0x wallet address is required' });
     try {
-      return { ok: true, listed: betaWallets().includes(q.address.toLowerCase()) };
+      const listed = betaWallets().includes(q.address.toLowerCase());
+      // bots: real bots may start for this wallet - everyone once VALUEDESK_BOTS_OPEN=1, else the listed.
+      return { ok: true, listed, bots: listed || botsOpen() };
     } catch (e) {
       req.log.error({ err: e instanceof Error ? e.message : String(e) }, 'beta list: not readable');
+      if (botsOpen()) return { ok: true, listed: false, bots: true };
       return reply.code(503).send({ ok: false, code: 'unavailable', error: 'the beta list is not readable' });
     }
   });
@@ -126,14 +158,44 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
    * service.ts liveBotFor), so a page told "listed" by anyone else still starts nothing real.
    * It says whether one address is listed, never who is.
    */
+  /**
+   * GET /api/vs/bots/vip?address=0x...  ->  {ok, eligible, volumeUsd, minUsd, days, promo}
+   *
+   * VIP (owner 2026-11-08): a wallet with $1M of its own counted volume in 14 days - the lowest bot fee - or one on a
+   * VIP program (the beta's 30 days: promo {until, label}, the lowest fee on every product). Either may move its bots
+   * to the VIP executor. What the page shows as progress, and what the executors
+   * ask before a move. A wallet's builder volume is public on SoDEX already; it says nothing of anyone else.
+   */
+  app.get('/api/vs/bots/vip', async (req, reply) => {
+    reply.header('Cache-Control', 'private, max-age=30');
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    if (typeof q.address !== 'string' || !ADDRESS_RE.test(q.address)) return reply.code(400).send({ ok: false, error: 'a valid 0x wallet address is required' });
+    const v = service.vipOf(q.address.toLowerCase());
+    if (!v) return reply.code(503).send({ ok: false, code: 'unavailable', error: 'the builder ledger is not open' });
+    // A VIP program (fee VIP_PROGRAM_FEE: the beta's 30 days, or one from the dev page) - told by its fee, not its label.
+    const g = service.vipProgramOf(q.address.toLowerCase());
+    const promo = g ? { until: g.until, label: g.label || 'VIP program' } : null;
+    // byVolume false (owner 2026-11-13: "no one gets vip"): there is no volume milestone to show progress towards.
+    return { ok: true, eligible: service.vipNow(q.address) || !!promo, volumeUsd: v.volumeUsd, minUsd: VIP_MIN_USD, days: VIP_DAYS, promo, byVolume: vipByVolume() };
+  });
+
+  /** GET /api/vs/bots/access  ->  {ok, open}: whether real bots are open for every wallet (VALUEDESK_BOTS_OPEN). */
+  app.get('/api/vs/bots/access', async (_req, reply) => {
+    reply.header('Cache-Control', 'public, max-age=30');
+    return { ok: true, open: botsOpen() };
+  });
+
   app.get('/api/vs/beta/listed', async (req, reply) => {
     reply.header('Cache-Control', 'private, max-age=30');
     const q = (req.query ?? {}) as Record<string, unknown>;
     if (typeof q.address !== 'string' || !ADDRESS_RE.test(q.address)) return reply.code(400).send({ ok: false, error: 'a valid 0x wallet address is required' });
     try {
-      return { ok: true, listed: betaWallets().includes(q.address.toLowerCase()) };
+      const listed = betaWallets().includes(q.address.toLowerCase());
+      // bots: real bots may start for this wallet - everyone once VALUEDESK_BOTS_OPEN=1, else the listed.
+      return { ok: true, listed, bots: listed || botsOpen() };
     } catch (e) {
       req.log.error({ err: e instanceof Error ? e.message : String(e) }, 'beta list: not readable');
+      if (botsOpen()) return { ok: true, listed: false, bots: true };
       return reply.code(503).send({ ok: false, code: 'unavailable', error: 'the beta list is not readable' });
     }
   });

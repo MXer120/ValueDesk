@@ -6,8 +6,10 @@
  *
  *   GET  /api/copy/v1/info                       what this executor is (public)
  *   GET  /api/copy/v1/health                     liveness (public)
+ *   GET  /api/copy/v1/bots/latency               Bearer: this wallet's own signed-write latency to SoDEX, ?hours=1..48 (docs/BOTS-UI.md)
  *   POST /api/copy/v1/session                    {request: session}          -> a read token
  *   POST /api/copy/v1/terms                      {request: accept-terms}
+ *   GET  /api/copy/v1/terms/status?owner=0x…     whether that wallet accepted the copy terms in force (public, yes/no)
  *   POST /api/copy/v1/site-terms                 {request: accept-site-terms}  (hosted: ValueDesk's own terms, recorded)
  *   GET  /api/copy/v1/me                         Bearer                      -> terms, policy, key, copies
  *   POST /api/copy/v1/keys                       {request: create-key}       -> the key to register
@@ -34,12 +36,33 @@ import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { copyRequestDigest, normaliseCountry, type Logger } from '../../../packages/copy-engine/src/index.ts';
 import type { ExecutorConfig } from './config.ts';
+import { clampHours } from './latency.ts';
 import { ApiError, type ExecutorService, type RequestContext } from './service.ts';
 
 const BODY_LIMIT = 64 * 1024;
+/**
+ * The VIP import (a wallet's bots with their books, orders and series, and its key): far over a request's 64 KB - 7 small
+ * bots were refused "too large" on the first live move (2026-11-09). Read only after the VIP token is checked.
+ */
+export const VIP_IMPORT_LIMIT = 32 * 1024 * 1024;
 const PREFIX = '/api/copy/v1';
 
 /** The list as GET /algos?series=0 answers it: the same, each bot's book without its series. */
+/**
+ * What of a bot the page shows changes when this does (the live stream sends a bot only then): its state, its
+ * figures, its orders, its health. Not its series (the stream never carries them).
+ */
+export function liveSig(v: { algo: { status: string; statusReason: string | null; filled: number; updatedAt?: number }; working?: string | null; bot?: unknown }): string {
+  const b = v.bot as { volume?: number; netPnl?: number; inventory?: number; fills?: number; closing?: boolean; mark?: number | null; matchedAt?: number | null; orders?: unknown; health?: { checks?: Array<{ state: string; value: string }> } } | null | undefined;
+  return JSON.stringify([v.algo.status, v.algo.statusReason, v.algo.filled, v.working ?? null, b ? [b.volume, b.netPnl, b.inventory, b.fills, b.closing, b.mark, b.matchedAt, b.orders, b.health?.checks?.map((c) => `${c.state}:${c.value}`)] : null]);
+}
+
+/** Live streams open per wallet at most (a page holds one; a few tabs are fine). */
+export const STREAMS_PER_OWNER = 4;
+/** How often a stream looks for changes, and the keep-alive comment that holds proxies open. */
+export const STREAM_EVERY_MS = 250;
+export const STREAM_KEEPALIVE_MS = 15_000;
+
 export function withoutSeries<T extends { algo: { book?: { series: unknown[] } } }>(views: readonly T[]): T[] {
   return views.map((v) => (v.algo.book ? { ...v, algo: { ...v.algo, book: { ...v.algo.book, series: [] } } } : v));
 }
@@ -137,12 +160,12 @@ function safeEqual(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readJson(req: IncomingMessage, limit = BODY_LIMIT): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > BODY_LIMIT) throw new ApiError(413, 'too-large', 'The request is too large.');
+    if (size > limit) throw new ApiError(413, 'too-large', 'The request is too large.');
     chunks.push(c as Buffer);
   }
   if (!size) return {};
@@ -214,6 +237,8 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
     }
   };
 
+  /** Live streams open per wallet (GET /algos/stream). */
+  const streams = new Map<string, number>();
   const send = (res: ServerResponse, status: number, body: unknown): void => {
     const text = JSON.stringify(body);
     res.writeHead(status, {
@@ -226,11 +251,17 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
   };
 
   /** A log page's `limit` (1-1000, default 200) and `before` (a time); anything else is a 400. */
-  const page = (url: URL): { limit: number; before?: number } => {
+  const page = (url: URL): { limit: number; before?: number; after?: number } => {
     const l = url.searchParams.get('limit');
     const b = url.searchParams.get('before');
+    const af = url.searchParams.get('after');
     const limit = l === null ? 200 : Number(l);
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new ApiError(400, 'limit', 'limit must be a whole number from 1 to 1000.');
+    if (af !== null) {
+      const after = Number(af);
+      if (!Number.isSafeInteger(after) || after < 0) throw new ApiError(400, 'after', 'after must be a time in milliseconds.');
+      return { limit, after };
+    }
     if (b === null) return { limit };
     const before = Number(b);
     if (!Number.isSafeInteger(before) || before < 0) throw new ApiError(400, 'before', 'before must be a time in milliseconds.');
@@ -246,6 +277,7 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
     const t0 = Date.now();
     // The signed request's action, wallet and digest, for the audit log (never its signature).
     let signed: { action: string | null; owner: string | null; digest: string | null } | null = null;
+    let refusal: { code: string; error: string } | null = null;
     // A request target new URL cannot read ("//[x]/..." is one) must be a 400, never a throw out of
     // this handler: an unhandled rejection stops the executor (main.ts), every wallet's copies with it.
     let url: URL | null;
@@ -285,7 +317,12 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
       const route = path.slice(PREFIX.length);
 
       if (req.method === 'GET' && route === '/info') return send(res, 200, svc.info(ctx));
+      if (req.method === 'GET' && route === '/terms/copy') return send(res, 200, svc.copyTerms());
+      // Public: the setup asks a new wallet for the terms (which also approve its day key) and a known one only to sign in.
+      if (req.method === 'GET' && route === '/terms/status') return send(res, 200, svc.termsStatus(url.searchParams.get('owner')));
       if (req.method === 'GET' && route === '/health') return send(res, 200, svc.health());
+      // Public like /info: no token, no signature; a read (240/min per client), no-store (the chart reads every few seconds).
+      if (req.method === 'GET' && route === '/bots/latency') return send(res, 200, svc.botLatency(svc.authenticate(bearer(req)), clampHours(url.searchParams.get('hours')), url.searchParams.get('bot')));
       // The admin suite's user list (server 1 asks, with its internal token): every wallet this executor
       // knows. No token configured, or the wrong one: the route does not exist.
       if (req.method === 'GET' && route === '/internal/users') {
@@ -293,8 +330,70 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
         if (!cfg.builderToken || !safeEqual(cfg.builderToken, token)) throw new ApiError(404, 'path', 'not found');
         return send(res, 200, { users: svc.db.usersSummary() });
       }
+      // The admin suite's infrastructure overview (server 1 asks, with its internal token): caps, budget, bot totals.
+      if (req.method === 'GET' && route === '/internal/stats') {
+        const token = String(req.headers['x-internal-token'] ?? '');
+        if (!cfg.builderToken || !safeEqual(cfg.builderToken, token)) throw new ApiError(404, 'path', 'not found');
+        return send(res, 200, { ok: true, stats: svc.infraStats() });
+      }
+      // VIP (vip.ts): the standard executor's move, followed by its owner; the VIP executor's internal import.
+      if (req.method === 'GET' && route === '/vip/move') return send(res, 200, { job: svc.vipJob(svc.authenticate(bearer(req))) });
+      if (req.method === 'POST' && route === '/internal/vip/import') {
+        const token = String(req.headers['x-internal-token'] ?? '');
+        if (!cfg.vipToken || !safeEqual(cfg.vipToken, token)) throw new ApiError(404, 'path', 'not found');
+        return send(res, 200, await svc.vipImport(await readJson(req, VIP_IMPORT_LIMIT)));
+      }
+      // The standard side asks how a move it could not confirm ended (a send that timed out): never resumed on a guess.
+      if (req.method === 'POST' && route === '/internal/vip/import/status') {
+        const token = String(req.headers['x-internal-token'] ?? '');
+        if (!cfg.vipToken || !safeEqual(cfg.vipToken, token)) throw new ApiError(404, 'path', 'not found');
+        return send(res, 200, svc.vipImportStatus(await readJson(req)));
+      }
       if (req.method === 'GET' && route === '/me') return send(res, 200, svc.me(svc.authenticate(bearer(req)), ctx));
       if (req.method === 'GET' && route === '/consents') return send(res, 200, { consents: svc.consents(svc.authenticate(bearer(req))) });
+      // The bots page's live stream (owner 2026-11-09: "push updates instead of polling"): server-sent events, the
+      // wallet's bots as the page reads them (no series) - all at once, then each again as soon as anything shown of
+      // it changes (looked for every STREAM_EVERY_MS), and a keep-alive comment. The page falls back to its polls.
+      if (req.method === 'GET' && route === '/algos/stream') {
+        const owner = svc.authenticate(bearer(req));
+        const open = streams.get(owner) ?? 0;
+        if (open >= STREAMS_PER_OWNER) throw new ApiError(429, 'streams', 'Too many live streams for this wallet; close a tab.');
+        streams.set(owner, open + 1);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+        const sigs = new Map<string, string>();
+        const push = (): void => {
+          try {
+            const views = withoutSeries(svc.algoList(owner));
+            const changed = views.filter((v) => {
+              const s = liveSig(v as never);
+              if (sigs.get(v.algo.id) === s) return false;
+              sigs.set(v.algo.id, s);
+              return true;
+            });
+            const gone = [...sigs.keys()].filter((id) => !views.some((v) => v.algo.id === id));
+            for (const id of gone) sigs.delete(id);
+            if (changed.length || gone.length) res.write(`data: ${JSON.stringify({ at: Date.now(), algos: changed, gone })}\n\n`);
+          } catch (e) {
+            res.write(`event: error\ndata: ${JSON.stringify({ error: e instanceof ApiError ? e.code : 'error' })}\n\n`);
+          }
+        };
+        push();
+        const tick = setInterval(push, STREAM_EVERY_MS);
+        const alive = setInterval(() => res.write(': keep-alive\n\n'), STREAM_KEEPALIVE_MS);
+        const close = (): void => {
+          clearInterval(tick);
+          clearInterval(alive);
+          const n = (streams.get(owner) ?? 1) - 1;
+          if (n > 0) streams.set(owner, n);
+          else streams.delete(owner);
+        };
+        req.on('close', close);
+        res.on('error', close);
+        return;
+      }
+      if (req.method === 'GET' && route === '/algos/invites') {
+        return send(res, 200, { invites: svc.hedgeInvites(svc.authenticate(bearer(req))) });
+      }
       if (req.method === 'GET' && route === '/algos') {
         const algos = svc.algoList(svc.authenticate(bearer(req)));
         // The Bots page reads every 5 s, and a bot's series is up to 1,500 points: 6 MB a read at 100 bots.
@@ -305,6 +404,12 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
         const owner = svc.authenticate(bearer(req));
         const grades = (url.searchParams.get('grades') ?? '').split(',').filter(Boolean);
         return send(res, 200, { notices: svc.notices(owner, { ...page(url), grades }) });
+      }
+      // One bot, without its series (the page keeps the series it has): what its page reads every second.
+      const algoOne = /^\/algos\/([A-Za-z0-9_-]{1,40})$/.exec(route);
+      if (req.method === 'GET' && algoOne && algoOne[1] !== 'action') {
+        const v = svc.algoOne(svc.authenticate(bearer(req)), algoOne[1]!);
+        return send(res, 200, { algo: url.searchParams.get('series') === '0' ? withoutSeries([v])[0] : v });
       }
       const algoEv = /^\/algos\/([A-Za-z0-9_-]{1,40})\/events$/.exec(route);
       if (req.method === 'GET' && algoEv) {
@@ -321,6 +426,7 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
       const body = (await readJson(req)) as { request?: unknown };
       signed = signedOf(body.request);
       if (route === '/session') return send(res, 200, svc.session(body.request, ctx));
+      if (route === '/daykeys/revoke') return send(res, 200, svc.revokeDayKeys(body.request, ctx));
       if (route === '/terms') return send(res, 200, svc.acceptTerms(body.request, ctx));
       if (route === '/site-terms') return send(res, 200, svc.acceptSiteTerms(body.request, ctx));
       if (route === '/keys') return send(res, 200, svc.createKey(body.request, ctx));
@@ -331,18 +437,26 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
       if (route === '/keys/import') return send(res, 200, { key: await svc.importKey(keyCheck(svc.authenticate(bearer(req))), body as { name?: unknown; envelope?: unknown }, ctx) });
       if (route === '/algos') return send(res, 200, await svc.algoStart(body.request, ctx));
       if (route === '/algos/action') return send(res, 200, await svc.algoAct(body.request, ctx));
+      if (route === '/vip/move') return send(res, 200, { job: svc.vipMove(body.request, ctx) });
       throw new ApiError(404, 'path', 'not found');
     } catch (e) {
       const err = e instanceof ApiError ? e : new ApiError(500, 'internal', 'Something went wrong in the executor.');
       if (!(e instanceof ApiError)) log.error('executor: request failed', { path, error: String(e) });
-      send(res, err.status, { ok: false, code: err.code, error: err.message });
+      // A refused write, with its exact reason (owner 2026-11-28: "we should have the logs so we know the exact issue" -
+      // a wallet's sign-ins were refused 26 times and nothing said why): in the journal and in the request's audit row.
+      if (req.method === 'POST' && err.status >= 400 && err.status !== 404) {
+        refusal = { code: err.code, error: err.message.slice(0, 300) };
+        log.warn('executor: refused', { path, status: err.status, owner: signed?.owner ?? null, action: signed?.action ?? null, ...refusal });
+      }
+      // A refusal's figures (a bot's margin: what it needs, what is free) go with it, for the page to show.
+      send(res, err.status, { ok: false, code: err.code, error: err.message, ...(err.detail ? { detail: err.detail } : {}) });
     } finally {
       if (path !== `${PREFIX}/health`) log.debug('request', { method: req.method, path, ms: Date.now() - t0, status: res.statusCode });
       // Every write, and every read that was refused, into the audit log: who asked for what, from where, and the answer.
       // (Never throws: while the executor starts, the service is not there yet - nothing to record then.)
       if (!quiet && (req.method === 'POST' || (res.statusCode >= 400 && res.statusCode !== 401 && res.statusCode !== 404))) {
         try {
-          svc.audit({ method: req.method ?? '', path, status: res.statusCode, ms: Date.now() - t0, client: ipPrefix(clientOf(req)), country: cfg.trustEdge ? normaliseCountry(String(req.headers['x-viewer-country'] ?? '')) : null, request: signed });
+          svc.audit({ method: req.method ?? '', path, status: res.statusCode, ms: Date.now() - t0, client: ipPrefix(clientOf(req)), country: cfg.trustEdge ? normaliseCountry(String(req.headers['x-viewer-country'] ?? '')) : null, request: signed, ...(refusal ? { refusal } : {}) });
         } catch {
           /* starting */
         }

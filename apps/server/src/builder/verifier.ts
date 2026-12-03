@@ -44,6 +44,7 @@ import { explorerPath, orderFacts, readExplorerTx } from './explorer.js';
 import type { BuilderStore, Evidence, WalletRow } from './store.js';
 import { mayPrune } from '../retention.js';
 import { COPY_LADDER_DAYS, ENGINE_ORDER_ID, copyLadderFee } from './tiers.js';
+import { botLadderFee } from './programs.js';
 
 // --- budgets and bounds ---------------------------------------------------------------
 
@@ -110,6 +111,8 @@ const EXPLORER_POLL_MS = 30_000;
  * page a minute) two hours keeps up with ~60 active wallets; more simply wait their turn.
  */
 export const REVERIFY_MS = 2 * 60 * 60_000;
+/** A job due this long is served before busier wallets' (nextJob): every wallet's turn comes. */
+export const STARVED_MS = 20 * 60_000;
 /** How often the ledger is looked over for wallets past REVERIFY_MS, and how many are queued at a time. */
 const SWEEP_EVERY_MS = 10 * 60_000;
 const SWEEP_BATCH = 25;
@@ -173,6 +176,11 @@ export interface VerifierOptions {
   lookbackMs?: number;
   /** Called when a wallet's counted volume or flags changed: its fee may have. */
   onChange?: (address: string) => void;
+  /**
+   * The lowest fee VIP or a fee program allowed this wallet's engine orders (copy, bots) at a time, tenths of a bp
+   * (Infinity: none) - BuilderService.loweredFor. An engine order paying it is not underpaid.
+   */
+  engineFloor?: (address: string, at: number) => number;
 }
 
 /**
@@ -480,7 +488,12 @@ export class Verifier {
     return Math.max(this.historyAt, this.historyPause, this.gate('/api/v1/perps/accounts/{a}/trades'));
   }
 
-  /** The job to serve next: wallets whose last verifications found something first, then the one due longest. */
+  /**
+   * The job to serve next: wallets whose last verifications found something first, then the one due longest - but a
+   * job due for STARVED_MS or more goes ahead of them all, the longest overdue first. Without that (production
+   * 2026-11-29) a busy bot wallet was back at level 0 within a minute and took every page of the one-a-minute lane:
+   * the idle wallets - referrals among them - were last read 12-14 h before, not within REVERIFY_MS.
+   */
   private nextJob(): Job | null {
     let best: Job | null = null;
     const now = this.now();
@@ -493,7 +506,15 @@ export class Verifier {
       const bDue = best.due <= now;
       if (jDue !== bDue) {
         if (jDue) best = j;
-      } else if (jDue ? j.level < best.level || (j.level === best.level && j.due < best.due) : j.due < best.due) best = j;
+      } else if (!jDue) {
+        if (j.due < best.due) best = j;
+      } else {
+        const jStarved = now - j.due >= STARVED_MS;
+        const bStarved = now - best.due >= STARVED_MS;
+        if (jStarved !== bStarved) {
+          if (jStarved) best = j;
+        } else if (jStarved ? j.due < best.due : j.level < best.level || (j.level === best.level && j.due < best.due)) best = j;
+      }
     }
     return best;
   }
@@ -609,6 +630,10 @@ export class Verifier {
       // What the sweep before this one already added up: the overlap is read twice on purpose.
       use = use.filter((f) => !(f.time <= held.hi && this.store.fillSeen(builder, address, engine, f.key)));
 
+      // All the wallet traded, fills newer than any sweep read before (a page of this sweep never repeats one).
+      const tradedByDay = new Map<number, number>();
+      for (const f of use) if (f.time > held.hi && f.notionalMicro > 0) tradedByDay.set(dayOf(f.time), (tradedByDay.get(dayOf(f.time)) ?? 0) + f.notionalMicro);
+
       const history = this.store.feeHistory(builder, address);
       const defaults = this.defaults(cfg);
       const appKeys = this.store.keysOf(address).size > 0;
@@ -634,6 +659,7 @@ export class Verifier {
           ? { hi, swFrom: 0, swEnd: 0, swTop: 0, swPages: 0, sweptAt: this.now() }
           : { hi: held.hi, swFrom: from, swEnd: nextEnd, swTop: top, swPages: pages, sweptAt: held.sweptAt },
         pruneFillsBefore: done ? hi - OVERLAP_MS : null,
+        tradedByDay,
       });
       if (!ok) {
         this.jobs.delete(address);
@@ -788,7 +814,10 @@ export class Verifier {
     let owed = siteOwed;
     if (row.clOrdID !== null && ENGINE_ORDER_ID.test(row.clOrdID)) {
       const v = this.store.windowMicro(builder, w.address, dayOf(facts.createdAt) - (COPY_LADDER_DAYS - 1));
-      owed = Math.min(siteOwed, copyLadderFee((v.perps + v.spot) / 1e6));
+      const usd = (v.perps + v.spot) / 1e6;
+      // An engine order is a copy's or an algo's - a bot's too (all 'va-'): the lower of the two ladders, and of what
+      // VIP or a fee program allowed when it was placed (owner 2026-11-08). Lenient, never stricter.
+      owed = Math.min(siteOwed, copyLadderFee(usd), botLadderFee(usd), this.o.engineFloor?.(w.address, facts.createdAt) ?? Infinity);
     }
     const keys = this.store.keysOf(w.address);
     const verdict = judgeOrder(row, facts, { builderId: builder, owed, appKeys: new Set(keys.keys()), since: this.store.since() });

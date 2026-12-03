@@ -1,0 +1,136 @@
+/* Landing version 2 (V2.tsx): "Swim with the whales". Deep ink lit from above, glass cards, the green point as the one
+   accent, VIP in gold. Everything scoped under .v2. Loops pause under [data-off] and for reduced motion. */
+
+.v2 {
+  --ink: #050506;
+  --ink-2: #0d0d0f;
+  --glass: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.025));
+  --line: rgba(255, 255, 255, 0.08);
+  --line-2: rgba(255, 255, 255, 0.15);
+  --fg: #f4f4f2;
+  --fg-2: rgba(244, 244, 242, 0.66);
+  --fg-3: rgba(244, 244, 242, 0.4);
+  --signal: #00b481;
+  --signal-hi: #4ce8b5;
+  --vip: #e3b65a;
+  --vip-hi: #f3d48f;
+  --display: 'Space Grotesk', 'Space Grotesk Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --num: 'Asap', 'Asap Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  position: relative;
+  min-height: 100vh;
+  background: var(--ink);
+  color: var(--fg);
+  font-family: 'IBM Plex Sans', 'IBM Plex Sans Fallback', system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.55;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+html:has(.v2), body:has(.v2) { background: #050506; }
+.v2 *, .v2 *::before, .v2 *::after { box-sizing: border-box; }
+.v2 a { color: inherit; text-decoration: none; }
+.v2 p { margin: 0; }
+.v2 h1, .v2 h2 { margin: 0; }
+.v2 ul, .v2 ol { margin: 0; padding: 0; list-style: none; }
+.v2-wrap { max-width: 1180px; margin: 0 auto; padding: 0 32px; }
+
+/* ---------------------------------------------------------------- the sky */
+
+/* ------------------------------------------------------------------ type */
+.v2-h2 { font-family: var(--display); font-weight: 600; letter-spacing: -0.035em; }
+.v2-h2 {
+  font-size: clamp(32px, 4.4vw, 56px); line-height: 1.04;
+  background: linear-gradient(180deg, #fff 30%, rgba(255, 255, 255, 0.55));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.v2-h2, .v2-sub { text-wrap: balance; }
+.v2-faq .v2-h2 { font-size: clamp(32px, 3.6vw, 48px); }
+.v2-h2.is-xl { font-size: clamp(38px, 6vw, 76px); }
+.v2-sub { color: var(--fg-2); font-size: 17px; max-width: 620px; margin-top: 18px !important; }
+.v2-sub a { color: var(--fg); border-bottom: 1px solid var(--line-2); }
+.v2-kicker {
+  display: inline-flex; align-items: center; gap: 8px; margin-bottom: 18px;
+  font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--fg-3);
+}
+
+/* ---------------------------------------------------------------- reveal */
+.v2-rv { opacity: 0; transform: translateY(28px); filter: blur(8px); transition: opacity 1s var(--ease) var(--d, 0ms), transform 1s var(--ease) var(--d, 0ms), filter 1s var(--ease) var(--d, 0ms); }
+.v2-rv.is-in { opacity: 1; transform: none; filter: none; }
+
+/* --------------------------------------------------------------- buttons */
+
+/* ------------------------------------------------------------------- nav */
+
+/* ------------------------------------------------------------------ hero */
+
+/* ---------------------------------------------------- pinned setup scene */
+
+/* -------------------------------------------------------------- sections */
+.v2-sec { padding: 140px 0; }
+.v2-head { text-align: center; display: flex; flex-direction: column; align-items: center; margin-bottom: 56px; }
+.v2-head .v2-sub { margin-inline: auto; }
+.v2-head.is-left { text-align: left; align-items: flex-start; }
+.v2-head.is-left .v2-sub { margin-inline: 0; }
+.v2-glass {
+  position: relative; border-radius: 32px; border: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(22, 22, 24, 0.82), rgba(10, 10, 11, 0.86));
+  backdrop-filter: blur(14px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 50px 120px -50px #000;
+}
+.v2-glass::before {
+  content: ''; position: absolute; left: 50%; top: -1px; width: 50%; height: 1px; transform: translateX(-50%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+}
+
+/* --------------------------------------------------------- money sankey */
+
+/* ------------------------------------------------------------ live proof */
+
+/* ------------------------------------------------------------------ fees */
+
+/* ------------------------------------------------------------------- FAQ */
+.v2-faq { display: grid; grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); gap: 56px; align-items: start; }
+.v2-faq .v2-head { position: sticky; top: 110px; margin-bottom: 0; }
+.v2-faq__list { display: grid; gap: 10px; }
+.v2-qa { border-radius: 20px; background: linear-gradient(180deg, rgba(24, 24, 26, 0.88), rgba(12, 12, 13, 0.9)); border: 1px solid var(--line); transition: background 0.3s, border-color 0.3s; }
+.v2-qa.is-open { background: linear-gradient(180deg, rgba(34, 34, 37, 0.92), rgba(16, 16, 18, 0.92)); border-color: var(--line-2); }
+.v2-qa button {
+  all: unset; box-sizing: border-box; cursor: pointer; width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  padding: 20px 22px; font-size: 16.5px; font-weight: 500; color: var(--fg);
+}
+.v2-qa button:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; border-radius: 20px; }
+.v2-qa button i { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 10px; border: 1px solid var(--line-2); transition: transform 0.4s var(--ease), background 0.3s, color 0.3s; }
+.v2-qa button i svg { transition: transform 0.4s var(--ease); }
+.v2-qa.is-open button i { background: #fff; color: #0a0a0a; }
+.v2-qa.is-open button i svg { transform: rotate(45deg); }
+.v2-qa__a { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.45s var(--ease); }
+.v2-qa.is-open .v2-qa__a { grid-template-rows: 1fr; }
+.v2-qa__a > div { overflow: hidden; }
+.v2-qa__a p { padding: 0 22px 22px; color: var(--fg-2); font-size: 15px; max-width: 620px; }
+
+/* ----------------------------------------------------------------- final */
+
+/* ---------------------------------------------------------------- footer */
+
+/* ----------------------------------------------------------------- tablet */
+@media (max-width: 1020px) {
+  .v2-faq { grid-template-columns: 1fr; gap: 28px; }
+  .v2-faq .v2-head { position: static; }
+}
+
+/* ------------------------------------------------------------------ phone */
+@media (max-width: 640px) {
+  .v2-wrap { padding: 0 16px; }
+  .v2-sec { padding: 96px 0; }
+  .v2-head { margin-bottom: 36px; }
+  .v2-sub { font-size: 16px; }
+  .v2-qa button { padding: 18px; font-size: 15.5px; }
+  .v2-qa__a p { padding: 0 18px 18px; }
+}
+
+/* --------------------------------------------------------- reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .v2 *, .v2 *::before, .v2 *::after { animation: none !important; transition: none !important; }
+  .v2-rv { opacity: 1; transform: none; filter: none; }
+}

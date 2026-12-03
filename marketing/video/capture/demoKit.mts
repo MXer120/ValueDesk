@@ -12,7 +12,6 @@ import { join } from 'node:path';
 import { chromium, type BrowserContext, type CDPSession, type Locator, type Page, type Route } from 'playwright-core';
 import { createTestWallet } from '../../../apps/web/e2e/ui/wallet';
 import { enableTrading } from '../../../apps/web/e2e/ui/trade';
-import { fakeSodexAccount } from '../../../apps/web/e2e/ui/sodexFake';
 import { acceptWelcome, connectWallet, dismissOnboarding, dismissSetup } from '../../../apps/web/e2e/ui/harness';
 
 export const DEPS = join(homedir(), 'vd-video-deps');
@@ -23,7 +22,7 @@ export const WEB = process.env.VD_WEB || 'http://localhost:5181';
 const LIVE = 'https://www.valuedesk.so';
 export let VIEW = { width: 1920, height: 1080 };
 /** A laptop's 16:10 screen, for the takes shown on the 3D laptop. */
-export const setView = (height: number) => { VIEW = { width: 1920, height }; };
+export const setView = (height: number, width = 1920) => { VIEW = { width, height }; };
 const DSF = 2;
 const FPS = 60;
 
@@ -134,14 +133,14 @@ export async function settled(page: Page, quiet = 3500, max = 90_000): Promise<v
 export type Demo = { page: Page; cdp: CDPSession; ctx: BrowserContext; close: () => Promise<void> };
 
 /** A desk: connected and trading enabled by default. Heavy pages (no wallet needed) can skip it. */
-export async function openDemo(path = '/trade', o: { trading?: boolean | 'slow'; storage?: Record<string, string>; before?: (ctx: BrowserContext) => Promise<void> } = {}): Promise<Demo> {
+export async function openDemo(path = '/trade', o: { trading?: boolean; storage?: Record<string, string>; before?: (ctx: BrowserContext) => Promise<void> } = {}): Promise<Demo> {
   const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ['--use-angle=d3d11', '--enable-gpu-rasterization', '--ignore-gpu-blocklist', '--disable-frame-rate-limit'] });
   const ctx = await browser.newContext({ viewport: VIEW, deviceScaleFactor: DSF, locale: 'en-US', timezoneId: 'UTC', colorScheme: 'dark', serviceWorkers: 'block' });
   ctx.setDefaultTimeout(20_000);
   await ctx.addInitScript({ content: 'globalThis.__name = globalThis.__name || ((f) => f);' });
   await ctx.routeWebSocket((u) => u.pathname === '/' && u.searchParams.has('token'), (ws) => { ws.send(JSON.stringify({ type: 'connected' })); ws.onMessage(() => {}); });
   const wallet = createTestWallet();
-  await wallet.install(ctx);
+  if (!o.before) await wallet.install(ctx);
   await ctx.addInitScript((s: Record<string, string>) => { for (const [k, v] of Object.entries(s)) if (localStorage.getItem(k) === null) localStorage.setItem(k, v); }, {
     'vs.numberFormat': 'comma-dot', 'vs.setup.done': '1', 'vd.consent.analytics.v1': JSON.stringify({ allowed: false, at: 1 }), ...o.storage,
   });
@@ -156,53 +155,11 @@ export async function openDemo(path = '/trade', o: { trading?: boolean | 'slow';
   await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 2_000_000, uploadThroughput: 1_000_000 });
   await page.goto(WEB + path, { waitUntil: 'domcontentloaded', timeout: 90_000 });
   await acceptWelcome(page);
-  if (o.trading === 'slow') await slowEnable(page, ctx, wallet.address).catch(async (e) => { await page.screenshot({ path: join(OUT, 'slow-enable-fail.png') }); throw e; });
-  else if (o.trading !== false) await enableTrading({ page, ctx, wallet }, DEMO as never);
+  if (o.trading !== false) await enableTrading({ page, ctx, wallet }, DEMO as never);
   await page.addStyleTag({ content: '[class*="devp"]{display:none!important} ::selection{background:transparent!important}' });
-  return { page, cdp, ctx, wallet, close: () => browser.close() } as Demo;
+  return { page, cdp, ctx, close: () => browser.close() };
 }
 export { connectWallet, dismissOnboarding, dismissSetup };
-
-/**
- * enableTrading with the waits the current desk needs (2026-11-27: the e2e helper's 20-30 s waits run out on
- * localhost 5180, where the wallet connects after ~10-25 s): connect from the Tools rail, sign the terms, approve.
- */
-async function slowEnable(page: Page, ctx: BrowserContext, address: string) {
-  const step = (n: string) => console.log('enable:', n);
-  await fakeSodexAccount(ctx, address, DEMO as never);
-  const rail = page.getByRole('complementary', { name: 'Tools' });
-  await rail.getByRole('button', { name: 'Connect wallet' }).click({ timeout: 60_000 });
-  step('rail');
-  const dlg = page.getByRole('dialog', { name: 'Connect' });
-  await dlg.getByRole('button', { name: /MetaMask/ }).first().click({ timeout: 30_000 });
-  await rail.getByRole('button', { name: /^Wallet / }).first().waitFor({ state: 'visible', timeout: 90_000 });
-  step('connected');
-  await dismissOnboarding(page, 8_000).catch(() => {});
-  await dismissSetup(page, 8_000).catch(() => {});
-  const ref = page.getByRole('button', { name: 'Not now', exact: true });
-  for (let i = 0; i < 30 && !(await ref.isVisible().catch(() => false)); i++) await page.waitForTimeout(500);
-  if (await ref.isVisible().catch(() => false)) await ref.click();
-  const btn = page.getByRole('group', { name: 'Order entry' }).getByRole('button', { name: 'Enable trading', exact: true });
-  for (let i = 0; ; i++) {
-    const nn = page.getByText('Not now', { exact: true });
-    if (await nn.first().isVisible().catch(() => false)) { await nn.first().click().catch(() => {}); await page.waitForTimeout(600); }
-    if (await btn.first().click({ timeout: 2_000 }).then(() => true, () => false)) break;
-    if (i > 60) throw new Error('Enable trading never clickable');
-  }
-  step('enable pressed');
-  const site = page.getByRole('dialog', { name: 'Sign the terms to continue' });
-  const fee = page.getByRole('dialog', { name: 'Builder fee' });
-  for (let i = 0; i < 120 && !(await site.isVisible()) && !(await fee.isVisible()); i++) await page.waitForTimeout(500);
-  if (await site.isVisible()) {
-    await site.getByRole('checkbox', { name: /^I confirm that/ }).check();
-    await site.getByRole('button', { name: 'Only necessary', exact: true }).click();
-  }
-  step('fee');
-  await fee.getByRole('button', { name: 'Approve', exact: true }).click({ timeout: 60_000 });
-  await page.getByRole('group', { name: 'Order entry' }).getByRole('button', { name: /^(Long|Short|Buy|Sell)$/ }).first().waitFor({ timeout: 90_000 });
-  step('enabled');
-  for (const n of ['Not now', 'Dismiss', 'Close']) { const b = page.getByRole('button', { name: n, exact: true }); if (await b.first().isVisible().catch(() => false)) await b.first().click().catch(() => {}); }
-}
 
 let SLOW = 1;
 /** Every painted frame while `act` runs, into one constant-rate file; `slow`: see launch.mjs. */

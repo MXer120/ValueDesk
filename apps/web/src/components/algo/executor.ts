@@ -55,6 +55,9 @@ export function blockedState(place: Place, where: { ready: boolean; why: string 
   if (where.ready || !where.why || place === 'browser') return null;
   const why = where.why;
   if (/connect your wallet/i.test(why)) return null;
+  // Real algos switched off (liveAlgos.ts / the executor's paper-only refusal): no executor is at fault and none
+  // elsewhere would take it either - said as it is, never "not set up" (owner 2026-11-29).
+  if (/real algo orders are off/i.test(why)) return { short: 'Real algos off', message: why };
   const name = place === 'hosted' ? 'ValueDesk executor' : 'Self-hosted copier';
   const short = /not reachable/i.test(why)
     ? `${name} unreachable`

@@ -19,7 +19,7 @@
  */
 import { decimalInput } from '../numberInput';
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { COPY_FEE_MAX, COPY_FEE_WINDOW_DAYS, EEA_MAX_LEVERAGE, copyFeeFor, feePercent, regionPolicy } from '@copy-engine';
+import { COPY_FEE_MAX, COPY_FEE_WINDOW_DAYS, copyFeeFor, feePercent } from '@copy-engine';
 import { subscribeTerms, termsView } from '../../trading/terms';
 import { Modal } from '../Modal';
 import { DlgSwitch } from '../dialogParts';
@@ -28,7 +28,7 @@ import { DASH, fmt, fmtUsd, shortAddr } from '../../format';
 import { notify } from '../../toast';
 import { WalletError } from '../../wallet';
 import { VENUE_LABEL, vsApi, type TraderRow } from '../../vsApi';
-import { CopySetupSteps, STEP_DONE_LABEL, SetupProgress, copyReady, setupSteps } from '../../copy/CopySetupSheet';
+import { CopySetupSteps, STEP_DONE_LABEL, SetupPrimaryButton, SetupProgress, copyReady, setupSteps, type SetupPrimary } from '../../copy/CopySetupSheet';
 import { ModeCards } from '../../copy/ModeCards';
 import { startCopy, supportsCounter, supportsMultiplier } from '../../copy/live';
 import { EquityChart } from './EquityChart';
@@ -71,7 +71,11 @@ export function CopyModal({ c, open, row, onClose, onStarted }: CopyModalProps) 
   useEffect(() => (open ? holdPeeks() : undefined), [open]);
   // Paper copies are not offered here any more (owner 2026-11-07): a setup kept from before starts live.
   useEffect(() => { if (open && c.setup.paper) c.patchSetup({ paper: false }); }, [open, c.setup.paper]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The terms are accepted with the bottom button while the setup asks for them (owner 2026-11-09).
+  const [primary, setPrimary] = useState<SetupPrimary | null>(null);
 
+  // Every hook above this line: one after it would be skipped while no leader is picked, and React
+  // throws #310 ("more hooks than the last render") the moment a leader is set (client error 482ee2ba).
   if (!c.leader) return null;
   const counter = c.setup.direction === 'counter';
   // A counter-trade needs a copier that knows the direction (copy/live.ts supportsCounter).
@@ -135,14 +139,14 @@ export function CopyModal({ c, open, row, onClose, onStarted }: CopyModalProps) 
         ) : (
           <>
             <button type="button" className="fx-cta fx-cta--ghost" onClick={() => setStep(1)}>Back</button>
-            <button
+            {!ready && primary ? <SetupPrimaryButton ready={false} primary={primary} onDone={() => {}} /> : <button
               type="button"
               className={`fx-cta cpy-mstart cpy-mstart--${counter ? 'counter' : 'copy'}`}
               disabled={!ready || !c.copySettings || starting}
               onClick={start}
             >
               {starting ? 'Starting…' : startLabel(c.setup.paper, counter)}
-            </button>
+            </button>}
           </>
         )}
       </span>
@@ -153,7 +157,7 @@ export function CopyModal({ c, open, row, onClose, onStarted }: CopyModalProps) 
     <Modal open={open} title={title} onClose={onClose} size="lg" className="fx cpy-modal cpy-modal--v2" footer={footer} onBack={step === 2 ? () => setStep(1) : undefined}>
       <div key={step} className={`cpy-stepview cpy-stepview--${dir.current}`}>
         {/* Said only once the executor has answered: before that, its features are not known. */}
-        {step === 1 ? <RulesStep c={c} row={row} errs={errs} /> : <RunStep c={c} multBlocked={multBlocked && c.runOn !== 'browser' && !!c.live[c.runOn].info} />}
+        {step === 1 ? <RulesStep c={c} row={row} errs={errs} /> : <RunStep c={c} multBlocked={multBlocked && c.runOn !== 'browser' && !!c.live[c.runOn].info} onPrimary={setPrimary} />}
       </div>
       {error && <p className="fx-note fx-note--err" role="alert">{error}</p>}
     </Modal>
@@ -175,7 +179,6 @@ function RulesStep({ c, row, errs }: { c: CopyContext; row: TraderRow | null; er
   const set = (k: SetupField) => (v: string) => c.patchSetup({ [k]: v } as Partial<SetupState>);
   const e = c.parsed.errors;
   const example = workedExample(c.parsed, c.profile.data ?? null, (sym) => coinOf(c.venue, sym));
-  const eea = regionPolicy(c.live.terms?.country ?? null, c.live.viewerCountry).maxLeverage === EEA_MAX_LEVERAGE;
   const counter = c.setup.direction === 'counter';
   // Which of their positions and recent coins a copy cannot follow on SoDEX, before it starts (owner, 2026-10-29).
   const copyVenue = c.venue === 'sodex' || c.venue === 'hyperliquid' ? c.venue : null;
@@ -256,8 +259,8 @@ function RulesStep({ c, row, errs }: { c: CopyContext; row: TraderRow | null; er
           <Rule title="Multiplier" hint="Copies a multiple of the trader's positions. 1× mirrors them. Your caps below still apply.">
             <SlideField value={c.setup.multiplier} min={MULTIPLIER_MIN} max={5} step={0.1} unit="×" onChange={set('multiplier')} error={e.multiplier} label="Multiplier" />
           </Rule>
-          <Rule title="Max leverage" hint={eea ? `Caps every copied position. In the EU and EEA copies are capped at ${EEA_MAX_LEVERAGE}x.` : 'Caps every copied position, even when the trader uses more.'}>
-            <SlideField value={c.setup.maxLeverage} min={1} max={eea ? EEA_MAX_LEVERAGE : LEV_MAX} step={1} unit="×" onChange={set('maxLeverage')} error={e.maxLeverage} label="Max leverage" />
+          <Rule title="Max leverage" hint="Caps every copied position, even when the trader uses more.">
+            <SlideField value={c.setup.maxLeverage} min={1} max={LEV_MAX} step={1} unit="×" onChange={set('maxLeverage')} error={e.maxLeverage} label="Max leverage" />
           </Rule>
           <Rule title="Max position" hint="The largest a single copied position may get, in dollars.">
             <Num id={`${uid}-maxpos`} value={c.setup.maxPosition} onChange={set('maxPosition')} unit="USDC" error={e.maxPosition} label="Max position" />
@@ -268,7 +271,7 @@ function RulesStep({ c, row, errs }: { c: CopyContext; row: TraderRow | null; er
           <Rule
             title="Only new positions"
             hint={c.setup.onlyNew
-              ? 'Copies only positions the trader opens after you start. What they hold now is left alone until they close it.'
+              ? 'What the trader holds now is not joined. New positions are copied in full; when they add to one they already held, only the added part is copied.'
               : 'Off: the positions the trader holds now are joined at the start too, at the current price.'}
           >
             <Switch checked={c.setup.onlyNew} onChange={(v) => c.patchSetup({ onlyNew: v })} label="Only copy newly opened positions" on="Only new" off="Off" />
@@ -453,7 +456,7 @@ function SlideField({ value, min, max, step, unit, onChange, error, label }: {
 
 /* ============================================================ step 2 ====== */
 
-function RunStep({ c, multBlocked }: { c: CopyContext; multBlocked: boolean }) {
+function RunStep({ c, multBlocked, onPrimary }: { c: CopyContext; multBlocked: boolean; onPrimary: (p: SetupPrimary | null) => void }) {
   const uid = useId().replace(/:/g, '');
   const wallet = c.wallet;
   /* The wallet's SoDEX account value: a number, 'none' (no SoDEX account yet), 'error', or null while it loads. */
@@ -547,7 +550,7 @@ function RunStep({ c, multBlocked }: { c: CopyContext; multBlocked: boolean }) {
           <p className="fx-note">The copy sizes its positions against this amount. It stays in your SoDEX account: nothing is moved.</p>
         </div>
 
-        <Needs c={c} />
+        <Needs c={c} onPrimary={onPrimary} />
 
         <p className="fx-note">
           You choose the trader and every rule; ValueDesk never holds your funds. Not investment advice: past results do not predict future
@@ -562,7 +565,7 @@ function RunStep({ c, multBlocked }: { c: CopyContext; multBlocked: boolean }) {
  * that once dont show it"): the steps done before (terms, sign-in, key, fee approval) are
  * a line of pills; with everything done, the pills and "Ready" are all there is.
  */
-function Needs({ c }: { c: CopyContext }) {
+function Needs({ c, onPrimary }: { c: CopyContext; onPrimary: (p: SetupPrimary | null) => void }) {
   const steps = setupSteps(c.live, c.runOn, c.setup.paper);
   const done = steps.filter((x) => x.done);
   const left = steps.length - done.length;
@@ -585,7 +588,7 @@ function Needs({ c }: { c: CopyContext }) {
       {left > 0 && (
         <>
           <SetupProgress live={c.live} mode={c.runOn} paper={c.setup.paper} />
-          <CopySetupSteps mode={c.runOn} live={c.live} paper={c.setup.paper} hideDone guided />
+          <CopySetupSteps mode={c.runOn} live={c.live} paper={c.setup.paper} hideDone onPrimary={onPrimary} />
         </>
       )}
     </section>

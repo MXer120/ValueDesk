@@ -67,13 +67,13 @@ export interface AlgoMarket {
    * (replaces the previous sets). `owners` most important first: when there
    * are more than the socket may follow, the first ones get the socket.
    */
-  watch(symbols: readonly string[], owners: readonly string[]): void;
+  watch(symbols: readonly string[], owners: readonly string[], spotOwners?: readonly string[]): void;
   /**
    * Whether this wallet's order updates arrive on the socket now. false: the
    * runtime reads its orders by REST instead (AlgoRuntime.pollOrders). Absent
    * (a test's fake): every wallet is followed.
    */
-  followsOrders?(owner: string): boolean;
+  followsOrders?(owner: string, spot?: boolean): boolean;
   quote(symbol: string): Quote | null;
   last(symbol: string): { price: number; at: number } | null;
   mark(symbol: string): MarkInfo | null;
@@ -86,10 +86,22 @@ export interface AlgoMarket {
   onPrint(cb: (p: Print) => void): void;
   onOrder(cb: (u: OrderUpdate) => void): void;
   onState(cb: (up: boolean) => void): void;
+  /** A market's best bid or ask changed (owner 2026-11-09: bots act on every update). Absent: a test's fake. */
+  onQuote?(cb: (symbol: string) => void): void;
 }
 
 /** A quote older than this is not a price. */
 export const QUOTE_MAX_AGE_MS = 15_000;
+/**
+ * ...and for a bot, this (audit 2026-11-08): a bot rests quotes at the touch, and a touch 15 s old is where takers
+ * fill them after the price has gone. The feed keeps quotes fresh on still markets (refreshQuotes), so a bot holds
+ * only when SoDEX's prices really stop coming.
+ */
+export const BOT_QUOTE_MAX_AGE_MS = 3_000;
+/** A watched market's quote older than this is read by REST (refreshQuotes)... */
+const QUOTE_REFRESH_AGE_MS = 1_000;
+/** ...at most this often for all of them (one read of every market's best prices, weight 2). */
+const QUOTE_REFRESH_EVERY_MS = 1_500;
 const HISTORY_MS = 60 * 60_000;
 
 interface Sample {
@@ -106,6 +118,13 @@ const toNum = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
+/**
+ * A market's key here: a perps name upper-cased ('BTC-USD'), a spot name as SoDEX writes it ('vBTC_vUSDC': SoDEX's spot
+ * socket and REST answer it so, and refuse it upper-cased).
+ */
+export const feedKey = (s: string): string => (s.includes('_') ? s : s.toUpperCase());
+const isSpotKey = (s: string): boolean => s.includes('_');
+
 const rows = (d: unknown): Array<Record<string, unknown>> =>
   Array.isArray(d) ? (d as Array<Record<string, unknown>>) : d && typeof d === 'object' ? [d as Record<string, unknown>] : [];
 
@@ -117,6 +136,19 @@ export interface AlgoFeedOptions {
   wsOrigin?: string;
   /** Wallets one socket (one IP) may follow on account channels (default ACCOUNT_USERS_PER_IP). */
   maxAccountUsers?: number;
+  /**
+   * More sockets for account channels only, each leaving from its own address (owner 2026-11-09: "our bots always need
+   * to be connected via ws. Always."): SoDEX's limit is per IP, so each one follows another maxAccountUsers wallets.
+   */
+  accountFactories?: WebSocketFactory[];
+  /**
+   * SoDEX's best prices of every market by REST (GET /api/v1/perps/markets/bookTickers). The socket's bookTicker
+   * may stay silent while a market does not move: a watched quote that ages is read here (refreshQuotes), so a still
+   * market keeps a fresh price. Absent: socket only.
+   */
+  bookTickers?: () => Promise<unknown>;
+  /** The same for spot markets (GET /api/v1/spot/markets/bookTickers: symbol, bidPx, bidSz, askPx, askSz). */
+  spotBookTickers?: () => Promise<unknown>;
 }
 
 /**
@@ -129,6 +161,15 @@ export const ACCOUNT_USERS_PER_IP = 10;
 
 export class AlgoFeed implements AlgoMarket {
   private socket: LiveSocket;
+  /**
+   * SoDEX's spot socket (/ws/spot, read 2026-11-19): bookTicker, trade and accountOrderUpdate for the spot markets and
+   * the wallets of spot bots (the same messages as perps; spot has no allMarkPrice - a spot market's mark is its mid).
+   * Started the first time a spot market or wallet is watched.
+   */
+  private spot: LiveSocket;
+  private spotStarted = false;
+  private spotOwners = new Set<string>();
+  private spotSubscribed = { symbols: new Set<string>(), owners: new Set<string>() };
   private symbols = new Set<string>();
   /** The wallets the socket follows: at most maxAccountUsers, most important first. */
   private owners = new Set<string>();
@@ -144,6 +185,10 @@ export class AlgoFeed implements AlgoMarket {
   private orderCbs: Array<(u: OrderUpdate) => void> = [];
   private stateCbs: Array<(up: boolean) => void> = [];
   private sampler: unknown = null;
+  /** The extra account sockets (accountFactories): each follows its own wallets, account channels only. */
+  private extras: Array<{ socket: LiveSocket; owners: Set<string>; subscribed: Set<string> }> = [];
+  private refreshing = false;
+  private refreshedAt = 0;
 
   constructor(private readonly o: AlgoFeedOptions) {
     const origin = o.wsOrigin ?? GATEWAY_WS_ORIGIN[o.network];
@@ -159,15 +204,56 @@ export class AlgoFeed implements AlgoMarket {
         for (const cb of this.stateCbs) cb(up);
       },
     });
+    this.spot = new LiveSocket({
+      url: `${origin}/ws/spot`,
+      factory: o.factory,
+      ping: '{"op":"ping"}',
+      name: 'sodex-algo-spot',
+      log: o.log,
+      subscribe: (send, fresh) => this.subscribeSpot(send, fresh),
+      onMessage: (m) => this.handle(m),
+    });
+    for (const [k, factory] of (o.accountFactories ?? []).entries()) {
+      const x = { socket: null as unknown as LiveSocket, owners: new Set<string>(), subscribed: new Set<string>() };
+      x.socket = new LiveSocket({
+        url: `${origin}/ws/perps`,
+        factory,
+        ping: '{"op":"ping"}',
+        name: `sodex-account-${k + 1}`,
+        log: o.log,
+        subscribe: (send, fresh) => {
+          if (fresh) x.subscribed = new Set();
+          let id = 9_000;
+          for (const w of [...x.subscribed]) if (!x.owners.has(w)) { send({ op: 'unsubscribe', id: id++, params: { channel: 'accountOrderUpdate', user: w } }); x.subscribed.delete(w); }
+          for (const w of x.owners) if (!x.subscribed.has(w)) { send({ op: 'subscribe', id: id++, params: { channel: 'accountOrderUpdate', user: w } }); x.subscribed.add(w); }
+        },
+        onMessage: (m) => this.handle(m),
+      });
+      this.extras.push(x);
+    }
+  }
+
+  /** Wallets the sockets can follow at once (every socket's places). */
+  get accountCapacity(): number {
+    return Math.max(0, this.o.maxAccountUsers ?? ACCOUNT_USERS_PER_IP) * (1 + this.extras.length);
   }
 
   start(): void {
     this.socket.start();
-    this.sampler ??= timers.every(1_000, () => this.sample());
+    if (this.spotStarted) this.spot.start();
+    for (const x of this.extras) x.socket.start();
+    this.sampler ??= timers.every(500, () => {
+      const now = Date.now();
+      if (now - this.sampledAt >= 1_000) this.sample(now);
+      void this.refreshQuotes(now);
+    });
   }
 
   stop(): void {
     this.socket.stop();
+    this.spot.stop();
+    this.spotStarted = false;
+    for (const x of this.extras) x.socket.stop();
     timers.cancel(this.sampler);
     this.sampler = null;
   }
@@ -176,21 +262,39 @@ export class AlgoFeed implements AlgoMarket {
     return this.socket.up;
   }
 
-  watch(symbols: readonly string[], owners: readonly string[]): void {
-    const s = new Set(symbols.map((x) => x.toUpperCase()));
+  watch(symbols: readonly string[], owners: readonly string[], spotOwners: readonly string[] = []): void {
+    const s = new Set(symbols.map(feedKey));
     const want = [...new Set(owners.map((x) => x.toLowerCase()))];
     // Who keeps the socket: a wallet it follows already stays (no churn), the free places go in order of importance.
     const cap = Math.max(0, this.o.maxAccountUsers ?? ACCOUNT_USERS_PER_IP);
     const w = new Set(want.filter((x) => this.owners.has(x)).slice(0, cap));
     for (const x of want) if (w.size < cap) w.add(x);
-    const changed = [...s].some((x) => !this.subscribed.symbols.has(x)) || [...w].some((x) => !this.subscribed.owners.has(x)) || [...this.subscribed.owners].some((x) => !w.has(x));
+    const changed = [...s].some((x) => !isSpotKey(x) && !this.subscribed.symbols.has(x)) || [...w].some((x) => !this.subscribed.owners.has(x)) || [...this.subscribed.owners].some((x) => !w.has(x));
     this.symbols = s;
     this.owners = w;
+    this.watchSpot([...s].filter(isSpotKey), spotOwners);
     if (changed) this.socket.resubscribe();
+    // The rest on the extra sockets, in order: each keeps the wallets it follows, the free places go in order.
+    const rest = want.filter((x) => !w.has(x));
+    const left = new Set(rest);
+    for (const x of this.extras) {
+      const keep = [...x.owners].filter((o) => left.has(o)).slice(0, cap);
+      const next = new Set(keep);
+      for (const o of keep) left.delete(o);
+      x.owners = next;
+    }
+    for (const x of this.extras) for (const o of [...left]) if (x.owners.size < cap) { x.owners.add(o); left.delete(o); }
+    for (const x of this.extras) {
+      const diff = [...x.owners].some((o) => !x.subscribed.has(o)) || [...x.subscribed].some((o) => !x.owners.has(o));
+      if (diff) x.socket.resubscribe();
+    }
   }
 
-  followsOrders(owner: string): boolean {
-    return this.socket.up && this.subscribed.owners.has(owner.toLowerCase());
+  followsOrders(owner: string, spot = false): boolean {
+    const o = owner.toLowerCase();
+    if (spot) return this.spot.up && this.spotSubscribed.owners.has(o);
+    if (this.socket.up && this.subscribed.owners.has(o)) return true;
+    return this.extras.some((x) => x.socket.up && x.subscribed.has(o));
   }
 
   private subscribeAll(send: (m: unknown) => void, fresh: boolean): void {
@@ -202,7 +306,7 @@ export class AlgoFeed implements AlgoMarket {
       send({ op: 'subscribe', id: id++, params: { channel: 'allMarkPrice' } });
       this.subscribed.marks = true;
     }
-    const add = [...this.symbols].filter((s) => !this.subscribed.symbols.has(s));
+    const add = [...this.symbols].filter((s) => !isSpotKey(s) && !this.subscribed.symbols.has(s));
     for (let i = 0; i < add.length; i += 40) {
       const chunk = add.slice(i, i + 40);
       send({ op: 'subscribe', id: id++, params: { channel: 'bookTicker', symbols: chunk } });
@@ -222,6 +326,45 @@ export class AlgoFeed implements AlgoMarket {
     }
   }
 
+  /** The spot markets and the spot bots' wallets to follow on the spot socket (at most maxAccountUsers wallets). */
+  private watchSpot(symbols: readonly string[], owners: readonly string[]): void {
+    const cap = Math.max(0, this.o.maxAccountUsers ?? ACCOUNT_USERS_PER_IP);
+    const want = [...new Set(owners.map((x) => x.toLowerCase()))];
+    const w = new Set(want.filter((x) => this.spotOwners.has(x)).slice(0, cap));
+    for (const x of want) if (w.size < cap) w.add(x);
+    const changed = symbols.some((x) => !this.spotSubscribed.symbols.has(x)) || [...w].some((x) => !this.spotSubscribed.owners.has(x)) || [...this.spotSubscribed.owners].some((x) => !w.has(x));
+    this.spotOwners = w;
+    if (!this.spotStarted) {
+      if (!symbols.length && !w.size) return;
+      this.spotStarted = true;
+      this.spot.start();
+      return;
+    }
+    if (changed) this.spot.resubscribe();
+  }
+
+  private subscribeSpot(send: (m: unknown) => void, fresh: boolean): void {
+    if (fresh) this.spotSubscribed = { symbols: new Set(), owners: new Set() };
+    let id = 700;
+    const add = [...this.symbols].filter((s) => isSpotKey(s) && !this.spotSubscribed.symbols.has(s));
+    for (let i = 0; i < add.length; i += 40) {
+      const chunk = add.slice(i, i + 40);
+      send({ op: 'subscribe', id: id++, params: { channel: 'bookTicker', symbols: chunk } });
+      send({ op: 'subscribe', id: id++, params: { channel: 'trade', symbols: chunk } });
+      for (const s of chunk) this.spotSubscribed.symbols.add(s);
+    }
+    for (const w of [...this.spotSubscribed.owners]) {
+      if (this.spotOwners.has(w)) continue;
+      send({ op: 'unsubscribe', id: id++, params: { channel: 'accountOrderUpdate', user: w } });
+      this.spotSubscribed.owners.delete(w);
+    }
+    for (const w of this.spotOwners) {
+      if (this.spotSubscribed.owners.has(w)) continue;
+      send({ op: 'subscribe', id: id++, params: { channel: 'accountOrderUpdate', user: w } });
+      this.spotSubscribed.owners.add(w);
+    }
+  }
+
   private dedupe(id: string): boolean {
     if (this.seen.has(id)) return false;
     this.seen.add(id);
@@ -238,20 +381,22 @@ export class AlgoFeed implements AlgoMarket {
     const now = Date.now();
     if (ch === 'bookTicker') {
       for (const r of rows(msg.data)) {
-        const s = typeof r.s === 'string' ? r.s.toUpperCase() : null;
+        const s = typeof r.s === 'string' ? feedKey(r.s) : null;
         const bid = toNum(r.b);
         const ask = toNum(r.a);
         const bidSz = toNum(r.B);
         const askSz = toNum(r.A);
         if (s && bid !== null && ask !== null && bid > 0 && ask > 0 && ask >= bid) {
+          const prev = this.quotes.get(s);
           this.quotes.set(s, { bid, ask, at: now, ...(bidSz !== null && bidSz >= 0 ? { bidSz } : {}), ...(askSz !== null && askSz >= 0 ? { askSz } : {}) });
+          if (!prev || prev.bid !== bid || prev.ask !== ask) for (const cb of this.quoteCbs) cb(s);
         }
       }
       return;
     }
     if (ch === 'allMarkPrice' || ch === 'markPrice') {
       for (const r of rows(msg.data)) {
-        const s = typeof r.s === 'string' ? r.s.toUpperCase() : null;
+        const s = typeof r.s === 'string' ? feedKey(r.s) : null;
         const p = toNum(r.p);
         if (!s || p === null || !(p > 0)) continue;
         const prev = this.marks.get(s);
@@ -267,7 +412,7 @@ export class AlgoFeed implements AlgoMarket {
     }
     if (ch === 'trade') {
       for (const r of rows(msg.data)) {
-        const s = typeof r.s === 'string' ? r.s.toUpperCase() : null;
+        const s = typeof r.s === 'string' ? feedKey(r.s) : null;
         const price = toNum(r.p);
         const qty = toNum(r.q);
         if (!s || price === null || qty === null || !(price > 0) || !(qty > 0)) continue;
@@ -301,7 +446,7 @@ export class AlgoFeed implements AlgoMarket {
         const u: OrderUpdate = {
           clOrdID: c,
           orderId: r.i === undefined || r.i === null ? null : String(r.i),
-          symbol: typeof r.s === 'string' ? r.s.toUpperCase() : '',
+          symbol: typeof r.s === 'string' ? feedKey(r.s) : '',
           status: String(r.X ?? r.x ?? '').toUpperCase(),
           filledQty: toNum(r.z) ?? 0,
           filledValue: toNum(r.v) ?? 0,
@@ -314,7 +459,47 @@ export class AlgoFeed implements AlgoMarket {
     }
   }
 
+  /**
+   * Watched markets whose quote is older than QUOTE_REFRESH_AGE_MS (a still market the socket says nothing about, or
+   * a subscription that went quiet) read their best prices by REST - at most every QUOTE_REFRESH_EVERY_MS, one read
+   * for all of them. A REST answer never overwrites a socket quote newer than the read.
+   */
+  async refreshQuotes(now = Date.now()): Promise<void> {
+    if ((!this.o.bookTickers && !this.o.spotBookTickers) || this.refreshing || now - this.refreshedAt < QUOTE_REFRESH_EVERY_MS || !this.symbols.size) return;
+    const stale = [...this.symbols].filter((s) => now - (this.quotes.get(s)?.at ?? 0) > QUOTE_REFRESH_AGE_MS);
+    if (!stale.length) return;
+    this.refreshing = true;
+    this.refreshedAt = now;
+    try {
+      const reads: Array<Promise<unknown>> = [];
+      if (this.o.bookTickers && stale.some((s) => !isSpotKey(s))) reads.push(this.o.bookTickers());
+      if (this.o.spotBookTickers && stale.some(isSpotKey)) reads.push(this.o.spotBookTickers());
+      const list: unknown[] = [];
+      for (const data of await Promise.all(reads)) list.push(...(Array.isArray(data) ? data : ((data as { bookTickers?: unknown[] } | null)?.bookTickers ?? [])));
+      const at = Date.now();
+      for (const r of list as Array<Record<string, unknown>>) {
+        const s = typeof r.symbol === 'string' ? feedKey(r.symbol) : typeof r.s === 'string' ? feedKey(r.s) : null;
+        if (!s || !stale.includes(s)) continue;
+        const bid = toNum(r.bidPx ?? r.bidPrice ?? r.b);
+        const ask = toNum(r.askPx ?? r.askPrice ?? r.a);
+        if (bid === null || ask === null || !(bid > 0) || !(ask >= bid)) continue;
+        const prev = this.quotes.get(s);
+        if (prev && prev.at >= now) continue;
+        const bidSz = toNum(r.bidSz ?? r.bidQty ?? r.B);
+        const askSz = toNum(r.askSz ?? r.askQty ?? r.A);
+        this.quotes.set(s, { bid, ask, at, ...(bidSz !== null && bidSz >= 0 ? { bidSz } : {}), ...(askSz !== null && askSz >= 0 ? { askSz } : {}) });
+      }
+    } catch (e) {
+      this.o.log?.warn('algo feed: best prices by REST failed', { error: String(e) });
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private sampledAt = 0;
+
   private sample(now = Date.now()): void {
+    this.sampledAt = now;
     for (const s of this.symbols) {
       const q = this.quote(s);
       const m = this.marks.get(s);
@@ -327,16 +512,21 @@ export class AlgoFeed implements AlgoMarket {
   }
 
   quote(symbol: string): Quote | null {
-    const q = this.quotes.get(symbol.toUpperCase());
+    const q = this.quotes.get(feedKey(symbol));
     return q && Date.now() - q.at <= QUOTE_MAX_AGE_MS ? q : null;
   }
 
   last(symbol: string): { price: number; at: number } | null {
-    return this.lasts.get(symbol.toUpperCase()) ?? null;
+    return this.lasts.get(feedKey(symbol)) ?? null;
   }
 
   mark(symbol: string): MarkInfo | null {
-    const m = this.marks.get(symbol.toUpperCase());
+    const m = this.marks.get(feedKey(symbol));
+    // Spot has no mark price: a spot market's mark is its mid (what its bounds, holding and PnL are valued at).
+    if (!m && isSpotKey(symbol)) {
+      const q = this.quote(symbol);
+      return q ? { mark: (q.bid + q.ask) / 2, index: null, funding: null, oi: null, at: q.at } : null;
+    }
     return m && Date.now() - m.at <= 120_000 ? m : null;
   }
 
@@ -351,7 +541,7 @@ export class AlgoFeed implements AlgoMarket {
   }
 
   private sampleAgo(symbol: string, agoMs: number): Sample | null {
-    const list = this.history.get(symbol.toUpperCase());
+    const list = this.history.get(feedKey(symbol));
     if (!list?.length) return null;
     const want = Date.now() - agoMs;
     if (list[0]!.t > want + 2_000) return null;
@@ -376,7 +566,7 @@ export class AlgoFeed implements AlgoMarket {
   }
 
   volume(symbol: string, windowMs: number): { qty: number; usd: number } {
-    const list = this.tape.get(symbol.toUpperCase());
+    const list = this.tape.get(feedKey(symbol));
     if (!list) return { qty: 0, usd: 0 };
     const from = Date.now() - windowMs;
     let qty = 0;
@@ -386,6 +576,11 @@ export class AlgoFeed implements AlgoMarket {
       usd += list[i]!.usd;
     }
     return { qty, usd };
+  }
+
+  private quoteCbs: Array<(symbol: string) => void> = [];
+  onQuote(cb: (symbol: string) => void): void {
+    this.quoteCbs.push(cb);
   }
 
   onPrint(cb: (p: Print) => void): void {

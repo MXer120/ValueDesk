@@ -1,0 +1,167 @@
+/* Landing version 4, "Heat" (V4.tsx): ink ground, the heat ramp through ribbed glass as the one big colour field,
+   signal green as the one UI accent, VIP in gold (vip.css). No one-side accent edges anywhere. Scoped to .v4. */
+
+.v4 {
+  --ink: #0b0b0b;
+  --ink-2: #111013;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-2: rgba(255, 255, 255, 0.15);
+  --fg: #f4f4f2;
+  --fg-2: rgba(244, 244, 242, 0.66);
+  --fg-3: rgba(244, 244, 242, 0.42);
+  --signal: #00b481;
+  --signal-hi: #4fe3b3;
+  --indigo: #440154;
+  --blue: #3b528b;
+  --display: 'Space Grotesk', 'Space Grotesk Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --text: 'IBM Plex Sans', 'IBM Plex Sans Fallback', system-ui, sans-serif;
+  --num: 'Asap', 'Asap Fallback', 'IBM Plex Sans', system-ui, sans-serif;
+  --tf-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --tf-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --tf-brand: var(--signal);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --r: 22px;
+  position: relative;
+  min-height: 100vh;
+  background: var(--ink);
+  color: var(--fg);
+  font-family: var(--text);
+  font-size: 15px;
+  line-height: 1.55;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+html:has(.v4), body:has(.v4) { background: #0b0b0b; }
+.v4 *, .v4 *::before, .v4 *::after { box-sizing: border-box; }
+.v4 a { color: inherit; text-decoration: none; }
+.v4 p, .v4 h1, .v4 h2, .v4 h3, .v4 ul, .v4 ol { margin: 0; }
+.v4 ul, .v4 ol { padding: 0; list-style: none; }
+.v4-dim { color: var(--fg-3); }
+.v4-dim2 { color: var(--fg-2); }
+.v4-pos { color: var(--signal-hi); }
+.v4-num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+
+/* ----------------------------------------------------------------- motion */
+
+/* ------------------------------------------------------------------- type */
+.v4-vip { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.06em; font-family: var(--text); }
+
+/* ---------------------------------------------------------------- buttons */
+.v4-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 48px; padding: 0 24px; border-radius: 999px; font-size: 15px; font-weight: 500; white-space: nowrap; border: 1px solid transparent; cursor: pointer; transition: transform 0.25s var(--ease), box-shadow 0.25s, background 0.25s, border-color 0.25s; }
+.v4-btn.is-sm { height: 38px; padding: 0 16px; font-size: 13.5px; }
+.v4-btn.is-block { width: 100%; }
+.v4-btn.is-light { background: linear-gradient(180deg, #fff, #dcdcd8); color: #0a0a0a; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.6) inset, 0 12px 34px -12px rgba(190, 180, 255, 0.55); }
+.v4-btn.is-light:hover { transform: translateY(-1px); box-shadow: 0 0 0 1px #fff inset, 0 16px 44px -12px rgba(190, 180, 255, 0.8); }
+.v4-btn.is-glass { background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.03)); border-color: var(--line-2); color: var(--fg); backdrop-filter: blur(10px); }
+.v4-btn.is-glass:hover { border-color: rgba(255, 255, 255, 0.32); transform: translateY(-1px); }
+.v4-btn:focus-visible, .v4 a:focus-visible, .v4 button:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; }
+.v4-arrow { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.25s var(--ease); }
+.v4-btn:hover .v4-arrow, .v4-tr:hover .v4-arrow { transform: translateX(3px); }
+
+/* -------------------------------------------------------------------- nav */
+
+/* ------------------------------------------------------------------- hero */
+
+/* ticker */
+
+/* --------------------------------------------------------------- sections */
+
+/* ------------------------------------------------------------- calculator */
+.v4-calc { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); gap: 14px; }
+.v4-calc__in, .v4-calc__out { border-radius: var(--r); border: 1px solid var(--line-2); }
+.v4-calc__in { padding: 30px; background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.015)); backdrop-filter: blur(14px); color: var(--fg); font-family: var(--text); display: flex; flex-direction: column; gap: 26px; }
+.v4-calc__row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+.v4-calc__l { font-size: 14px; color: var(--fg-2); }
+.v4-calc__vol { font-family: var(--num); font-size: clamp(36px, 4vw, 52px); font-weight: 500; letter-spacing: -0.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+.v4-calc__slider { position: relative; padding-bottom: 46px; }
+.v4 .v4-slider input { height: 34px; }
+.v4 .v4-slider input::-webkit-slider-runnable-track { height: 8px; border-radius: 999px; background: linear-gradient(90deg, #440154, #3b528b 40%, #21918c 70%, #5ec962 92%, #fde725) 0 0 / max(var(--tf-fill), 1px) 100% no-repeat, rgba(255, 255, 255, 0.1); }
+.v4 .v4-slider input::-moz-range-track { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); }
+.v4 .v4-slider input::-moz-range-progress { height: 8px; border-radius: 999px; background: linear-gradient(90deg, #440154, #3b528b, #21918c); }
+.v4 .v4-slider input::-webkit-slider-thumb { width: 26px; height: 26px; margin-top: -9px; border: 0; border-radius: 50%; background: radial-gradient(circle at 50% 35%, #fff, #e4e2ff); box-shadow: 0 0 0 5px rgba(150, 130, 255, 0.22), 0 6px 18px rgba(0, 0, 0, 0.5); }
+.v4 .v4-slider input::-moz-range-thumb { width: 24px; height: 24px; border: 0; border-radius: 50%; background: #fff; box-shadow: 0 0 0 5px rgba(150, 130, 255, 0.22); }
+.v4 .v4-slider input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 5px rgba(0, 180, 129, 0.55); }
+.v4-calc__marks { position: absolute; left: 13px; right: 13px; top: 38px; height: 20px; }
+.v4-calc__marks span { position: absolute; transform: translateX(-50%); font-size: 11.5px; font-family: var(--num); color: var(--fg-3); white-space: nowrap; padding-top: 8px; }
+.v4-calc__marks span::before { content: ''; position: absolute; left: 50%; top: 0; width: 1px; height: 6px; background: var(--line-2); }
+.v4-calc__marks span.is-vip { color: var(--vip-ink); }
+.v4-calc__ends { position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between; font-size: 11.5px; font-family: var(--num); color: var(--fg-3); }
+.v4-ladder { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 5px; border-radius: 16px; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line); }
+.v4-ladder li { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 11px; transition: background 0.35s var(--ease), box-shadow 0.35s var(--ease), color 0.35s; color: var(--fg-3); }
+.v4-ladder small { font-size: 11.5px; min-height: 22px; display: flex; align-items: center; }
+.v4-ladder b { font-family: var(--num); font-weight: 500; font-size: 18px; color: var(--fg-2); }
+.v4-ladder li.is-on { background: rgba(255, 255, 255, 0.09); box-shadow: inset 0 0 0 1px var(--line-2), 0 8px 24px -10px rgba(0, 0, 0, 0.8); color: var(--fg-2); }
+.v4-ladder li.is-on b { color: var(--fg); }
+.v4-ladder li.is-on:not(.is-vipstep) small::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--signal); margin-right: 6px; box-shadow: 0 0 8px var(--signal); }
+.v4-ladder li.is-vipstep.is-on { background: var(--vip-ground-soft); box-shadow: inset 0 0 0 1px var(--vip-line); }
+
+.v4-calc__out { position: relative; overflow: hidden; isolation: isolate; min-height: 420px; display: flex; }
+.v4-calc__heat { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -2; display: block; }
+.v4-calc__out::after { content: ''; position: absolute; inset: 0; z-index: -1; background: linear-gradient(180deg, rgba(11, 8, 20, 0.15), rgba(11, 8, 20, 0.55) 60%, rgba(11, 8, 20, 0.85)); }
+.v4-calc__res { display: flex; flex-direction: column; gap: 10px; padding: 30px; width: 100%; justify-content: flex-end; }
+.v4-calc__k { font-size: 14px; color: rgba(255, 255, 255, 0.8); }
+.v4-calc__big { font-family: var(--num); font-weight: 500; font-size: clamp(48px, 5.6vw, 76px); line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; text-shadow: 0 6px 40px rgba(0, 0, 0, 0.4); }
+.v4-calc__eq { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-family: var(--num); font-size: 14px; color: rgba(255, 255, 255, 0.75); }
+.v4-calc__eq b { color: #fff; font-weight: 500; }
+.v4-step { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font: 500 11.5px var(--text); background: rgba(255, 255, 255, 0.1); color: #fff; }
+.v4-step::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--signal); }
+.v4-calc__split { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0 16px; }
+.v4-calc__split > div { display: flex; flex-direction: column; gap: 4px; padding: 14px; border-radius: 14px; background: rgba(0, 0, 0, 0.38); border: 1px solid rgba(255, 255, 255, 0.1); backdrop-filter: blur(10px); }
+.v4-calc__split small { font-size: 12px; color: rgba(255, 255, 255, 0.72); }
+.v4-calc__split b { font-family: var(--num); font-weight: 500; font-size: 22px; font-variant-numeric: tabular-nums; }
+.v4-calc__split span { font-size: 11.5px; font-family: var(--num); }
+.v4-calc__note { grid-column: 1 / -1; font-size: 12.5px; color: var(--fg-3); padding: 4px 6px 0; max-width: 860px; }
+
+/* ---------------------------------------------------------------- pricing */
+
+/* ------------------------------------------------------------------ trust */
+
+/* ------------------------------------------------------------------ table */
+.v4-table { border-radius: var(--r); border: 1px solid var(--line-2); background: linear-gradient(180deg, rgba(20, 20, 23, 0.8), rgba(11, 11, 12, 0.85)); backdrop-filter: blur(14px); overflow: hidden; }
+.v4-tr { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr) 90px; align-items: center; gap: 16px; padding: 0 22px; height: 62px; border-top: 1px solid var(--line); transition: background 0.2s; }
+.v4-tr.is-h { height: 46px; border-top: 0; font-size: 12px; color: var(--fg-3); text-transform: uppercase; letter-spacing: 0.06em; }
+a.v4-tr:hover { background: rgba(255, 255, 255, 0.045); }
+.v4-tr__m { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.v4-tr__m b { font-weight: 500; }
+.v4-tr__m small { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v4-tr > span:nth-child(4) { text-align: right; }
+.v4-tr.is-h > span:nth-child(4) { text-align: right; }
+.v4-tr__go { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 13px; color: var(--fg-2); }
+a.v4-tr:hover .v4-tr__go { color: var(--fg); }
+.v4-tr.is-skel span { height: 12px; border-radius: 6px; background: rgba(255, 255, 255, 0.06); }
+
+/* -------------------------------------------------------------------- faq */
+
+/* ------------------------------------------------------------ final, foot */
+
+/* ------------------------------------------------------------- responsive */
+@media (max-width: 1020px) {
+  .v4-calc { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .v4-calc__in, .v4-calc__res { padding: 20px; }
+  .v4-calc__out { min-height: 0; }
+  .v4-ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .v4-calc__split { grid-template-columns: 1fr; }
+  .v4-tr { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) 20px; gap: 10px; padding: 0 14px; }
+  .v4-hide-s { display: none !important; }
+  .v4-tr__m small { display: none; }
+}
+
+.v4-calc__auto { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13.5px; color: var(--fg-2); min-height: 28px; }
+.v4-calc__auto.is-vip { color: var(--fg); }
+
+/* VIP reached: the line turns gold with one burst of light, then a slow glare along it (owner 2026-11-23). The track has
+   a glow of its own, so the overlay only adds gold and light; it never takes the pointer. */
+.v4-gold { position: absolute; left: 0; top: 13px; width: var(--p); height: 8px; border-radius: 999px; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity 0.45s;
+  background: linear-gradient(90deg, #8a5d16, #d79b2f 35%, #f6d27a 70%, #fff1c4); box-shadow: 0 0 0 rgba(246, 210, 122, 0); }
+.v4-gold i { position: absolute; top: 0; bottom: 0; left: 0; width: 34%; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.95) 50%, transparent); transform: translateX(-120%); }
+.v4-calc__slider.is-vip .v4-gold { opacity: 1; animation: v4-gold-in 1s ease-out; box-shadow: 0 0 18px rgba(246, 210, 122, 0.5); }
+.v4-calc__slider.is-vip .v4-gold i { animation: v4-glare 2.8s cubic-bezier(0.4, 0, 0.3, 1) infinite; }
+@keyframes v4-glare { 0% { transform: translateX(-120%); } 55%, 100% { transform: translateX(320%); } }
+@keyframes v4-gold-in { 0% { box-shadow: 0 0 0 rgba(246, 210, 122, 0); filter: brightness(1); } 35% { box-shadow: 0 0 46px rgba(255, 226, 150, 0.95); filter: brightness(1.5); } 100% { box-shadow: 0 0 18px rgba(246, 210, 122, 0.5); filter: none; } }
+.v4-calc__slider .v4-slider { position: relative; }
+.v4 .v4-calc__slider.is-vip .v4-slider input::-webkit-slider-thumb { position: relative; z-index: 2; background: radial-gradient(circle at 50% 32%, #fffaf0, #f6d27a 75%, #e0a93b); box-shadow: 0 0 0 5px rgba(246, 210, 122, 0.28), 0 0 26px rgba(246, 210, 122, 0.75); }
+.v4 .v4-calc__slider.is-vip .v4-slider input::-moz-range-progress { background: linear-gradient(90deg, #8a5d16, #f6d27a); }
+.v4 .v4-calc__slider.is-vip .v4-slider input::-moz-range-thumb { background: #f6d27a; box-shadow: 0 0 0 5px rgba(246, 210, 122, 0.28); }
+@media (prefers-reduced-motion: reduce) { .v4-calc__slider.is-vip .v4-gold, .v4-calc__slider.is-vip .v4-gold i { animation: none; } }
