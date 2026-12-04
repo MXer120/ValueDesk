@@ -29,6 +29,7 @@ import { logger } from '../log';
 import { pollEvery } from '../exchange/visibility';
 import { BROWSER_KEY_NAME, browserCopier, type BrowserKey, type CopierRole, type PendingConfirm } from './browserCopier';
 import { DEFAULT_SELF_URL, ExecutorClient, ExecutorError, HOSTED_BASE, VIP_BASE, hostedExecutor, keepSessionAt, keepVipSession, selfBase, selfUrlProblem, setVipMoved, signCopy, standardExecutor, vipMoved } from './executor';
+import { wakeVip } from './vipWake';
 import { MAX_BROWSER_KEY_DAYS, approveCopyFee, copyFeeApproval, copyKeyRegistered, registerCopyKey, revokeCopyKey } from './sodexSetup';
 import { acceptCopyTerms, activeCopyTerms, adoptRecordedTerms, followExecutorTerms, localTerms, recordPendingTerms, sendTermsTo, type LocalTerms } from './terms';
 import { requireTermsOrThrow, signedTerms as signedSiteTerms } from '../legal/acceptance';
@@ -244,6 +245,8 @@ export async function startVipMove(): Promise<VipMoveView> {
   if (vipFollow.following && vipFollow.owner === owner) throw new Error('A move is already running.');
   setVip({ owner, job: null, error: null, stalled: false });
   try {
+    // The VIP servers start on demand (copy/vipWake.ts): up and answering before anything is signed or paused.
+    if (!(await wakeVip())) throw new Error('The VIP servers did not start. Your bots stay here; try again in a few minutes.');
     // Followed with a read token from the standard executor: one now, if this tab has none.
     await hostedExecutor.session(p, owner, info.executorId);
     const { job } = await hostedExecutor.vipMove(await signCopy(p, owner, info.executorId, 'vip-move', { to: 'vip' }));

@@ -304,6 +304,7 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/status read',
       'GET /api/vs/status/feed read',
       'GET /api/vs/username/check read',
+      'GET /api/vs/vip/wake upstream',
     'GET /api/vs/wallet-history read',
       'GET /api/vs/wallet/fills read',
       'GET /api/vs/wealth/history read',

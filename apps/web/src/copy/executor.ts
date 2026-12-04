@@ -10,6 +10,7 @@
  * ask for a signature again; the token only reads, every change is signed on its own).
  */
 import type { KeyImportEnvelope } from './keyImport';
+import { wakeVip } from './vipWake';
 import {
   buildCopyRequest,
   copyRequestTypedData,
@@ -344,7 +345,22 @@ export class ExecutorClient {
     this.ownerCache = null;
   }
 
+  /**
+   * The VIP servers start on demand (copy/vipWake.ts): a request that finds them down is sent once more after they
+   * answer. Down = the site's 502 (its upstream did not answer: the request never reached an executor), or, for a read,
+   * no connection at all. A write that may have arrived is never sent twice.
+   */
   private async call<T>(method: 'GET' | 'POST', path: string, o: { body?: unknown; token?: string | null; pairing?: string | null } = {}): Promise<T> {
+    try {
+      return await this.callOnce<T>(method, path, o);
+    } catch (e) {
+      const down = e instanceof ExecutorError && (e.status === 502 || (e.code === 'network' && method === 'GET'));
+      if (!down || this.kind !== 'hosted' || this.base !== VIP_BASE || !(await wakeVip())) throw e;
+      return this.callOnce<T>(method, path, o);
+    }
+  }
+
+  private async callOnce<T>(method: 'GET' | 'POST', path: string, o: { body?: unknown; token?: string | null; pairing?: string | null } = {}): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (o.body !== undefined) headers['Content-Type'] = 'application/json';
     if (o.token) headers.Authorization = `Bearer ${o.token}`;
