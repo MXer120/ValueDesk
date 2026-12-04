@@ -501,6 +501,14 @@ export function CopySetupSteps({ mode, live, paper, bots, hideDone = false, onPr
             {country && !regionPolicy(country, live.viewerCountry).allowed && (
               <p className="fx-note fx-note--err">{regionPolicy(country, live.viewerCountry).reason}</p>
             )}
+            <label className="oe-check cs-check cs-check--all">
+              <input
+                type="checkbox"
+                checked={allTicked}
+                onChange={(e) => setTicks(Object.fromEntries(COPY_STATEMENTS.map((x) => [x.id, e.target.checked])))}
+              />
+              <span>I confirm every statement below</span>
+            </label>
             <div className="cs-checks">
               {COPY_STATEMENTS.map((s) => (
                 <label key={s.id} className="oe-check cs-check">

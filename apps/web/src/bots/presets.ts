@@ -658,8 +658,13 @@ export function planMarkets(
  * Practice (paper) bots are off (owner 2026-11-15): New bot, Run again, hedges and the setup start real bots only.
  * The executor refuses a new practice bot as well (EXECUTOR_PRACTICE_BOTS). Practice bots that already run are still
  * shown and can be stopped.
+ *
+ * DEV ONLY: a dev server started with VITE_PRACTICE_BOTS=1 turns them on here (as EXECUTOR_PRACTICE_BOTS=1 does on the
+ * dev executor), so the UI specs still exercise a bot's whole life. A build for a deployment reads none of it
+ * (import.meta.env.DEV is false) - the way LIVE_ALGOS_WALLETS is handled (algo/liveAlgos.ts).
  */
-export const PRACTICE_BOTS = false;
+const practiceEnv = (import.meta as { env?: { DEV?: boolean; VITE_PRACTICE_BOTS?: string } }).env;
+export const PRACTICE_BOTS = practiceEnv?.DEV === true && practiceEnv?.VITE_PRACTICE_BOTS === '1';
 
 /* ---------------------------------------------------------------- refusals ----- */
 

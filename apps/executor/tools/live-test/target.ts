@@ -269,7 +269,7 @@ export class SelfTarget extends ExecutorClient implements ExecutorTarget {
 /* ------------------------------------------------------------------- hosted ----- */
 
 /** ValueDesk's executor, as the site reaches it: Vercel's function adds the origin secret and the viewer's country. */
-export const HOSTED_BASE = 'https://www.valuedesk.so/api/copy/v1';
+export const HOSTED_BASE = process.env.LIVE_HOSTED_BASE || 'https://www.valuedesk.so/api/copy/v1';
 /** ValueDesk's VIP executor (AWS Tokyo), behind the same site: server 1's Caddy sends /api/copy-vip/* there. */
 export const HOSTED_VIP_BASE = 'https://www.valuedesk.so/api/copy-vip/v1';
 

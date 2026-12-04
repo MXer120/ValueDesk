@@ -13,7 +13,7 @@ export function copy(page: Page) {
     modal,
     place: (name: 'ValueDesk executor' | 'This browser' | 'Self-hosted') => places.getByRole('radio', { name: new RegExp(`^${name} `) }),
     step: (title: string | RegExp) => modal.getByRole('listitem').filter({ hasText: title }),
-    progress: modal.getByText(/^(\d+ of \d+ steps done|Ready to copy)$/),
+    progress: modal.getByText(/^(\d+ of \d+ steps done|Ready to copy)/),
     /** Discover's first trader with a Copy button (a losing trader offers Counter instead). */
     async open(): Promise<void> {
       const card = page.getByRole('article').filter({ has: page.getByRole('button', { name: 'Copy', exact: true }) }).first();
@@ -47,7 +47,9 @@ export function copy(page: Page) {
       await site.getByRole('button', { name: 'Only necessary', exact: true }).click();
       await toast(page, 'Copy trading terms accepted.').waitFor({ state: 'visible', timeout: 30_000 });
       const signed = wallet.since(mark).filter((r) => r.outcome === 'signed').map((r) => r.kind);
-      assert.deepEqual(signed, ['site-terms', 'copy-terms'], 'ValueDesk terms, then the copy terms: one signature each');
+      // Since 2026-11-22 the gate's one signature covers ValueDesk's own terms AND the copy terms (recorded as
+      // copy-terms); the modal's own copy-terms signature follows it. No site-terms signature of its own.
+      assert.deepEqual(signed, ['copy-terms', 'copy-terms'], "the gate's all-terms signature, then the modal's copy terms");
     },
   };
   return c;

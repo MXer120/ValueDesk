@@ -8,7 +8,7 @@
  *   3 Settings three sub-steps: Size & risk, Quoting (simple, advanced folded), Safeguards (BotSettings)
  *   4 Review   the name; the receipt holds the rest; Start (asks first; the wallet signs at most once a day)
  *
- * The receipt on the right: the estimate per $1M with its range, how it adds up (the market's reading, the bot,
+ * The receipt on the right: the estimate per $10k with its range, how it adds up (the market's reading, the bot,
  * each safeguard, the wallet's own bots: bots/estimate.ts), what will run, and the balance it needs.
  */
 import { PhoneActionBar } from './PhoneActionBar';
@@ -30,7 +30,7 @@ import { ENGINE_NAME, coinOf, marketLabel, twinOf, type BotEngine } from '../../
 import { useBotSymbolNames, useSpotCash } from '../../bots/useEngines';
 import { SpotMarketStep } from './SpotMarkets';
 import { goBots, type BotsView } from '../../bots/routes';
-import { PRACTICE_BOTS, STRATEGY_INFO, autoLeverage, clampLeverage, draftOfSpec, costPerMillion, gridRange, leverageCap, planMarkets, refusalOf, suggestedSpreadBps, type BotDraft, type RefusalAction, type Strategy } from '../../bots/presets';
+import { PRACTICE_BOTS, STRATEGY_INFO, autoLeverage, clampLeverage, draftOfSpec, costPerMillion, gridRange, leverageCap, minBalanceUsd, planMarkets, refusalOf, suggestedSpreadBps, type BotDraft, type RefusalAction, type Strategy } from '../../bots/presets';
 import { CATEGORIES, RECIPE, draftOfRecipe, recipeOfDraft, recipesOf, type Category, type Recipe, type RecipeId } from '../../bots/recipes';
 import { bestOf, estimate, feeAdjOf, ownRuns, type BotEstimate, type EstLine, type OwnRun } from '../../bots/estimate';
 import { GRID_PRESETS, draftStepBps, gridEstimate, gridHalfRange, presetRangePct, useHourlyVol, type GridEstimate, type GridPresetId } from '../../bots/gridPresets';
@@ -259,8 +259,11 @@ const RECIPE_LEVELS = (rc: Recipe): number => (rc.id in GRID_PRESETS ? GRID_PRES
 /** A percent with as many places as it needs (0.62%, 4.1%, 12%). */
 const pct = (x: number): string => `${x < 1 ? x.toFixed(2) : x < 10 ? x.toFixed(1) : x.toFixed(0)}%`;
 
-/** A cost per $1M without the sign wall: a cost reads as a plain amount, earnings in green with a plus. */
-const costText = (bp: number): { v: string; k: string; cls: string } => (bp < 0 ? { v: `+${fmtUsd(-bpToPerMillion(bp), 0)}`, k: 'earned per $1M traded', cls: 'pos' } : { v: fmtUsd(bpToPerMillion(bp), 0), k: 'cost per $1M traded', cls: '' });
+/** A cost in bp as dollars per $10k traded (1 bp is $1 there) - the scale a small account decides on; a cost reads red, earnings green with a plus. The receipt's breakdown and the live pages keep per $1M. */
+const costText = (bp: number): { v: string; k: string; cls: string } => (bp < 0 ? { v: `+${fmtUsd(-bp, 2)}`, k: 'earned per $10k traded', cls: 'pos' } : { v: fmtUsd(bp, 2), k: 'cost per $10k traded', cls: bp > 0 ? 'neg' : '' });
+
+/** fmtBpUsd at the picker's scale: per $10k traded (the bp figure as dollars). */
+const fmtBp10k = (bp: number): string => (bp < 0 ? `+${fmtUsd(-bp, 2)}` : bp > 0 ? `−${fmtUsd(bp, 2)}` : fmtUsd(0, 2));
 
 /**
  * One bot to pick, read at a glance (owner 2026-11-08: "they will only read the cost and decide off of that"): a plain
@@ -312,7 +315,7 @@ function RecipeRow({ rc, on, pick, est, where, best, blocked, grid = null, symbo
             <span className="bots-rrow__ev">
               {rc.evidence.slice(0, 3).map((e) => { const x = costText(e.bp); return <span key={e.what} className={`bots-ev is-${e.kind}`}><i aria-hidden="true" />{e.what}<b className={x.cls}>{x.v}</b></span>; })}
             </span>
-            {extra !== null && <small className="bots-rrow__nc">Our tests show it about {fmtUsd(bpToPerMillion(-extra), 0)} cheaper. Not in the cost until it is proven live.</small>}
+            {extra !== null && <small className="bots-rrow__nc">Our tests show it about {fmtUsd(-extra, 2)} cheaper per $10k traded. Not in the cost until it is proven live.</small>}
           </span>
         )}
       </span>
@@ -320,6 +323,7 @@ function RecipeRow({ rc, on, pick, est, where, best, blocked, grid = null, symbo
         {c
           ? <><b className={c.cls}>{c.v}</b><small>{c.k}</small><small>{where}</small></>
           : <><b className="dim">{DASH}</b><small>{rc.category === 'grid' ? 'reading the market' : 'not enough trades yet'}</small></>}
+        <small className="bots-rrow__min" title="The least this bot starts on: SoDEX's $10 minimum order as margin at the market's leverage (20x).">Min balance {fmtUsd(minBalanceUsd(rc.strategy, null), 2)}</small>
       </span>
     </button>
   );
@@ -416,22 +420,23 @@ function Receipt({ d, eff, picked, markets, feeBps, feeAdj, paper, floor, runs, 
 
       {!chosen ? (
         <section className="bots-rc__hero">
-          <span className="bots-rc__k">Estimated cost per $1M traded</span>
+          <span className="bots-rc__k">Estimated cost per $10k traded</span>
           <span className="bots-rc__v dim">{DASH}</span>
           <span className="bots-rc__meta"><span className="bots-rc__chip"><Icon name="compass" size={12} />Shown once you pick markets</span></span>
         </section>
       ) : (
       <section className="bots-rc__hero">
-        <span className="bots-rc__k">{bp !== null && bp < 0 ? 'Estimated earnings' : 'Estimated cost'} per $1M traded{picked.length > 1 ? `, ${picked.length} markets` : ''}</span>
+        <span className="bots-rc__k">{bp !== null && bp < 0 ? 'Estimated earnings' : 'Estimated cost'} per $10k traded{picked.length > 1 ? `, ${picked.length} markets` : ''}</span>
         <RollingNumber value={bp === null ? DASH : costText(bp).v} className={`bots-rc__v ${bp === null ? '' : costText(bp).cls}`} />
         {low !== null && high !== null && bp !== null && (
           <>
             <RangeTrack low={low} high={high} v={bp} />
-            <span className="bots-rc__rl"><span>{fmtBpUsd(Math.max(low, high))}</span><span>{fmtBpUsd(Math.min(low, high))}</span></span>
+            <span className="bots-rc__rl"><span>{fmtBp10k(Math.max(low, high))}</span><span>{fmtBp10k(Math.min(low, high))}</span></span>
           </>
         )}
         <span className="bots-rc__meta">
           {conf && <StatusPill size="sm" tone={CONF_TONE[conf]} dot title={CONF_HINT}>{CONF_WORDS[conf]}</StatusPill>}
+          <span className="bots-rc__chip" title="Every setting stays inside the limits our live runs kept - there is no unsafe option."><Icon name="shield" size={12} />Safe settings only</span>
           {!grid && volX < 0.995 && <span className="bots-rc__chip"><Icon name="clock" size={12} />Quotes {Math.round(volX * 100)}% of the time</span>}
           {grid && gEst?.ploss != null && <StatusPill size="sm" tone={gEst.ploss > 0.45 ? 'negative' : 'neutral'} dot>Lost in {Math.round(gEst.ploss * 100)}% of {gEst.horizon === '1d' ? '1-day' : '7-day'} tests</StatusPill>}
           {grid && gEst?.dayBps != null && gEst.turn != null && (
@@ -450,7 +455,7 @@ function Receipt({ d, eff, picked, markets, feeBps, feeAdj, paper, floor, runs, 
             <div key={l.id} className={`bots-rc__line${l.counted === false ? ' is-off' : ''}`} title={`${SOURCE[l.source]}${l.note ? ` · ${l.note}` : ''}`}>
               <span className="bots-rc__ll"><i className={`bots-src is-${l.source}`} aria-hidden="true" />{l.label}</span>
               <LineBar bp={l.bp} max={maxAbs} />
-              <b className={l.counted === false ? 'dim' : bpCls(l.bp)}>{l.bp === null ? 'n/a' : fmtBpUsd(l.bp)}</b>
+              <b className={l.counted === false ? 'dim' : bpCls(l.bp)}>{l.bp === null ? 'n/a' : fmtBp10k(l.bp)}</b>
               {l.note && <small className="bots-rc__note">{l.note}</small>}
             </div>
           ))}
@@ -832,9 +837,21 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
             <Shell>
               <ShellHeader icon="star" title="Preset" subtitle={grid ? `Grids we backtested on ${GRID_BT_MARKETS.length} markets over ${GRID_BT_DAYS} days, sized to ${marketLabel(d.symbol)}'s swings now.` : `Setups we tested, ${picked.length === 1 ? `on ${marketLabel(picked[0]!)}` : `on your ${picked.length} markets`}. Lower cost is better.`} />
               <div className="bots-strows" role="radiogroup" aria-label="Preset">
-                {rows.map(({ rc, e, g }) => (
+                {/* The two cheapest (the best on top); the rest one expander away, the picked one always shown. */}
+                {rows.slice(0, 2).map(({ rc, e, g }) => (
                   <RecipeRow key={rc.id} rc={rc} on={rid === rc.id} pick={() => pickRecipe(rc.id)} where={where} est={e} best={rc.id === bestId} grid={g} symbol={d.symbol} />
                 ))}
+                {!rows.slice(0, 2).some((x) => x.rc.id === rid) && rows.filter((x) => x.rc.id === rid).map(({ rc, e, g }) => (
+                  <RecipeRow key={rc.id} rc={rc} on pick={() => pickRecipe(rc.id)} where={where} est={e} best={rc.id === bestId} grid={g} symbol={d.symbol} />
+                ))}
+                {rows.slice(2).some((x) => x.rc.id !== rid) && (
+                  <details className="bots-rmore">
+                    <summary>More presets ({rows.slice(2).filter((x) => x.rc.id !== rid).length})</summary>
+                    {rows.slice(2).filter((x) => x.rc.id !== rid).map(({ rc, e, g }) => (
+                      <RecipeRow key={rc.id} rc={rc} on={rid === rc.id} pick={() => pickRecipe(rc.id)} where={where} est={e} best={rc.id === bestId} grid={g} symbol={d.symbol} />
+                    ))}
+                  </details>
+                )}
                 {blockedRows.map((rc) => (
                   <RecipeRow key={rc.id} rc={rc} on={false} pick={() => undefined} where={where} est={null} best={false} blocked={`Needs an oracle price: ${noOracle.join(', ')} ${noOracle.length === 1 ? 'has' : 'have'} none.`} />
                 ))}

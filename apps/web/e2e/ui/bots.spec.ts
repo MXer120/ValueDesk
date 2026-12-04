@@ -6,7 +6,9 @@
  * bot there) and Savings.
  *
  * Against the dev web the ValueDesk executor is the local one (127.0.0.1:8799): every bot here is a practice
- * run against SoDEX's live book, and nothing reaches SoDEX. Screenshots of each state land in
+ * run against SoDEX's live book, and nothing reaches SoDEX. Practice bots are off unless the dev web runs with
+ * VITE_PRACTICE_BOTS=1 and the dev executor with EXECUTOR_PRACTICE_BOTS=1 (both off in every deployed build).
+ * Screenshots of each state land in
  * e2e/ui/.out/bots-*.png (with @phone on a phone) for the design review.
  *
  * The section is in dev builds, the beta channel and VITE_BOTS=1 builds (BOTS_ON): run this against the bots dev
@@ -88,7 +90,11 @@ const comingSoon = async (page: Page) => {
 };
 const pages = (page: Page) => page.getByRole('navigation', { name: 'Bots pages' });
 const go = async (page: Page, name: 'Overview' | 'New bot' | 'Explore' | 'Savings', heading: string) => {
-  await pages(page).getByRole('button', { name, exact: true }).click();
+  const btn = pages(page).getByRole('button', { name, exact: true });
+  // The dev indexer's progress toasts can cover the bar for minutes on a phone (a dev-only storm; they dismiss
+  // themselves in seconds against a caught-up indexer): let clicks through them.
+  await page.addStyleTag({ content: '.toasts, .toasts * { pointer-events: none !important; }' }).catch(() => {});
+  await btn.click({ timeout: 60_000 });
   await page.getByRole('heading', { name: heading, exact: true }).waitFor();
 };
 const signedKinds = (wallet: TestWallet, mark: number) => wallet.since(mark).filter((r) => r.outcome === 'signed').map((r) => r.kind);
@@ -160,18 +166,34 @@ h.test('a practice market maker: set up, New bot with the gate, its page, settin
   await shot(page, 'new-2');
   await next.click();
   assert.equal(await page.getByRole('radio', { name: 'Oracle maker', exact: true }).getAttribute('aria-checked'), 'true');
-  assert.ok((await page.locator('.bots-rrow').count()) >= 5, 'several market makers to pick from');
-  assert.ok((await page.locator('.bots-rrow').first().textContent())?.includes('on BTC'), 'the presets cost the picked market');
-  // For someone who reads only the cost: the best bot is on top and no bot below it shows a lower cost.
-  const costs = await page.locator('.bots-rrow').evaluateAll((els) => els.map((e) => ({ best: e.classList.contains('is-best'), v: ((t) => (t.startsWith('+') ? -1 : 1) * Number(t.replace(/[^0-9.]/g, '')))(e.querySelector('.bots-strow__n b')?.textContent ?? '') })));
+  // Two presets up front (owner 2026-12: the cheapest two, the picked one always shown even when pricier), the rest a tap away.
+  const upFront = page.locator('.bots-strows > .bots-rrow');
+  const upFrontN = await upFront.count();
+  assert.ok(upFrontN >= 2 && upFrontN <= 3, `the cheapest two up front (${upFrontN} shown)`);
+  assert.ok((await upFront.first().textContent())?.includes('on BTC'), 'the presets cost the picked market');
+  // For someone who reads only the cost: the best bot is on top and no bot beside it shows a lower cost.
+  const costs = await upFront.evaluateAll((els) => els.map((e) => ({ best: e.classList.contains('is-best'), v: ((t) => (t.startsWith('+') ? -1 : 1) * Number(t.replace(/[^0-9.]/g, '')))(e.querySelector('.bots-strow__n b')?.textContent ?? '') })));
   if (costs.some((c) => c.best)) {
     assert.ok(costs[0]!.best, 'the best bot comes first');
-    assert.ok(costs.every((c) => Number.isNaN(c.v) || c.v >= costs[0]!.v), `no cheaper bot below the best: ${JSON.stringify(costs)}`);
+    assert.ok(costs.every((c) => Number.isNaN(c.v) || c.v >= costs[0]!.v), `no cheaper bot beside the best: ${JSON.stringify(costs)}`);
+  }
+  // Every row carries the two decision numbers: the least balance it starts on and the cost per $10k.
+  for (const t of await upFront.allTextContents()) {
+    assert.match(t, /Min balance \$\d/, `min balance on the row: ${t.slice(0, 80)}`);
+    assert.match(t, /(cost|earned) per \$10k traded/, `cost per $10k on the row: ${t.slice(0, 80)}`);
   }
   await shot(page, 'new-1');
+  // The rest of the tested setups open under "More presets".
+  await page.locator('.bots-rmore summary').click();
+  assert.ok((await page.locator('.bots-rrow').count()) >= 5, 'the rest under More presets');
   await next.click();
   await page.getByText('Order size', { exact: true }).first().waitFor();
-  assert.ok(await page.getByRole('switch', { name: 'Practice' }).isDisabled(), 'real orders are off for this wallet: practice only');
+  // Real orders are open to every wallet (2026-11-29): practice is one switch, off by default.
+  const practice = page.getByRole('switch', { name: 'Practice' });
+  assert.ok(await practice.isEnabled(), 'real orders are open: practice is a choice, not a must');
+  assert.equal(await practice.getAttribute('aria-checked'), 'false', 'real by default');
+  await practice.click();
+  await until(page, async () => (await practice.getAttribute('aria-checked')) === 'true', 'practice on');
   await next.click();
   await page.getByRole('button', { name: /Advanced settings/ }).waitFor();
   assert.ok(await page.getByText('Follow the oracle', { exact: true }).isVisible(), 'quoting reads the oracle');
@@ -323,7 +345,11 @@ h.test('VIP: a practice bot moves to the VIP executor with no extra signature (t
   await setUp(page, wallet);
   await go(page, 'New bot', 'New bot');
   const next = page.getByRole('button', { name: /^Next/ });
-  for (let i = 0; i < 6; i++) await next.click();
+  for (let i = 0; i < 3; i++) await next.click();
+  // Practice on the Size part (real orders are open to this wallet: without it the margin gate holds Next).
+  await page.getByText('Order size', { exact: true }).first().waitFor();
+  await page.getByRole('switch', { name: 'Practice' }).click();
+  for (let i = 0; i < 3; i++) await next.click();
   await page.getByRole('button', { name: 'Start practice bot', exact: true }).click();
   await page.getByRole('dialog', { name: /^Start / }).getByRole('button', { name: 'Start practice bot', exact: true }).click();
   await page.waitForURL((u) => /^\/bots\/[^/]+$/.test(u.pathname) && !['/bots/new', '/bots/explore', '/bots/savings'].includes(u.pathname), { timeout: 30_000 });

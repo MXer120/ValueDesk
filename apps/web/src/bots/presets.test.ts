@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkAlgoSpec, parseAlgoSpec, type AlgoSpec, type MarketInfo } from '@copy-engine';
-import { PRESETS, PRESET_VALUES, STRATEGIES, botNeedUsd, chartHours, chartWindows, cheapestMakerMarkets, clampLeverage, costPerMillion, draftFor, draftOfSpec, gridRange, isChartWindow, leverageCap, minQuoteUsd, offWords, patchOf, planMarkets, presetOf, refusalOf, runHoursLeft, specOf, autoLeverage, strategyOf, type MarketPlan } from './presets';
+import { PRESETS, PRESET_VALUES, STRATEGIES, botNeedUsd, chartHours, chartWindows, cheapestMakerMarkets, clampLeverage, costPerMillion, draftFor, draftOfSpec, gridRange, isChartWindow, leverageCap, minBalanceUsd, minQuoteUsd, offWords, patchOf, planMarkets, presetOf, refusalOf, runHoursLeft, specOf, autoLeverage, strategyOf, type MarketPlan } from './presets';
 import { draftOfRecipe, recipeOfDraft } from './recipes';
 
 const BTC = { tickSize: '1', makerFee: 0.00012 } as Pick<MarketInfo, 'tickSize' | 'makerFee'>;
@@ -306,4 +306,11 @@ test('a customised grid: direction, spacing, start price, stop prices and take-p
   assert.equal(plain.upper, null);
   // on a running grid the stop prices and the take-profit may change; the direction may not (a restart)
   assert.deepEqual(patchOf(back, { ...back, stopAbove: 130, takeProfitUsd: 20, gridDir: 'short' }), { takeProfitUsd: 20, upper: { price: 130, then: 'stop' } });
+});
+
+test('minBalanceUsd: the smallest run as margin at the market leverage - a maker one order a side, a grid three levels', () => {
+  assert.equal(minBalanceUsd('market', 20), 1, 'two $10 sides at 20x');
+  assert.equal(minBalanceUsd('grid', 20), 1.5, 'three $10 levels at 20x');
+  assert.equal(minBalanceUsd('market', null), 1, 'the market leverage unknown: the default 20x');
+  assert.equal(minBalanceUsd('market', 1), 20, 'no leverage: the full notional');
 });
