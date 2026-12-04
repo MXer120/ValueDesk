@@ -21,6 +21,7 @@ import { ADDRESS_RE, NONCE_RE } from '../builder/terms.js';
 import type { Lowered } from '../builder/programs.js';
 import { SANCTIONED_WALLET_REASON, isSanctionedAddress } from '../builder/sanctions.js';
 import { AdminStore } from '../admin/store.js';
+import { vipBox as sharedVipBox, type VipBox } from '../ops/vipBox.js';
 
 export interface BuilderRouteOptions {
   /** A service to answer from instead of the running server's (tests). */
@@ -29,6 +30,8 @@ export interface BuilderRouteOptions {
   internalToken?: string;
   /** The beta list to answer /api/vs/builder/beta from (tests); default the admin suite's (admin/store.ts beta_wallets). */
   betaWallets?: () => string[];
+  /** The VIP box to wake (tests); default the server's (ops/vipBox.ts, from the env). */
+  vipBox?: VipBox;
 }
 
 /** The internal token, compared in constant time; an empty one (unset) matches nothing. */
@@ -183,6 +186,18 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
   app.get('/api/vs/bots/access', async (_req, reply) => {
     reply.header('Cache-Control', 'public, max-age=30');
     return { ok: true, open: botsOpen() };
+  });
+
+  /**
+   * GET /api/vs/vip/wake  ->  {ok, state}: the VIP box on demand (ops/vipBox.ts, owner 2026-12-04). Starts the box when
+   * it is stopped and says how far it is: 'ready' | 'starting' | 'stopping' | 'off' (not managed: always on) | 'unknown'.
+   * A GET because it only makes sure of one thing and asking twice changes nothing; at most one EC2 start per 20 s.
+   */
+  const box = opts.vipBox ?? sharedVipBox((msg, o) => app.log.info(o ?? {}, msg));
+  app.get('/api/vs/vip/wake', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const state = await box.wake();
+    return { ok: state !== 'unknown', state };
   });
 
   app.get('/api/vs/beta/listed', async (req, reply) => {

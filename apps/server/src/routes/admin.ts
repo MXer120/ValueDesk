@@ -43,6 +43,7 @@
  * log (admin/store.ts).
  */
 import { inviteService } from './invites.js';
+import { vipBox } from '../ops/vipBox.js';
 import { CODE_RE, OURS_CODE, VIP_CODE_DAYS, normCode } from '../invites/claim.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
@@ -259,6 +260,13 @@ export async function liveExecutorStats(env: Readonly<Record<string, string | un
       return { name: t.name, ok: false, stats: null };
     }
   }));
+  // The VIP box sleeps when nobody uses it (ops/vipBox.ts): a VIP executor that does not answer says why, never woken from here.
+  const vip = value.find((v) => v.name === 'VIP (AWS Tokyo)');
+  if (vip && !vip.ok) {
+    const s = await vipBox().peek();
+    if (s === 'stopped' || s === 'stopping') vip.name = 'VIP (AWS Tokyo), stopped: starts on use';
+    else if (s === 'starting') vip.name = 'VIP (AWS Tokyo), starting';
+  }
   infraCache = { at: now, value };
   return value;
 }

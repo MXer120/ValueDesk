@@ -1,0 +1,6 @@
+[Unit]
+Description=VIP box: power off when nobody uses it (deploy/aws/vip-box/vip-idle.sh)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vip-idle.sh
