@@ -129,7 +129,7 @@ test("a code's owner comes from SoDEX once and is kept; nobody's is asked again 
   assert.equal(asked.length, 3);
   assert.equal(await svc.ownerOf('SILENT'), undefined);
   assert.deepEqual(await svc.check(OURS_CODE), { valid: false, welcome: false, vipDays: 0, silent: false });
-  assert.deepEqual(await svc.check('AAAA1111'), { valid: true, welcome: true, vipDays: 0, silent: false });
+  assert.deepEqual(await svc.check('AAAA1111'), { valid: true, welcome: false, vipDays: 0, silent: false });
   assert.deepEqual(await svc.check('SILENT'), { valid: false, welcome: false, vipDays: 0, silent: true });
 });
 
@@ -165,7 +165,7 @@ test("invites as SoDEX's: 3 a code a week, each with the welcome; the check says
   assert.ok(full.valid && full.full && full.full.until > clock.now && full.full.until - clock.now <= 7 * 86_400_000);
   // The next week: three more, the welcome for each.
   clock.now += 7 * 86_400_000;
-  assert.deepEqual(await svc.check('INVITER1'), { valid: true, welcome: true, vipDays: VIP_CODE_DAYS, silent: false });
+  assert.deepEqual(await svc.check('INVITER1'), { valid: true, welcome: false, vipDays: VIP_CODE_DAYS, silent: false });
   const late = wallet();
   assert.ok((await join(late, 'INVITER1')).ok);
   assert.equal(svc.welcomeActive(late.address), true);
@@ -311,10 +311,10 @@ test('a lost referral put back on SoDEX\'s word: only the inviter SoDEX names, n
   const { L, s, svc } = setup({ EDDIE: inv, OTHER123: alt }, inviters);
   // It traded before it could join: that is what the lost link cost it.
   L.trade(w1, 'o1', T0 - HOUR, 15, 10_000);
-  assert.deepEqual(await svc.restore(w1, inv, 'eddie', T0 - 2 * HOUR, true), { ok: true, welcome: true, vipUntil: null });
+  assert.deepEqual(await svc.restore(w1, inv, 'eddie', T0 - 2 * HOUR, true), { ok: true, welcome: false, vipUntil: null });
   assert.equal(s.joinOf(w1), null, 'a dry run writes nothing');
   assert.equal((await svc.restore(w1, inv, 'EDDIE', T0 - 2 * HOUR)).ok, true);
-  assert.deepEqual({ ...s.joinOf(w1) }, { wallet: w1, inviter: inv, code: 'EDDIE', at: T0 - 2 * HOUR, welcome: true, vipUntil: null });
+  assert.deepEqual({ ...s.joinOf(w1) }, { wallet: w1, inviter: inv, code: 'EDDIE', at: T0 - 2 * HOUR, welcome: false, vipUntil: null });
   assert.equal(svc.me(inv).stats.referred[0], 1);
   svc.tick();
   assert.ok(Math.abs(svc.me(inv).credits.earnedUsd - 10_000 * 0.00015 * TIER_SHARES[0]) < 1e-6, 'what it paid since its first visit counts');
@@ -410,7 +410,7 @@ test('the SoDEX check: a new wallet SoDEX names an inviter for becomes its refer
 test('a VIP code renamed on SoDEX keeps its VIP days: the upgrade follows its owner (codes may be changed once)', async () => {
   const owner = wallet().address.toLowerCase();
   const { s, svc } = setup({ OLDCODE1: owner, NEWCODE1: owner });
-  assert.deepEqual(await svc.check('OLDCODE1'), { valid: true, welcome: true, vipDays: 0, silent: false });
+  assert.deepEqual(await svc.check('OLDCODE1'), { valid: true, welcome: false, vipDays: 0, silent: false });
   s.addVipCode('OLDCODE1', owner, T0);
   assert.equal((await svc.check('OLDCODE1')).vipDays, VIP_CODE_DAYS);
   assert.equal((await svc.check('NEWCODE1')).vipDays, VIP_CODE_DAYS, 'the new name of the same wallet');

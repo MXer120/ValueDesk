@@ -45,7 +45,7 @@ function signJoin(w: { pk: Uint8Array; address: string }, code: string, now: num
   return { ...f, signature: hex(out) };
 }
 
-async function world(o: { programs?: FeeProgram[]; owners?: Record<string, string>; dbFile?: string } = {}) {
+async function world(o: { programs?: FeeProgram[]; owners?: Record<string, string>; dbFile?: string; welcomeOpen?: boolean } = {}) {
   const dir = tempDir('vs-invfee-');
   writeFileSync(join(dir, 'builder-tiers.json'), JSON.stringify(testTiers(BUILDER)));
   writeNewKeyFile(join(dir, 'builder-terms.key'));
@@ -59,7 +59,7 @@ async function world(o: { programs?: FeeProgram[]; owners?: Record<string, strin
   });
   svc.load();
   const store = new InviteStore(o.dbFile ?? ':memory:');
-  const inv = new InviteService(store, svc, { now: clock.now, ownerOf: async (c) => o.owners?.[c] ?? null });
+  const inv = new InviteService(store, svc, { now: clock.now, ownerOf: async (c) => o.owners?.[c] ?? null, welcomeOpen: o.welcomeOpen });
   const app = Fastify();
   await app.register(builderRoutes, { service: svc, internalToken: TOKEN });
   await app.register(inviteRoutes, { service: inv, builder: svc, keep: false, now: clock.now });
@@ -74,10 +74,31 @@ async function world(o: { programs?: FeeProgram[]; owners?: Record<string, strin
   return { svc, inv, store, app, clock, terms, volume };
 }
 
-test('the welcome: a joined wallet signs 0 on site trading in short slices, the executor gets 0 with its budget, and $100k later it is back on its tier', async () => {
+test('no welcome on new joins (owner 2026-12-06): the check and the join say none, the wallet pays its referred tier, not 0', async () => {
   const inviter = wallet();
   const fresh = wallet();
-  const { svc, app, clock, terms, volume } = await world({ owners: { INVITER1: inviter.address } });
+  const { app, clock, terms, volume } = await world({ owners: { INVITER1: inviter.address } });
+  const before = terms(fresh.address);
+  const check = await app.inject({ method: 'GET', url: '/api/vs/invites/check?code=inviter1' });
+  assert.deepEqual(check.json(), { ok: true, valid: true, welcome: false, vipDays: 0 });
+  const joined = await app.inject({ method: 'POST', url: '/api/vs/invites/join', payload: { join: signJoin(fresh, 'INVITER1', clock.now()) } });
+  assert.equal(joined.statusCode, 200, joined.body);
+  assert.equal(joined.json().welcome, false);
+  const t = terms(fresh.address);
+  assert.ok(t.fee.perps > WELCOME_FEE && t.fee.spot > WELCOME_FEE, `a ValueDesk fee: ${t.fee.perps}/${t.fee.spot}`);
+  assert.ok(t.fee.perps <= before.fee.perps && t.fee.spot <= before.fee.spot, 'the referred start tier, never above the fee before');
+  const v = await volume(fresh.address);
+  // Nothing lowers copy and bots: the executor charges its own ladder (null), no welcome budget.
+  assert.equal(v.fees.copy, null);
+  assert.equal(v.fees.bots, null);
+  const me = (await app.inject({ method: 'GET', url: `/api/vs/invites/me?address=${fresh.address}` })).json();
+  assert.equal(me.welcome, null);
+});
+
+test('the welcome (wallets that joined while it was open): a joined wallet signs 0 on site trading in short slices, the executor gets 0 with its budget, and $100k later it is back on its tier', async () => {
+  const inviter = wallet();
+  const fresh = wallet();
+  const { svc, app, clock, terms, volume } = await world({ owners: { INVITER1: inviter.address }, welcomeOpen: true });
   const before = terms(fresh.address);
   assert.ok(before.fee.perps > 0 && before.fee.spot > 0, 'a wallet that has not joined pays its tier');
   // The page checks the code, the wallet signs, the server takes the join.
@@ -147,7 +168,7 @@ test('VIP codes: who joins a VIP\'s code, or one upgraded on the dev page, is VI
   const plain = wallet();
   const [a, b, c, d] = [wallet(), wallet(), wallet(), wallet()];
   const program: FeeProgram = { id: 0, address: vip.address, products: ['perps', 'spot', 'copy', 'bots'], fee: VIP_PROGRAM_FEE, from: T0 - 1, until: T0 + 30 * 86_400_000, label: 'Beta VIP', addedAt: T0, addedBy: 'beta' };
-  const w = await world({ programs: [program], owners: { VIPVIP11: vip.address, PLAIN111: plain.address, JOINED11: a.address } });
+  const w = await world({ programs: [program], owners: { VIPVIP11: vip.address, PLAIN111: plain.address, JOINED11: a.address }, welcomeOpen: true });
   const check = async (code: string) => (await w.app.inject({ method: 'GET', url: `/api/vs/invites/check?code=${code}` })).json().vipDays;
   const post = async (x: ReturnType<typeof wallet>, code: string) => (await w.app.inject({ method: 'POST', url: '/api/vs/invites/join', payload: { join: signJoin(x, code, w.clock.now()) } })).json();
   const progs = (x: string) => w.svc.loweredFor(x, w.clock.now()).fees;

@@ -23,7 +23,7 @@ function store(init: Record<string, string> = {}) {
 test('a link\'s code is kept at once, unasked; the first checked one stands; an own code never', () => {
   const s = store();
   assert.equal(keepInvite('?ref=eddie', 1_000, s), 'EDDIE');
-  assert.deepEqual(pendingInvite(1_000, s), { code: 'EDDIE', at: 1_000, welcome: true, vipDays: 0, checked: false });
+  assert.deepEqual(pendingInvite(1_000, s), { code: 'EDDIE', at: 1_000, welcome: false, vipDays: 0, checked: false });
   // Not asked about yet: the newer link is the one the visitor followed.
   assert.equal(keepInvite('?ref=WNQITYUE', 2_000, s), 'WNQITYUE');
   writeInvite({ ...pendingInvite(2_000, s)!, vipDays: 7, checked: true }, s);

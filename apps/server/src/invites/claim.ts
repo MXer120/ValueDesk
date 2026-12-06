@@ -42,6 +42,11 @@ export const CREDIT_COVER_MIN = 15;
 export const WELCOME_USD = 100_000;
 export const WELCOME_FEE = 0;
 /**
+ * Whether a join now comes with the welcome. Off since owner 2026-12-06 ("Remove that the first $100k in volume are
+ * free"): new joins get none; wallets that joined with it keep the rest of theirs (their join row says so).
+ */
+export const WELCOME_OPEN = false;
+/**
  * A lowered fee from credits or the welcome is handed out for this long at a time: the signed terms and the executor
  * ask again within it, so neither runs on after the credits or the welcome ran out.
  */

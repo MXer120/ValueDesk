@@ -74,7 +74,7 @@ export async function captureInvite(): Promise<void> {
     const { status, body } = await json<{ valid?: boolean; welcome?: boolean; vipDays?: number; full?: { until?: number }; unknown?: boolean }>(`/api/vs/invites/check?code=${kept.code}`);
     if (pendingInvite()?.code !== kept.code || status !== 200) return;
     if (body.valid) {
-      writeInvite({ ...kept, welcome: body.welcome !== false, vipDays: body.vipDays ?? 0, ...(body.full?.until ? { fullUntil: body.full.until } : {}), checked: true });
+      writeInvite({ ...kept, welcome: body.welcome === true, vipDays: body.vipDays ?? 0, ...(body.full?.until ? { fullUntil: body.full.until } : {}), checked: true });
       changed();
     } else if (body.valid === false && !body.unknown) dropInvite();
   } catch {
@@ -228,7 +228,7 @@ export async function joinInvite(provider: Eip1193Provider, address: string, cod
   const { status, body } = await postJoin({ join: { ...fields, signature } }, [2_000, 5_000, 15_000]);
   if (status === 200 && body.ok) {
     void loadMe(address);
-    return { welcome: body.welcome !== false, vipUntil: body.vipUntil ?? null };
+    return { welcome: body.welcome === true, vipUntil: body.vipUntil ?? null };
   }
   throw new InviteError(body.error || `The link was not taken (${status}).`, body.code);
 }
@@ -243,7 +243,7 @@ export async function checkCode(code: string): Promise<{ state: 'ok' } & CodeChe
   try {
     const { status, body } = await json<{ ok?: boolean; valid?: boolean; welcome?: boolean; vipDays?: number; full?: { until?: number }; unknown?: boolean }>(`/api/vs/invites/check?code=${encodeURIComponent(normCode(code))}`);
     if (status !== 200 || body.unknown) return { state: 'silent' };
-    return body.valid ? { state: 'ok', welcome: body.welcome !== false, vipDays: body.vipDays ?? 0, ...(body.full?.until ? { fullUntil: body.full.until } : {}) } : { state: 'bad' };
+    return body.valid ? { state: 'ok', welcome: body.welcome === true, vipDays: body.vipDays ?? 0, ...(body.full?.until ? { fullUntil: body.full.until } : {}) } : { state: 'bad' };
   } catch {
     return { state: 'silent' };
   }
