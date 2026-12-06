@@ -3,7 +3,7 @@
  * benefits and "How it works". Numbers carry the page; words stay to a line.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { WELCOME_USD, type InviteMe, type InviteReferral } from '@sign/invites/claim';
+import { REFERRED_START_USD, WELCOME_USD, type InviteMe, type InviteReferral } from '@sign/invites/claim';
 import { DASH, fmtUsd } from '../../format';
 import { localize } from '../../numStyle';
 import { track } from '../../analytics/usage';
@@ -47,7 +47,7 @@ export function useLink(v: RefView): LinkState {
   const own = useOwnCode(v.sample ? null : v.address);
   const code = v.sample ? 'SAMPLE' : own.state === 'ok' && v.address ? own.code : null;
   const link = code ? inviteLink(code) : null;
-  const text = `Trade on ValueDesk with my link: no ValueDesk fee on your first ${welcomeText()}.`;
+  const text = `Trade on ValueDesk with my link: the ${fmtUsd(REFERRED_START_USD, 0)} fee tier from your first trade and +5% SoPoints on SoDEX.`;
   const copy = async () => {
     if (!link) return;
     if (v.sample) { notify('warn', 'Sample data: there is no link to copy.'); return; }

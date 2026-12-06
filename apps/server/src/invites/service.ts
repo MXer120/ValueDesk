@@ -26,7 +26,7 @@ import { dayOf } from '../builder/counting.js';
 import { MICRO } from '../builder/tiers.js';
 import {
   CREDIT_COVER_MIN, CREDIT_FEE, REFERRED_START_USD, CREDIT_MIN_USD, OURS_CODE, PERK_HORIZON_MS, TIERS, VIP_CODE_DAYS, VIP_CODE_LABEL,
-  WELCOME_FEE, WELCOME_USD, INVITES_PER_WEEK, inviteWeekStart, sharesFor, type InviteMe, type InviteReferral,
+  WELCOME_FEE, WELCOME_OPEN, WELCOME_USD, INVITES_PER_WEEK, inviteWeekStart, sharesFor, type InviteMe, type InviteReferral,
 } from './claim.js';
 import { sodexCodeOf, sodexInviterOf, sodexOwnerOf } from './sodex.js';
 import type { InviteStore } from './store.js';
@@ -106,6 +106,8 @@ export class InviteService {
       inviterOf?: (wallet: string) => Promise<string | null | undefined>;
       /** Whether a wallet is VIP now (default: as the app shows it - builder vipNow or a VIP program). */
       isVip?: (address: string) => boolean;
+      /** Whether a join now comes with the welcome (default WELCOME_OPEN: off since 2026-12-06). */
+      welcomeOpen?: boolean;
     } = {},
   ) {
     for (const w of store.creditWallets()) if (store.stateOf(w)?.paying) this.paying.add(w);
@@ -118,6 +120,11 @@ export class InviteService {
 
   private now(): number {
     return this.o.now?.() ?? Date.now();
+  }
+
+  /** Whether a join now comes with the welcome; wallets that joined with it keep it either way (their join row). */
+  get welcomeOpen(): boolean {
+    return this.o.welcomeOpen ?? WELCOME_OPEN;
   }
 
   /** Keep the ledger (main API). */
@@ -193,7 +200,7 @@ export class InviteService {
     if (this.store.joinOf(a)) return { ok: false, why: 'joined already' };
     if (this.store.hasReferrals(a)) return { ok: false, why: 'has referrals of its own' };
     const now = this.now();
-    const welcome = true;
+    const welcome = this.welcomeOpen;
     const days = this.vipDaysOf(c, by);
     const vipUntil = days ? now + days * 86_400_000 : null;
     if (dry) return { ok: true, welcome, vipUntil };
@@ -244,7 +251,7 @@ export class InviteService {
     if (code === OURS_CODE) return { valid: false, welcome: false, vipDays: 0, silent: false };
     const owner = await this.ownerOf(code);
     if (owner === undefined) return { valid: false, welcome: false, vipDays: 0, silent: true };
-    return owner ? { valid: true, welcome: true, vipDays: this.vipDaysOf(code, owner), silent: false, ...this.fullOf(owner) } : { valid: false, welcome: false, vipDays: 0, silent: false };
+    return owner ? { valid: true, welcome: this.welcomeOpen, vipDays: this.vipDaysOf(code, owner), silent: false, ...this.fullOf(owner) } : { valid: false, welcome: false, vipDays: 0, silent: false };
   }
 
   /** The code's joins of this week are taken: until when. */

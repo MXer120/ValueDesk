@@ -141,7 +141,7 @@ export async function inviteRoutes(app: FastifyInstance, opts: InviteRouteOption
     const days = s.vipDaysOf(code, owner);
     // Traded here before it could join: taken all the same when SoDEX has it under this very inviter.
     const traded = s.hasOldVolume(c.join.wallet) && (await s.inviterOf(c.join.wallet)) !== owner;
-    const r = s.store.join(c.join, owner, { hasVolume: traded, welcome: true, vipUntil: days ? at + days * 86_400_000 : null, via }, at);
+    const r = s.store.join(c.join, owner, { hasVolume: traded, welcome: s.welcomeOpen, vipUntil: days ? at + days * 86_400_000 : null, via }, at);
     if (r.ok) {
       if (r.fresh) {
         s.store.count(via, at);

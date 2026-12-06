@@ -23,7 +23,7 @@ import { RewardsPanel, Traders } from './Rewards';
 import { agoText, updatedAt } from './updated';
 import { OwnLinkBar } from './OwnCode';
 import { UseCodeButton } from './UseCode';
-import { compact, credit, day, pct, useLink, usd2, welcomeText, type RefView } from './parts';
+import { compact, credit, day, pct, useLink, usd2, type RefView } from './parts';
 
 const payingText = (me: InviteMe) => (me.credits.paying ? 'Paying your fees now' : me.credits.balanceUsd > 0 ? 'Collecting' : 'Nothing to spend yet');
 
@@ -55,13 +55,12 @@ function Steps({ me, vip }: { me: InviteMe | null; vip: boolean }) {
       </article>
       <article>
         <h2><i>2</i>They join</h2>
-        <p>One free signature. Their first trades are on us.</p>
+        <p>One free signature. They pay a lower fee from the first trade.</p>
         <div className="rf-steps__art">
           <div className="rf-pass">
-            <div className="rf-pass__l"><Icon name="bolt" size={28} /><b>$0</b><small>their fee</small></div>
+            <div className="rf-pass__l"><Icon name="bolt" size={28} /><b>+5%</b><small>SoPoints</small></div>
             <svg viewBox="0 0 20 160" preserveAspectRatio="none" aria-hidden="true"><path d="M4 0v56l12 14v50L4 134v26" /></svg>
             <ul>
-              <li className="rf-ok"><Icon name="check" size={16} />First {welcomeText()}</li>
               <li className="rf-ok"><Icon name="check" size={16} />${REFERRED_START_USD / 1000}K fee tier at once</li>
               <li className={open ? 'rf-ok is-vip' : 'rf-ok is-locked'}>{open ? <Icon name="star" size={16} /> : <Lock />}<span className={open ? 'vip-text' : undefined}>VIP {VIP_CODE_DAYS} days{open ? '' : ", with a VIP's code"}</span></li>
             </ul>
@@ -123,7 +122,7 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
         <div className="rf-g__body">
           <div className="rf-g__front" aria-hidden={how} {...(how ? { inert: '' } : {})}>
             <div className="rf-g__t">
-              <h2>They start with 0 fees.<br />You earn <span className={gold}>{pct(rates[0])}</span> after.</h2>
+              <h2>They pay a lower fee.<br />You earn <span className={gold}>{pct(rates[0])}</span> of it.</h2>
               <OwnLinkBar l={l} v={v} s={s} provider={provider} />
             </div>
             <div className="rf-g__art"><Gift /></div>
@@ -142,7 +141,7 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
           <div className="rf-pays__g">
             <h3>They get</h3>
             <ul>
-              <Pay v="$0" t={`Fees, first ${welcomeText()}`} />
+              <Pay v={`$${REFERRED_START_USD / 1000}K`} t="Fee tier from the first trade" />
               <Pay v="+5%" t="SoPoints" sodex={YOU_GET[0]!.source.url} />
             </ul>
           </div>

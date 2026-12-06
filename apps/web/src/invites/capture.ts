@@ -6,7 +6,7 @@
  * Kept without asking anyone: whether the code is someone's is asked afterwards (invites.ts captureInvite), and a code
  * that could not be asked about (a slow phone, a closed tab, SoDEX silent) stays until it is. No wallet code in here.
  */
-import { CODE_RE, INVITE_PARAM, OURS_CODE, normCode } from '@sign/invites/claim';
+import { CODE_RE, INVITE_PARAM, OURS_CODE, WELCOME_OPEN, normCode } from '@sign/invites/claim';
 
 export const INVITE_KEY = 'vd.invite';
 /** SoDEX codes of the wallets this browser connected: a link of one of them is never offered here (own link). */
@@ -61,7 +61,7 @@ export function pendingInvite(now = Date.now(), s: Store | null = local()): Pend
     if (!v?.code || !CODE_RE.test(v.code) || now - Number(v.at ?? 0) >= KEEP_MS) return null;
     if (readOwn(s).includes(v.code)) return null;
     // Kept before 2026-11-25: only ever after the check.
-    return { code: v.code, at: Number(v.at), welcome: v.welcome !== false, vipDays: Number(v.vipDays) || 0, ...(Number(v.fullUntil) > 0 ? { fullUntil: Number(v.fullUntil) } : {}), checked: v.checked !== false };
+    return { code: v.code, at: Number(v.at), welcome: WELCOME_OPEN && v.welcome === true, vipDays: Number(v.vipDays) || 0, ...(Number(v.fullUntil) > 0 ? { fullUntil: Number(v.fullUntil) } : {}), checked: v.checked !== false };
   } catch {
     return null;
   }
@@ -77,6 +77,6 @@ export function keepInvite(search: string, now = Date.now(), s: Store | null = l
   if (!code || readOwn(s).includes(code)) return null;
   const have = pendingInvite(now, s);
   if (have && (have.checked || have.code === code)) return have.code;
-  writeInvite({ code, at: now, welcome: true, vipDays: 0, checked: false }, s);
+  writeInvite({ code, at: now, welcome: WELCOME_OPEN, vipDays: 0, checked: false }, s);
   return code;
 }

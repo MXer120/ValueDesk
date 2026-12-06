@@ -156,7 +156,7 @@ export function UseCodeDialog({ address, provider, me, initial, locked, onClose,
     try {
       if (sim || !provider) {
         await new Promise((r) => setTimeout(r, 900));
-        setGot({ welcome: check?.welcome !== false, vipUntil: check?.vipDays ? Date.now() + check.vipDays * 86_400_000 : null });
+        setGot({ welcome: check?.welcome === true, vipUntil: check?.vipDays ? Date.now() + check.vipDays * 86_400_000 : null });
         return;
       }
       const r = await joinInvite(provider, address, code);
