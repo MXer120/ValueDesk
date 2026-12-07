@@ -19,7 +19,8 @@
  */
 import { decimalInput } from '../numberInput';
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { COPY_FEE_MAX, COPY_FEE_WINDOW_DAYS, copyFeeFor, feePercent } from '@copy-engine';
+import { COPY_FEE_LADDER, COPY_FEE_MAX, COPY_FEE_WINDOW_DAYS, copyFeeFor, feePercent } from '@copy-engine';
+import { useVipStanding } from '../../invites/vipStanding';
 import { subscribeTerms, termsView } from '../../trading/terms';
 import { Modal } from '../Modal';
 import { DlgSwitch } from '../dialogParts';
@@ -478,7 +479,11 @@ function RunStep({ c, multBlocked, onPrimary }: { c: CopyContext; multBlocked: b
   useSyncExternalStore(subscribeTerms, () => termsView(wallet)?.volumeUsd ?? null, () => null);
   const tv = termsView(wallet);
   const vol14 = tv && tv.volumeDays === COPY_FEE_WINDOW_DAYS ? tv.volumeUsd : null;
-  const feeTenths = c.setup.paper ? 0 : c.runOn === 'hosted' ? copyFeeFor(vol14) : COPY_FEE_MAX;
+  // VIP (own $1M, a program, a VIP invite's days): the executor charges the lowest step (server 1's fees.copy), so does
+  // this line (owner 2026-12-07: "referred users always see standard not vip").
+  const vip = useVipStanding(wallet)?.eligible === true;
+  const hostedFee = vip ? Math.min(copyFeeFor(vol14), ...COPY_FEE_LADDER.map((s) => s.fee)) : copyFeeFor(vol14);
+  const feeTenths = c.setup.paper ? 0 : c.runOn === 'hosted' ? hostedFee : COPY_FEE_MAX;
   const fee = feeTenths / 100_000;
   const chips = useMemo(() => [0.25, 0.5, 0.75, 1], []);
 
@@ -507,7 +512,7 @@ function RunStep({ c, multBlocked, onPrimary }: { c: CopyContext; multBlocked: b
         <dl className="cpy-fees">
           <div>
             <dt>Your copy fee</dt>
-            <dd title={c.runOn === 'hosted' ? 'The step of your verified 14-day volume; it falls as the volume grows.' : 'A copy in this browser pays the first step.'}>
+            <dd title={c.runOn === 'hosted' ? (vip ? 'VIP: the lowest copy fee.' : 'The step of your verified 14-day volume; it falls as the volume grows.') : 'A copy in this browser pays the first step.'}>
               {c.setup.paper ? 'none (paper)' : `${localize(feePercent(feeTenths))} per copied order`}
             </dd>
             {c.runOn === 'hosted' && vol14 !== null && <small className="cpy-fees__sub">{`14-day volume ${fmtUsd(vol14, 0)}`}</small>}

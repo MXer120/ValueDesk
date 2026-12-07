@@ -13,6 +13,7 @@ import { fmtFixed, localize } from '../numStyle';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { builderRateToFraction } from '@sodex-core';
 import { BOT_FEE_LADDER, BOT_FEE_VIP, BOT_VIP_MIN_USD } from '@copy-engine';
+import { useVipStanding, type Eligibility } from '../invites/vipStanding';
 import {
   BUILDER_LADDER,
   COPY_LADDER,
@@ -142,6 +143,26 @@ export function FeeSchedule({ open, onClose, engine, address, rates, table = 'so
 
 function Here() {
   return <span className="fee-sched__pill">You're here</span>;
+}
+
+/** What makes this wallet VIP, said on its row: the invite's or program's name and end, else its own volume. */
+function vipLine(e: Eligibility | null): string {
+  if (e?.promo) return `${e.promo.label}${e.promo.until ? ` · until ${new Date(e.promo.until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}`;
+  return '$1M own volume in 14 days';
+}
+
+/** The VIP row under a ValueDesk ladder (gold, components/vip.css); marked when the wallet is VIP now. */
+function VipRow({ you, why, cells }: { you: boolean; why: string | null; cells: string[] }) {
+  return (
+    <tr className={you ? 'vip-row is-you' : 'vip-row'}>
+      <td>
+        <b className="vip-text">VIP</b>
+        {you && <span className="fee-sched__pill vip-pill">You're here</span>}
+      </td>
+      <td>{you && why ? why : '≥ $1,000,000 own volume, a VIP program or a VIP invite'}</td>
+      {cells.map((c, i) => <td key={i} className="num vip-text">{c}</td>)}
+    </tr>
+  );
 }
 
 function EngineHead({
@@ -319,6 +340,13 @@ function ValueDesk({ address }: { address: string | null }) {
   const row = inRange ? reported : fromVolume !== null ? fromVolume : address ? builderTierIndex(perpsFee, 'perps', null) : null;
   const copyRow = volume !== null ? ladderIndex(volume, COPY_LADDER.map((r) => r.minVolumeUsd)) : null;
   const botRow = volume !== null && volume < BOT_VIP_MIN_USD ? ladderIndex(volume, BOT_FEE_LADDER.map((r) => r.fromUsd)) : null;
+  // VIP by standing (own $1M, a VIP program, a VIP invite's days - the server's check), not by volume alone: a VIP
+  // invite's wallet read as the first step here (owner 2026-12-07, "referred users always see standard not vip").
+  const standing = useVipStanding(address);
+  const vip = standing?.eligible === true;
+  const vipWhy = vip ? vipLine(standing) : null;
+  const top = BUILDER_LADDER[BUILDER_LADDER.length - 1]!;
+  const copyTop = Math.min(...COPY_LADDER.map((r) => r.fee));
 
   return (
     <>
@@ -336,16 +364,17 @@ function ValueDesk({ address }: { address: string | null }) {
             </thead>
             <tbody>
               {BUILDER_LADDER.map((tier, i) => (
-                <tr key={tier.minVolumeUsd} className={row === i ? 'is-you' : undefined}>
+                <tr key={tier.minVolumeUsd} className={!vip && row === i ? 'is-you' : undefined}>
                   <td>
                     {i}
-                    {row === i && <Here />}
+                    {!vip && row === i && <Here />}
                   </td>
                   <td>{builderVolumeLabel(i)}</td>
                   <td className="num">{fmtRate(builderRateToFraction(tier.perps))}</td>
                   <td className="num">{fmtRate(builderRateToFraction(tier.spot))}</td>
                 </tr>
               ))}
+              <VipRow you={vip} why={vipWhy} cells={[fmtRate(builderRateToFraction(top.perps)), fmtRate(builderRateToFraction(top.spot))]} />
             </tbody>
           </table>
         </div>
@@ -364,20 +393,16 @@ function ValueDesk({ address }: { address: string | null }) {
             </thead>
             <tbody>
               {BOT_FEE_LADDER.map((tier, i) => (
-                <tr key={tier.fromUsd} className={botRow === i ? 'is-you' : undefined}>
+                <tr key={tier.fromUsd} className={!vip && botRow === i ? 'is-you' : undefined}>
                   <td>
                     {i}
-                    {botRow === i && <span className="fee-sched__pill">This volume</span>}
+                    {!vip && botRow === i && <span className="fee-sched__pill">This volume</span>}
                   </td>
                   <td>{botVolumeLabel(i)}</td>
                   <td className="num">{fmtRate(builderRateToFraction(tier.fee))}</td>
                 </tr>
               ))}
-              <tr className="vip-row">
-                <td><b className="vip-text">VIP</b></td>
-                <td>≥ $1,000,000 own volume, or a VIP program</td>
-                <td className="num">{fmtRate(builderRateToFraction(BOT_FEE_VIP))}</td>
-              </tr>
+              <VipRow you={vip} why={vipWhy} cells={[fmtRate(builderRateToFraction(BOT_FEE_VIP))]} />
             </tbody>
           </table>
         </div>
@@ -396,15 +421,16 @@ function ValueDesk({ address }: { address: string | null }) {
             </thead>
             <tbody>
               {COPY_LADDER.map((tier, i) => (
-                <tr key={tier.minVolumeUsd} className={copyRow === i ? 'is-you' : undefined}>
+                <tr key={tier.minVolumeUsd} className={!vip && copyRow === i ? 'is-you' : undefined}>
                   <td>
                     {i}
-                    {copyRow === i && <span className="fee-sched__pill">This volume</span>}
+                    {!vip && copyRow === i && <span className="fee-sched__pill">This volume</span>}
                   </td>
                   <td>{copyVolumeLabel(i)}</td>
                   <td className="num">{fmtRate(builderRateToFraction(tier.fee))}</td>
                 </tr>
               ))}
+              <VipRow you={vip} why={vipWhy} cells={[fmtRate(builderRateToFraction(copyTop))]} />
             </tbody>
           </table>
         </div>
