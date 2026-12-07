@@ -123,6 +123,16 @@ const CHECKS_PER_PAGE = 2;
 const ORDER_RETAIN_MS = 30 * 86_400_000;
 const MAX_ORDER_ROWS = 2_000;
 
+/**
+ * Engine orders counted on a later proven one (trustStep, store.trustCandidates): how often, how many at a time, how
+ * old an order must be (the explorer gets the newest as spot checks first), and how long an engine order the explorer
+ * found not ours (another builder's, or underpaid) keeps its wallet out of it.
+ */
+const TRUST_EVERY_MS = 60_000;
+const TRUST_BATCH = 500;
+const TRUST_MIN_AGE_MS = 10 * 60_000;
+const TRUST_CLEAN_MS = 30 * 86_400_000;
+
 /** The verifier waits while more than this share of the gateway budget this process shares is in use. */
 const WEIGHT_BUSY_SHARE = 2 / 3;
 
@@ -266,6 +276,8 @@ export class Verifier {
   private explorerPause = 0;
   private explorerStreak = 0;
   private explorerPoll = 0;
+  /** When trustStep last ran. */
+  private trustedAt = 0;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private busy = false;
@@ -465,6 +477,11 @@ export class Verifier {
       if (this.now() >= ready) await this.historyStep(cfg, job);
       const next = this.nextJob();
       if (next) waits.push(Math.max(next.due, this.historyReady()) - this.now());
+    }
+
+    if (this.now() - this.trustedAt >= TRUST_EVERY_MS && this.store.hasLookups(cfg.builderId)) {
+      this.trustedAt = this.now();
+      this.guard(() => this.trustStep(cfg));
     }
 
     if (Number.isFinite(this.explorerGap) && this.store.hasLookups(cfg.builderId)) {
@@ -726,6 +743,59 @@ export class Verifier {
 
   // --- explorer -----------------------------------------------------------------------------
 
+  /**
+   * The fee an order placed at `at` owed (tenths of a bp). An order of the copy or algo engines names the copy ladder's
+   * fee, not the site's: owed is the lower of the two (owner 2026-11-01 - a follower on a lower ladder step was flagged
+   * underpaid). The ladder's volume is the wallet's 14 days up to now, a little more than at the order: lenient, never
+   * stricter. `ladder` memoises the window per day for a batch (trustStep).
+   */
+  private owedFor(cfg: TiersConfig, address: string, engine: Engine, clOrdID: string | null, at: number, ladder?: Map<string, number>): number {
+    const builder = cfg.builderId;
+    const siteOwed = feeOwedAt(this.store.feeHistory(builder, address), this.defaults(cfg), engine, at);
+    if (clOrdID === null || !ENGINE_ORDER_ID.test(clOrdID)) return siteOwed;
+    const from = dayOf(at) - (COPY_LADDER_DAYS - 1);
+    const key = `${address}|${from}`;
+    let usd = ladder?.get(key);
+    if (usd === undefined) {
+      const v = this.store.windowMicro(builder, address, from);
+      usd = (v.perps + v.spot) / 1e6;
+      ladder?.set(key, usd);
+    }
+    // An engine order is a copy's or an algo's - a bot's too (all 'va-'): the lower of the two ladders, and of what
+    // VIP or a fee program allowed when it was placed (owner 2026-11-08). Lenient, never stricter.
+    return Math.min(siteOwed, copyLadderFee(usd), botLadderFee(usd), this.o.engineFloor?.(address, at) ?? Infinity);
+  }
+
+  /**
+   * Engine orders that count without a lookup of their own (store.trustCandidates has the rule and why): each one whose
+   * paid fee - the fee its fills paid, which is the fee the order named - is at least what it owed. One that paid less
+   * waits for the explorer as before (it may be underpaid). Runs every TRUST_EVERY_MS, at most TRUST_BATCH orders.
+   */
+  private trustStep(cfg: TiersConfig): number {
+    const builder = cfg.builderId;
+    const now = this.now();
+    const found = this.store.trustCandidates(builder, now - TRUST_MIN_AGE_MS, now - TRUST_CLEAN_MS, TRUST_BATCH);
+    if (!found.length) return 0;
+    const ladder = new Map<string, number>();
+    const groups = new Map<string, { wallet: WalletRow; engine: Engine; rows: OrderRow[] }>();
+    for (const f of found) {
+      if (f.row.rate < this.owedFor(cfg, f.wallet.address, f.engine, f.row.clOrdID, f.row.t, ladder)) continue;
+      const k = `${f.wallet.address}|${f.engine}`;
+      const g = groups.get(k) ?? { wallet: f.wallet, engine: f.engine, rows: [] };
+      g.rows.push(f.row);
+      groups.set(k, g);
+    }
+    let n = 0;
+    const changed = new Set<string>();
+    for (const g of groups.values()) {
+      const add = this.store.commitTrusted(builder, g.wallet.address, g.wallet.createdAt, g.engine, g.rows);
+      if (add > 0) { n += g.rows.length; changed.add(g.wallet.address); }
+    }
+    for (const a of changed) this.o.onChange?.(a);
+    if (n) this.log.info({ orders: n, wallets: changed.size }, 'builder verifier: engine orders counted on a later proven one');
+    return n;
+  }
+
   private async explorerStep(cfg: TiersConfig): Promise<void> {
     const builder = cfg.builderId;
     const now = this.now();
@@ -807,18 +877,7 @@ export class Verifier {
       return;
     }
 
-    const siteOwed = feeOwedAt(this.store.feeHistory(builder, w.address), this.defaults(cfg), engine, facts.createdAt);
-    // An order of the copy or algo engines names the copy ladder's fee, not the site's: owed is the
-    // lower of the two (owner 2026-11-01 - a follower on a lower ladder step was flagged underpaid).
-    // The ladder's volume is the wallet's 14 days up to now, a little more than at the order: lenient, never stricter.
-    let owed = siteOwed;
-    if (row.clOrdID !== null && ENGINE_ORDER_ID.test(row.clOrdID)) {
-      const v = this.store.windowMicro(builder, w.address, dayOf(facts.createdAt) - (COPY_LADDER_DAYS - 1));
-      const usd = (v.perps + v.spot) / 1e6;
-      // An engine order is a copy's or an algo's - a bot's too (all 'va-'): the lower of the two ladders, and of what
-      // VIP or a fee program allowed when it was placed (owner 2026-11-08). Lenient, never stricter.
-      owed = Math.min(siteOwed, copyLadderFee(usd), botLadderFee(usd), this.o.engineFloor?.(w.address, facts.createdAt) ?? Infinity);
-    }
+    const owed = this.owedFor(cfg, w.address, engine, row.clOrdID, facts.createdAt);
     const keys = this.store.keysOf(w.address);
     const verdict = judgeOrder(row, facts, { builderId: builder, owed, appKeys: new Set(keys.keys()), since: this.store.since() });
     const proof = (kind: Evidence['kind']): Evidence => ({
