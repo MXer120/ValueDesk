@@ -129,8 +129,9 @@ const MAX_ORDER_ROWS = 2_000;
  * found not ours (another builder's, or underpaid) keeps its wallet out of it.
  */
 const TRUST_EVERY_MS = 60_000;
-const TRUST_BATCH = 500;
+const TRUST_BATCH = 200;
 const TRUST_MIN_AGE_MS = 10 * 60_000;
+const TRUST_OWED_KEYS = 40;
 const TRUST_CLEAN_MS = 30 * 86_400_000;
 
 /** The verifier waits while more than this share of the gateway budget this process shares is in use. */
@@ -481,7 +482,7 @@ export class Verifier {
 
     if (this.now() - this.trustedAt >= TRUST_EVERY_MS && this.store.hasLookups(cfg.builderId)) {
       this.trustedAt = this.now();
-      this.guard(() => this.trustStep(cfg));
+      await this.trustStep(cfg);
     }
 
     if (Number.isFinite(this.explorerGap) && this.store.hasLookups(cfg.builderId)) {
@@ -770,16 +771,37 @@ export class Verifier {
    * Engine orders that count without a lookup of their own (store.trustCandidates has the rule and why): each one whose
    * paid fee - the fee its fills paid, which is the fee the order named - is at least what it owed. One that paid less
    * waits for the explorer as before (it may be underpaid). Runs every TRUST_EVERY_MS, at most TRUST_BATCH orders.
+   *
+   * The fee owed is worked out once per wallet, engine, kind of order and hour - the lower of the hour's start and end,
+   * so a program or VIP that began within it counts (lenient, never stricter). Per order it was the whole fee picture
+   * (engineFloor: VIP, programs, invites) 500 times on the API's thread: v0.2.296 froze it for 36 s and was rolled back.
+   * Between wallets the event loop gets its turn.
    */
-  private trustStep(cfg: TiersConfig): number {
+  private async trustStep(cfg: TiersConfig): Promise<number> {
     const builder = cfg.builderId;
+    const started = Date.now();
     const now = this.now();
-    const found = this.store.trustCandidates(builder, now - TRUST_MIN_AGE_MS, now - TRUST_CLEAN_MS, TRUST_BATCH);
+    const found = this.guard(() => this.store.trustCandidates(builder, now - TRUST_MIN_AGE_MS, now - TRUST_CLEAN_MS, TRUST_BATCH)) ?? [];
     if (!found.length) return 0;
     const ladder = new Map<string, number>();
+    const owedAt = new Map<string, number>();
+    const keyOf = (address: string, engine: Engine, cl: string | null, t: number) => `${address}|${engine}|${cl !== null && ENGINE_ORDER_ID.test(cl) ? 'e' : 's'}|${Math.floor(t / 3_600_000)}`;
+    // One fee picture at a time, the event loop between them; at most TRUST_OWED_KEYS a run (the rest wait a minute).
+    for (const f of found) {
+      const k = keyOf(f.wallet.address, f.engine, f.row.clOrdID, f.row.t);
+      if (owedAt.has(k)) continue;
+      if (owedAt.size >= TRUST_OWED_KEYS || this.stopped) break;
+      await new Promise<void>((r) => setImmediate(r));
+      const hour = Math.floor(f.row.t / 3_600_000);
+      owedAt.set(k, Math.min(
+        this.owedFor(cfg, f.wallet.address, f.engine, f.row.clOrdID, hour * 3_600_000, ladder),
+        this.owedFor(cfg, f.wallet.address, f.engine, f.row.clOrdID, Math.min(now, (hour + 1) * 3_600_000 - 1), ladder),
+      ));
+    }
     const groups = new Map<string, { wallet: WalletRow; engine: Engine; rows: OrderRow[] }>();
     for (const f of found) {
-      if (f.row.rate < this.owedFor(cfg, f.wallet.address, f.engine, f.row.clOrdID, f.row.t, ladder)) continue;
+      const due = owedAt.get(keyOf(f.wallet.address, f.engine, f.row.clOrdID, f.row.t));
+      if (due === undefined || f.row.rate < due) continue;
       const k = `${f.wallet.address}|${f.engine}`;
       const g = groups.get(k) ?? { wallet: f.wallet, engine: f.engine, rows: [] };
       g.rows.push(f.row);
@@ -788,11 +810,16 @@ export class Verifier {
     let n = 0;
     const changed = new Set<string>();
     for (const g of groups.values()) {
-      const add = this.store.commitTrusted(builder, g.wallet.address, g.wallet.createdAt, g.engine, g.rows);
+      await new Promise<void>((r) => setImmediate(r));
+      if (this.stopped) break;
+      const add = this.guard(() => this.store.commitTrusted(builder, g.wallet.address, g.wallet.createdAt, g.engine, g.rows)) ?? 0;
       if (add > 0) { n += g.rows.length; changed.add(g.wallet.address); }
     }
-    for (const a of changed) this.o.onChange?.(a);
-    if (n) this.log.info({ orders: n, wallets: changed.size }, 'builder verifier: engine orders counted on a later proven one');
+    for (const a of changed) {
+      await new Promise<void>((r) => setImmediate(r));
+      this.o.onChange?.(a);
+    }
+    if (n) this.log.info({ orders: n, wallets: changed.size, keys: owedAt.size, ms: Date.now() - started }, 'builder verifier: engine orders counted on a later proven one');
     return n;
   }
 
