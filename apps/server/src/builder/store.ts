@@ -35,7 +35,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Engine } from './config.js';
-import { OrderState, addMicro, type FeeRow, type OrderRow, type OrderStateValue } from './counting.js';
+import { OrderState, addMicro, dayOf, type FeeRow, type OrderRow, type OrderStateValue } from './counting.js';
 import { mayPrune } from '../retention.js';
 
 export const SCHEMA_VERSION = 1;
@@ -331,6 +331,8 @@ const orderOf = (r: Row): OrderRow => ({
  * ENGINE_ORDER_ID) and the site's manual tickets (`vs-`, web trading/orderParams.ts genClOrdID). The explorer still
  * decides whose an order is; this only says which to ask about first (nextLookup).
  */
+/** Our executor's orders only (tiers.ts ENGINE_ORDER_ID): copies, algos and bots. */
+const ENGINE_ORDER_SQL = "(coalesce(cl, '') LIKE 'va-%' OR coalesce(cl, '') LIKE 'vdc-%' OR coalesce(cl, '') LIKE 'vds-%')";
 const OWN_ORDER_SQL = "(coalesce(cl, '') LIKE 'va-%' OR coalesce(cl, '') LIKE 'vdc-%' OR coalesce(cl, '') LIKE 'vds-%' OR coalesce(cl, '') LIKE 'vs-%')";
 /** Wallets with orders waiting, in turn, for the own-orders pass of nextLookup. */
 const OWN_FIRST_WALLETS = 200;
@@ -684,6 +686,71 @@ export class BuilderStore {
       this.q('UPDATE wallets SET looked_at = ?, open_n = CASE WHEN ? THEN open_n ELSE 0 END WHERE builder = ? AND address = ?').run(now, any ? 1 : 0, builder, w.address);
     }
     return null;
+  }
+
+  /**
+   * Engine orders (ENGINE_ORDER_ID: our executor's `va-`/`vdc-`/`vds-` ids) that may count without their own explorer
+   * lookup (verifier trustStep): waiting, older than `before`, and older than an engine order of the same wallet and
+   * engine that the explorer has PROVEN ours (counted with a lookup, tries > 0), in a wallet none of whose engine
+   * orders the explorer found another builder's or underpaid since `cleanSince`. Oldest first.
+   *
+   * Why (2026-12-07, owner: "The referral section doesnt updte"): the explorer answers one order per call at 3 a
+   * minute (~4,300 a day) and two bot wallets alone placed ~7,000 engine orders a day - 0xe941 5,242 with none
+   * counted, EDDIE 1,856 with a backlog from 12-05 05:31 that froze his "Updated" stamp. Lookups stay on the newest
+   * orders as spot checks; one that is not ours stops this for its wallet.
+   */
+  trustCandidates(builder: number, before: number, cleanSince: number, limit: number): Array<{ wallet: WalletRow; engine: Engine; row: OrderRow }> {
+    // Wallet by wallet on the primary key (builder, address, engine, ...): one statement over every order took 5.6 s on
+    // production's 54k rows, and this runs on the API's thread.
+    const out: Array<{ wallet: WalletRow; engine: Engine; row: OrderRow }> = [];
+    const wallets = this.q('SELECT * FROM wallets WHERE builder = ? AND open_n > 0 ORDER BY looked_at').all(builder) as Row[];
+    for (const raw of wallets) {
+      if (out.length >= limit) break;
+      const address = str(raw.address);
+      const bad = this.q(
+        `SELECT 1 AS x FROM orders WHERE builder = ? AND address = ? AND state IN (${OrderState.other}, ${OrderState.underpaid}) AND ${ENGINE_ORDER_SQL} AND t >= ? LIMIT 1`,
+      ).get(builder, address, cleanSince);
+      if (bad) continue;
+      const proven = this.q(
+        `SELECT engine, max(t) AS at FROM orders WHERE builder = ? AND address = ? AND state = ${OrderState.counted} AND tries > 0 AND ${ENGINE_ORDER_SQL} GROUP BY engine`,
+      ).all(builder, address) as Row[];
+      const wallet = walletOf(raw);
+      for (const p of proven) {
+        const engine: Engine = str(p.engine) === 'spot' ? 'spot' : 'perps';
+        const rows = this.q(
+          `SELECT * FROM orders WHERE builder = ? AND address = ? AND engine = ? AND state = ${OrderState.pending} AND ${ENGINE_ORDER_SQL} AND t < ? AND last_t < ?
+           ORDER BY t LIMIT ?`,
+        ).all(builder, address, engine, num(p.at), before, limit - out.length) as Row[];
+        for (const r of rows) out.push({ wallet, engine, row: orderOf(r) });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Count a wallet's trusted engine orders in one go (trustCandidates): each becomes counted with its paid fills,
+   * keeping `tries` 0 (counted without a lookup of its own). Its volume goes on its first fill's day, as a lookup's.
+   * Unlike commitLookup it leaves `looked_at` and `misses` alone: the lookup lane's turns are not touched.
+   */
+  commitTrusted(builder: number, address: string, gen: number, engine: Engine, rows: readonly OrderRow[]): number {
+    return this.tx(() => {
+      const w = this.wallet(builder, address);
+      if (!w || w.createdAt !== gen || !rows.length) return 0;
+      let add = 0;
+      const byDay = new Map<number, number>();
+      for (const r of rows) {
+        add = addMicro(add, r.paidMicro);
+        const d = dayOf(r.t);
+        byDay.set(d, addMicro(byDay.get(d) ?? 0, r.paidMicro));
+        this.putOrder(builder, address, engine, { ...r, state: OrderState.counted, countedMicro: addMicro(r.countedMicro, r.paidMicro), nextAt: 0 });
+      }
+      const perps = engine === 'perps' ? addMicro(w.perpsMicro, add) : w.perpsMicro;
+      const spot = engine === 'spot' ? addMicro(w.spotMicro, add) : w.spotMicro;
+      this.q('UPDATE wallets SET perps_micro = ?, spot_micro = ?, open_n = max(open_n - ?, 0) WHERE builder = ? AND address = ?')
+        .run(perps, spot, rows.length, builder, address);
+      this.addDays(builder, address, engine, byDay);
+      return add;
+    });
   }
 
   /** Is any order waiting for the explorer at all? */
