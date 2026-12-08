@@ -70,6 +70,8 @@ export interface BotsCtx {
   liveAllowed: boolean;
   /** This wallet's bot fee now, tenths of a bp: the executor's /me (its ladder step or VIP), else the ladder's first step. */
   feeTenths: number;
+  /** The executor's /me says this wallet's bot fee is VIP's (VIP by volume, a program, a VIP invite, its allowlist). */
+  feeVip: boolean;
   busy: string | null;
   setup: (paper: boolean) => void;
   setupWhy: (paper: boolean) => string | null;
@@ -308,6 +310,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     supported,
     liveAllowed: liveBotsFor(address),
     feeTenths: meBots(live.hosted.me)?.feeTenths ?? live.hosted.info?.bots?.ladder?.[0]?.fee ?? BOT_FEE_FIRST_STEP_TENTHS,
+    feeVip: meBots(live.hosted.me)?.vip === true,
     busy,
     live,
     setup: (paper) => setSetup({ paper }),
