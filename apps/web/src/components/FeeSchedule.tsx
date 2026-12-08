@@ -160,7 +160,7 @@ function VipRow({ you, why, cells }: { you: boolean; why: string | null; cells: 
         {you && <span className="fee-sched__pill vip-pill">You're here</span>}
       </td>
       <td>{you && why ? why : '≥ $1,000,000 own volume, a VIP program or a VIP invite'}</td>
-      {cells.map((c, i) => <td key={i} className="num vip-text">{c}</td>)}
+      {cells.map((c, i) => <td key={i} className="num"><b className="vip-text">{c}</b></td>)}
     </tr>
   );
 }

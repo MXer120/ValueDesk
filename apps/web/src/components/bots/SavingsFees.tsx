@@ -108,8 +108,8 @@ export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd,
   perDay: number;
   /** The wallet's 14-day volume the builder ledger counted (null: not known). */
   volumeUsd: number | null;
-  /** VIP by standing (the server's VIP check: volume, a program, a VIP invite's days), never read off the fee charged now. */
-  vip: boolean;
+  /** VIP by standing (the server's VIP check: volume, a program, a VIP invite's days), never read off the fee charged now. Null: not known yet (no row marked). */
+  vip: boolean | null;
   /** A VIP program's or VIP invite's end (null: none, or no end) and its name ("VIP invite"). */
   vipUntil?: number | null;
   vipWhy?: string | null;
@@ -122,7 +122,7 @@ export function SavingsFees({ sodexTier, stakeTier, makerFee, perDay, volumeUsd,
   // The wallet's row by its standing: VIP, else the ladder's step its 14-day volume reaches (volumeUsd: the ledger's, with a
   // referred wallet's start). Not by the fee the executor charges now: a welcome or credits lower that below every row.
   // Volume not read yet: its first step (every wallet starts there).
-  const botAt = vip ? botRows.length - 1 : BOT_FEE_LADDER.reduce((at, s, i) => (v >= s.fromUsd ? i : at), 0);
+  const botAt = vip === null ? null : vip ? botRows.length - 1 : BOT_FEE_LADDER.reduce((at, s, i) => (v >= s.fromUsd ? i : at), 0);
   const atFee = botAt === null ? null : botAt === botRows.length - 1 ? BOT_FEE_VIP : BOT_FEE_LADDER[botAt]!.fee;
   // Struck through only when the perk is below the row (credits at 0.1 bp do nothing for a VIP row at 0.1 bp).
   const slashed = perk && atFee !== null && perk.fee < atFee ? (perk.fee === 0 ? '0 bp' : bp(perk.fee)) : null;
