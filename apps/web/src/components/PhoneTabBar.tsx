@@ -40,11 +40,14 @@ const ICONS = {
   explore: <Glyph><circle cx="10" cy="10" r="6.5" /><path d="m12.6 7.4-1.7 3.5-3.5 1.7 1.7-3.5z" /></Glyph>,
   copy: <Glyph><rect x="6.5" y="6.5" width="10" height="10" rx="2" /><path d="M13.5 6.5v-1a2 2 0 0 0-2-2h-6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h1" /></Glyph>,
   scan: <Glyph><circle cx="9" cy="9" r="5.5" /><path d="m13 13 4 4" /></Glyph>,
+  referrals: <Glyph><circle cx="7.5" cy="7.5" r="2.7" /><path d="M2.8 15.5c.6-2.4 2.3-3.6 4.7-3.6s4.1 1.2 4.7 3.6" /><path d="M13.2 8.2h4.2M15.3 6.1v4.2" /></Glyph>,
 };
 
 /** The pages More's sheet lists above its groups: those the bar itself has no item for. */
-const SHEET_TABS = NAV_TABS.filter((t): t is Extract<Tab, 'explore' | 'copy' | 'scan'> => t === 'explore' || t === 'copy' || t === 'scan');
-/** What More's sheet opens most: its three pages and the leaderboard, fetched when it opens. */
+const SHEET_TABS = (['explore', 'copy', 'scan', 'referrals'] as const).filter(
+  (t): t is Extract<Tab, 'explore' | 'copy' | 'scan' | 'referrals'> => NAV_TABS.includes(t) || t === 'referrals',
+);
+/** What More's sheet opens most: its four pages and the leaderboard, fetched when it opens. */
 const SHEET_PATHS = [...SHEET_TABS.map(pathForTab), pathForTab('leaderboard')];
 
 /** Which item of the bar a route key belongs to (nav.ts): its own, or More for everything the sheet opens. */

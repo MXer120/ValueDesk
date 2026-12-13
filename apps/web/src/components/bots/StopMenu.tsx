@@ -9,13 +9,16 @@
  * Holding nothing, all three just stop it. A bot already closing offers "Stop now" (it ends, what is left stays).
  * The same menu serves a tile (`compact`: the icon only) and Stop all (`onPick` and `held`: every running bot).
  */
-import { useRef, useSyncExternalStore } from 'react';
+import { useRef, useState, useSyncExternalStore } from 'react';
 import { onWalletPrompting, walletPrompting } from '../../wallet';
 import type { AlgoView } from '@copy-engine';
 import { fmtUsd } from '../../format';
+import { useMediaQuery } from '../../hooks';
+import { Modal } from '../Modal';
 import { usePresence } from '../motion';
 import { useHoverMenu } from '../useHoverMenu';
 import type { BotsCtx, StopHow } from './BotsPage';
+import { botName } from './botWords';
 import { Icon, IconButton } from './kit/kit';
 
 const WAYS: Array<{ how: StopHow; label: string; labelAll: string; line: string; lineAll: string; tag?: string }> = [
@@ -38,6 +41,8 @@ export function StopMenu({ v, ctx, closing, compact, onPick, held: heldAll, labe
   disabled?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const phone = useMediaQuery('(max-width: 760px)');
+  const [modalOpen, setModalOpen] = useState(false);
   const { open, close, press, hoverProps } = useHoverMenu(root);
   const pres = usePresence(open);
   const mine = !!v && ctx.busy === v.algo.id;
@@ -54,10 +59,65 @@ export function StopMenu({ v, ctx, closing, compact, onPick, held: heldAll, labe
   }
   const go = (how: StopHow) => () => {
     close();
+    setModalOpen(false);
     if (onPick) onPick(how);
     else if (v) void ctx.stop(v, how);
   };
   const many = !!onPick;
+  if (phone) {
+    const modalTitle = many ? 'Stop all bots' : v ? `Stop ${botName(v)}` : label;
+    return (
+      <div className={`bots-stopmenu${compact ? ' is-compact' : ''}`} ref={root}>
+        <button
+          type="button"
+          className={`tf-btn is-danger is-sm bots-stopmenu__btn${compact ? ' is-icon' : ''}${modalOpen ? ' is-open' : ''}`}
+          disabled={busy}
+          aria-haspopup="dialog"
+          aria-expanded={modalOpen}
+          aria-label={compact ? doing ?? label : undefined}
+          title={compact ? doing ?? label : undefined}
+          aria-busy={mine || undefined}
+          onClick={() => setModalOpen(true)}
+        >
+          {mine ? <span className="tf-spin" aria-hidden="true" /> : <Icon name="stop" size={14} />}
+          {!compact && (doing ?? label)}
+          {!compact && <svg className="bots-stopmenu__chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+        </button>
+        <Modal
+          open={modalOpen}
+          title={modalTitle}
+          onClose={() => setModalOpen(false)}
+          size="sm"
+          dismissOnBackdrop={!many}
+          className="bots-stopmodal"
+          footer={<button type="button" className="tf-btn is-secondary is-md" onClick={() => setModalOpen(false)}>Cancel</button>}
+        >
+          <div className="bots-stopmodal__list" onClick={(e) => e.stopPropagation()}>
+            {held > 0 && (
+              <div className="bots-stopmodal__held">
+                <span>{many ? 'Together they hold' : 'Holding'}</span>
+                <b className="num">{fmtUsd(held, 2)}</b>
+              </div>
+            )}
+            {WAYS.map((w) => (
+              <button key={w.how} type="button" className={`bots-stopmodal__opt is-${w.how}`} onClick={go(w.how)}>
+                <span className="bots-stopmodal__ic" aria-hidden="true">
+                  <Icon name={w.how === 'instant' ? 'bolt' : w.how === 'keep' ? 'pause' : 'shield'} size={16} />
+                </span>
+                <span className="bots-stopmodal__t">
+                  <span className="bots-stopmodal__name">
+                    {many ? w.labelAll : w.label}
+                    {w.tag && held > 0 && <em>{w.tag}</em>}
+                  </span>
+                  <small>{held > 0 ? (many ? w.lineAll : w.line) : many ? 'They hold nothing: this just stops them' : 'It holds nothing: this just stops it'}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+        </Modal>
+      </div>
+    );
+  }
   return (
     <div className={`bots-stopmenu${compact ? ' is-compact' : ''}`} ref={root} {...hoverProps}>
       <button type="button" className={`tf-btn is-danger is-sm bots-stopmenu__btn${compact ? ' is-icon' : ''}${open ? ' is-open' : ''}`} disabled={busy} aria-haspopup="menu" aria-expanded={open} aria-label={compact ? doing ?? label : undefined} title={compact ? doing ?? label : undefined} aria-busy={mine || undefined} onClick={press}>

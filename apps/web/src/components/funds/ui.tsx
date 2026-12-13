@@ -104,7 +104,7 @@ export function FxSelect({ value, options, onChange, label, compact, searchable,
       const above = r.top - gap - edge;
       const up = below < 220 && above > below;
       const maxHeight = Math.max(140, Math.min(320, up ? above : below));
-      const width = Math.max(r.width, listMinWidth ?? 0);
+      const width = Math.min(window.innerWidth - edge * 2, Math.max(r.width, listMinWidth ?? 0));
       const left = Math.max(edge, Math.min(listAlign === 'end' ? r.right - width : r.left, window.innerWidth - width - edge));
       setPos(up
         ? { left, width, bottom: vh - r.top + gap, maxHeight }

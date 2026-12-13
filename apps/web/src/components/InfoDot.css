@@ -1,2 +1,11 @@
-.pfa__info { display: inline-grid; place-items: center; color: var(--dim); cursor: help; }
-.pfa__info:hover, .pfa__info:focus-visible { color: var(--muted); }
+.pfa__infowrap { position: relative; display: inline-flex; align-items: center; }
+.pfa__info { display: inline-grid; place-items: center; padding: 0; border: 0; background: none; font: inherit; color: var(--dim); cursor: pointer; }
+.pfa__info:hover, .pfa__info:focus-visible, .pfa__info[aria-expanded="true"] { color: var(--text); }
+.pfa__tip {
+  position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%); z-index: 60;
+  width: min(260px, calc(100vw - 32px)); padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--panel-line); background: var(--glass-pop-bg, var(--bg-elevated));
+  -webkit-backdrop-filter: var(--glass-pop-blur); backdrop-filter: var(--glass-pop-blur);
+  box-shadow: var(--shadow-pop); color: var(--text); font-family: var(--font-text);
+  font-size: 12px; font-weight: 400; line-height: 1.45; white-space: normal; text-transform: none; letter-spacing: 0;
+}

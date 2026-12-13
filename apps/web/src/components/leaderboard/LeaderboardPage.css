@@ -162,9 +162,12 @@ button.lbp-card,
   cursor: pointer;
   transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), transform 200ms var(--ease-spring);
 }
-button.lbp-card:where(:not(.active)) { background: color-mix(in srgb, var(--text) 5%, var(--bg-panel)); }
-button.lbp-card:hover { border-color: var(--line); background: color-mix(in srgb, var(--text) 8%, var(--bg-panel)); color: var(--text); }
-button.lbp-card:active { transform: scale(0.995); }
+button.lbp-card:where(:not(.active)),
+.lbp-card:where(:not(.active)) { background: color-mix(in srgb, var(--text) 5%, var(--bg-panel)); }
+button.lbp-card:hover,
+.lbp-card:hover { border-color: var(--line); background: color-mix(in srgb, var(--text) 8%, var(--bg-panel)); color: var(--text); }
+button.lbp-card:active,
+.lbp-card:active { transform: scale(0.995); }
 
 /*
  * The podium reads 2 - 1 - 3: first place in the middle. Each of the three
@@ -182,7 +185,8 @@ button.lbp-card.is-1, button.lbp-card.is-2, button.lbp-card.is-3,
     linear-gradient(180deg, color-mix(in srgb, var(--metal) 7%, transparent), transparent 85%),
     color-mix(in srgb, var(--text) 5%, var(--bg-panel));
 }
-button.lbp-card.is-1:hover, button.lbp-card.is-2:hover, button.lbp-card.is-3:hover {
+button.lbp-card.is-1:hover, button.lbp-card.is-2:hover, button.lbp-card.is-3:hover,
+.lbp-card.is-1:hover, .lbp-card.is-2:hover, .lbp-card.is-3:hover {
   border-color: color-mix(in srgb, var(--metal) 40%, var(--panel-line));
   background:
     linear-gradient(180deg, var(--sheen), transparent 60%),
@@ -201,7 +205,8 @@ button.lbp-card.is-1, .lbp-card.is-1 {
     color-mix(in srgb, var(--text) 6%, var(--bg-panel));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--metal) 12%, transparent), 0 10px 28px -14px color-mix(in srgb, var(--metal) 45%, transparent);
 }
-button.lbp-card.is-1:hover {
+button.lbp-card.is-1:hover,
+.lbp-card.is-1:hover {
   border-color: color-mix(in srgb, var(--metal) 65%, var(--panel-line));
   background:
     linear-gradient(180deg, var(--sheen), transparent 55%),
@@ -434,17 +439,137 @@ button.lbp-name:hover { color: var(--text); text-decoration: underline; text-und
 
 @media (max-width: 760px) {
   .panel.lbp { padding: 12px 10px 28px; }
-  .lbp-pod { grid-template-columns: 1fr; }
-  /* One column: first place first again. */
+  .lbp-seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .lbp-seg::-webkit-scrollbar { display: none; }
+  .lbp-venues { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .lbp-venues::-webkit-scrollbar { display: none; }
+  .lbp-venues > button.lbp-chip { flex: none; }
+  .lbp-mhead { display: flex; flex-direction: column; gap: 8px; }
+  .lbp-mbar { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
+  .lbp-mbar .lbp-side { flex: none; }
+  .lbp-mbar .lbp-seg > button { padding: 0 8px; height: 28px; white-space: nowrap; flex: none; }
+  .lbp-mbar .lbp-mwin {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-right: 12px;
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 14px), transparent 100%);
+  }
+  .lbp-mfilter { flex: none; height: 34px; }
+  .lbp-mhead .lbp-search { margin-left: 0; width: 100%; height: 38px; flex: none; }
+  .lbp-mhead .lbp-search input { font-size: 16px; }
+  .lbp-msheet { display: flex; flex-direction: column; gap: 14px; }
+  .lbp-msheet__sec { display: flex; flex-direction: column; gap: 6px; }
+  .lbp-msheet__k { font-size: var(--fs-micro); text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 500; }
+  .lbp-msheet__chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lbp-mchip {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 10px;
+    border: 0; border-radius: 9px; background: var(--bg-elevated); color: var(--muted);
+    font: inherit; font-size: 12.5px; cursor: pointer; box-shadow: inset 0 0 0 1px var(--panel-line);
+  }
+  .lbp-mchip.is-on { background: var(--accent); color: var(--accent-text); font-weight: 550; }
+  html:not([data-theme='light']) .lbp-mchip.is-on img.fx-brand[src*='sodex' i] {
+    background: #141414; border-radius: 50%; padding: 2px; box-sizing: border-box;
+  }
+  .lbp-msheet__foot { display: flex; gap: 8px; width: 100%; }
+  .lbp-msheet__foot .lbp-mact { flex: 1; justify-content: center; }
+
+  /* Swipeable metallic podium: #1 first with #2 peeking on the right */
+  .lbp-pod {
+    display: flex; flex-wrap: nowrap; gap: 10px;
+    overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none;
+    padding-bottom: 4px;
+  }
+  .lbp-pod::-webkit-scrollbar { display: none; }
+  .lbp-card { flex: 0 0 min(82%, 310px); scroll-snap-align: start; min-height: 0; }
   .lbp-card.is-1, .lbp-card.is-2, .lbp-card.is-3 { order: 0; }
-  button.lbp-card.is-1, .lbp-card.is-1 { min-height: 150px; }
-  .lbp-search { margin-left: 0; flex: 1 1 200px; min-width: 0; width: auto; }
+  .lbp-card.is-1 { min-height: 0; }
+  .lbp-card__foot { display: flex; justify-content: flex-end; gap: 8px; width: 100%; margin-top: 8px; }
+
+  /* Expandable #4+ rows */
+  .lbp-mrows { display: flex; flex-direction: column; gap: 8px; }
+  .lbp-mrow {
+    border-radius: 12px; background: var(--bg-panel); box-shadow: var(--depth-1);
+    border: 1px solid var(--panel-line); overflow: hidden;
+  }
+  .lbp-mrow.lb-me { background: color-mix(in srgb, var(--text) 6%, var(--bg-panel)); }
+  .lbp-mrow__top {
+    width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center; gap: 8px; padding: 11px 12px;
+    border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  }
+  .lbp-mrow__who { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .lbp-mrow__who .lbp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-num); font-weight: 500; font-size: 13px; }
+  .lbp-mrow__pnl { font-family: var(--font-num); font-weight: 600; font-size: 13.5px; }
+  .lbp-mrow__extra {
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 10px 12px 12px; border-top: 1px solid var(--panel-line);
+    background: var(--bg-elevated);
+  }
+  .lbp-mrow__stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; margin: 0; }
+  .lbp-mrow__stats div { display: flex; flex-direction: column; gap: 1px; }
+  .lbp-mrow__stats dt { font-size: 10.5px; color: var(--dim); font-family: var(--font-text); }
+  .lbp-mrow__stats dd { margin: 0; font-size: 12.5px; font-weight: 500; color: var(--text); }
+  .lbp-mrow__assets { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+  .lbp-mrow__acts { display: flex; gap: 8px; }
+  .lbp-mact {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    height: 36px; padding: 0 12px; border: 0; border-radius: 9px;
+    background: rgb(var(--ink) / 0.08); color: var(--text);
+    font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  }
+  .lbp-mact.is-primary { background: var(--accent); color: var(--accent-text); font-weight: 550; }
+  .lbp-mrow__acts .lbp-mact { flex: 1; }
+
+  .lbp-search { margin-left: 0; flex: 1 1 100%; min-width: 0; width: auto; height: 36px; }
+  .lbp-sheet { overflow: visible; border: 0; background: transparent; }
+  .lbp .lb-scroll { overflow: visible; }
+  .lbp .lb-table.lbp-table { min-width: 0; table-layout: auto; display: block; }
+  .lbp .lb-table.lbp-table thead { display: none; }
+  .lbp .lb-table.lbp-table tbody { display: flex; flex-direction: column; gap: 8px; }
+  .lbp .lb-table.lbp-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'rank trader pnl'
+      'acct vol roi'
+      'wr edge venues';
+    align-items: center;
+    gap: 6px 10px;
+    padding: 12px;
+    border: 1px solid var(--panel-line);
+    border-radius: 12px;
+    background: var(--bg-panel);
+  }
+  .lbp .lb-table.lbp-table td { display: block; height: auto; padding: 0; font-size: 12px; }
+  .lbp .lb-table.lbp-table td:nth-child(1) { grid-area: rank; }
+  .lbp .lb-table.lbp-table td:nth-child(2) { grid-area: trader; min-width: 0; }
+  .lbp .lb-table.lbp-table td:nth-child(3) { grid-area: acct; text-align: left; color: var(--muted); }
+  .lbp .lb-table.lbp-table td:nth-child(4) { grid-area: pnl; font-size: 14px; font-weight: 600; }
+  .lbp .lb-table.lbp-table td:nth-child(5) { grid-area: vol; text-align: left; color: var(--muted); }
+  .lbp .lb-table.lbp-table td:nth-child(6) { grid-area: roi; color: var(--muted); }
+  .lbp .lb-table.lbp-table td:nth-child(7) { grid-area: wr; text-align: left; color: var(--muted); }
+  .lbp .lb-table.lbp-table td:nth-child(8) { grid-area: edge; text-align: left; color: var(--muted); }
+  .lbp .lb-table.lbp-table td:nth-child(9) { grid-area: venues; justify-self: end; }
+  .lbp .lb-table.lbp-table td:nth-child(3)::before { content: 'Acct '; color: var(--dim); font-family: var(--font-text); font-size: 11px; }
+  .lbp .lb-table.lbp-table td:nth-child(5)::before { content: 'Vol '; color: var(--dim); font-family: var(--font-text); font-size: 11px; }
+  .lbp .lb-table.lbp-table td:nth-child(6)::before { content: 'Win '; color: var(--dim); font-family: var(--font-text); font-size: 11px; }
+  .lbp .lb-table.lbp-table td:nth-child(7)::before { content: 'Trades '; color: var(--dim); font-family: var(--font-text); font-size: 11px; }
+  .lbp .lb-table.lbp-table td:nth-child(8)::before { content: 'Assets '; color: var(--dim); font-family: var(--font-text); font-size: 11px; }
 }
-/* The nine columns need 860px. Under that they scroll sideways at EVERY width, not only on a
-   phone: between 761 and ~1000px (a tablet, a narrow window with the rail) the fixed layout
-   squeezed them until Volume ran into Win rate and the headers "Rank"/"Trader" touched. */
-.lbp .lb-scroll, .lbp-sheet { overflow-x: auto; }
-.lbp .lb-table.lbp-table { min-width: 860px; }
+@media (max-width: 420px) {
+  .lbp-mbar .lbp-mwin > button { padding: 0 7px; font-size: 11.5px; }
+}
+/* The nine columns need 860px. Under that they scroll sideways between 761 and ~1000px. */
+@media (min-width: 761px) {
+  .lbp .lb-scroll, .lbp-sheet { overflow-x: auto; }
+  .lbp .lb-table.lbp-table { min-width: 860px; width: 100%; }
+}
+@media (min-width: 1080px) {
+  .lbp-sheet { overflow: hidden; }
+  .lbp .lb-scroll { overflow-x: visible; }
+  .lbp .lb-table.lbp-table { min-width: 0; }
+}
 
 /* Venues: a narrow column of overlapping marks on the right. */
 .lbp .lbp-table th.lbp-th-venues, .lbp .lbp-table td.lbp-td-venues { text-align: right; }

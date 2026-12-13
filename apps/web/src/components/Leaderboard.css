@@ -81,10 +81,9 @@
    leaderboard is neither a warning nor a profit signal. The left border is
    drawn with an inset shadow so it does not shift the cell text by a pixel. */
 .lb-table tr.lb-me td {
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
   border-bottom-color: var(--line);
 }
-.lb-table tr.lb-me td:first-child { box-shadow: inset 2px 0 0 0 var(--accent); }
 .lb-table tbody tr.lb-me:hover td { background: var(--bg-hover); }
 
 .lb-badge { margin-left: var(--sp-2); color: var(--accent); border-color: var(--accent); }

@@ -254,7 +254,10 @@ html[data-theme='light'] .rf-pass > svg { stroke: #fafafa; }
   .rf-howbtn { height: 44px; }
   .rf-bar.is-big .rf-cta { height: 44px; padding: 0 20px; }
   .rf-list li { min-height: 62px; }
+  .rf-cal table { margin: 0; width: 100%; border-spacing: 3px; }
+  .rf-cal th { width: 32px; font-size: 11px; }
   .rf-cell { height: 36px; }
+  .rfc__tip { max-width: calc(100vw - 24px); white-space: normal; }
   .rf-cal__top .tf-btn { width: 44px; height: 44px; }
   .rf-cal__top ul { gap: 11px; font-size: 12px; }
 
@@ -280,6 +283,9 @@ html[data-theme='light'] .rf-pass > svg { stroke: #fafafa; }
   .rf-bar.is-big .rf-bar__in:has(.is-connect) { padding: 0; background: none; box-shadow: none; }
   .rf-bar__in .rf-linktext.is-connect { display: none; }
   .rf-bar.is-big .rf-bar__in:has(.is-connect) .rf-cta { flex: 1; height: 50px; border-radius: 15px; }
+  .rf-bar.is-big .rf-bar__in:has(.rf-linktext.is-empty:not(.is-connect)) { height: auto; flex-wrap: wrap; justify-content: center; gap: 10px; padding: 12px; }
+  .rf-bar.is-big .rf-bar__in:has(.rf-linktext.is-empty:not(.is-connect)) .rf-linktext.is-empty { flex: 1 1 100%; white-space: normal; text-align: center; }
+  .rf-bar.is-big .rf-bar__in:has(.rf-linktext.is-empty:not(.is-connect)) .rf-cta { width: 100%; justify-content: center; }
 }
 @media (max-width: 380px) { .rf-pass { grid-template-columns: 82px 16px minmax(0, 1fr); } .rf-pass dl div, .rf-pass .rf-ok { font-size: 13px; } .rf-t { margin-right: 7px; } .rf-g .rf-g__t h2 { font-size: 25px; line-height: 30px; } }
 

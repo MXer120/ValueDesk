@@ -98,6 +98,7 @@
      push it open by their own border box and the bar drifts to 42px. */
   .dash .dash-tabs__bar { height: 44px; }
   .dash .dash-tabs__bar button { min-height: 0; align-self: stretch; }
+  .dash .kc-ind-row button { min-height: 0; }
   /* Eight account tabs do not fit a phone. The bar scrolls, and without a
      fade the last visible label is cut mid-word ("Position His") and looks
      broken rather than scrollable. The extra padding is inside the scroller,

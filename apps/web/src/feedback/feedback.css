@@ -111,11 +111,11 @@
 .fb-confirm .fb-warn b { font-weight: 700; }
 .fb-confirm .dlg-foot { margin-top: 14px; }
 /* The algo ticket's slide (SlideConfirm.tsx), styled as there (components/algo/algo.css): that stylesheet is not loaded here. */
-.fb-confirm .algo-slide { --tint: var(--pos); position: relative; height: 56px; border-radius: 16px; background: color-mix(in srgb, var(--tint) 7%, #1c1c20); overflow: hidden; user-select: none; touch-action: none; }
+.fb-confirm .algo-slide { --tint: var(--pos); position: relative; height: 56px; border-radius: 16px; background: color-mix(in srgb, var(--tint) 10%, var(--bg-control)); overflow: hidden; user-select: none; touch-action: none; }
 .fb-confirm .algo-slide.is-sell { --tint: var(--neg); }
 .fb-confirm .algo-slide__fill { position: absolute; inset: 0 auto 0 0; width: calc(4px + var(--knob) + var(--p) * (100% - var(--knob) - 8px)); background: color-mix(in srgb, var(--tint) 32%, transparent); border-radius: 16px; transition: width 260ms var(--ease-out, ease-out); }
 .fb-confirm .algo-slide__label { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 12px 0 calc(var(--knob) + 14px); color: var(--text); font-size: 12.5px; font-weight: 600; line-height: 1.25; text-align: center; opacity: calc(1 - var(--p) * 0.8); pointer-events: none; }
-.fb-confirm .algo-slide__knob { position: absolute; top: 4px; left: calc(4px + var(--p) * (100% - var(--knob) - 8px)); width: var(--knob); height: 48px; display: grid; place-items: center; border-radius: 12px; background: var(--tint); color: #0b0b0c; cursor: grab; transition: left 260ms var(--ease-out, ease-out); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
+.fb-confirm .algo-slide__knob { position: absolute; top: 4px; left: calc(4px + var(--p) * (100% - var(--knob) - 8px)); width: var(--knob); height: 48px; display: grid; place-items: center; border-radius: 12px; background: var(--tint); color: var(--bg-canvas, #0b0b0c); cursor: grab; transition: left 260ms var(--ease-out, ease-out); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
 .fb-confirm .algo-slide.is-drag .algo-slide__knob, .fb-confirm .algo-slide.is-drag .algo-slide__fill { transition: none; }
 .fb-confirm .algo-slide.is-drag .algo-slide__knob { cursor: grabbing; }
 .fb-confirm .algo-slide__knob:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }

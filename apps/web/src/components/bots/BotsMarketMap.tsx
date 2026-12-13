@@ -249,7 +249,14 @@ export function MarketMap({ markets, absent = [], scoreOf, feeBps, window: win, 
                 style={{ left: c.x, top: c.y, width: c.w, height: c.h, background: lk.bg }}
                 onPointerEnter={() => setHover(c.symbol)}
                 onFocus={() => setHover(c.symbol)}
-                onClick={() => (c.m ? onOpen(c.symbol) : undefined)}
+                onClick={() => {
+                  const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+                  if (touch && hover !== c.symbol) {
+                    setHover(c.symbol);
+                    return;
+                  }
+                  if (c.m) onOpen(c.symbol);
+                }}
                 aria-label={`${c.base}: ${c.m ? `${lk.figure}, ${fmtUsd(c.m.volumeUsdH, 0)} an hour. Open it in the list` : `no trades in ${winWords}`}`}
               >
                 {mid && <b>{c.base}</b>}
@@ -266,9 +273,10 @@ export function MarketMap({ markets, absent = [], scoreOf, feeBps, window: win, 
               <b>{hv.base}</b>
               <span>{hv.bp === null ? 'No estimate' : <>Score <b>{marketScore(hv.bp, feeBps)}</b> · <b>{fmtBpUsd(hv.bp)}</b> per $1M</>}</span>
               <span className="dim">{fmtUsd(hv.m.volumeUsdH, 0)}/h traded · uninformed {Math.round(hv.m.takers.t1002 * 100)}%{hv.m.t1002UsdH !== undefined ? ` (${fmtUsd(hv.m.t1002UsdH, 0)}/h)` : ''} · informed {Math.round(hv.m.takers.t23342 * 100)}% · volatility {Math.round(hv.m.volBpsH)} bp/h</span>
+              <button type="button" className="bots-link bots-mm__open" onClick={() => onOpen(hv.symbol)}>Open {hv.base}</button>
             </>
           ) : <><b>{hv.base}</b><span className="dim">No trades in {winWords}</span></>
-        ) : null}
+        ) : <span className="dim">Tap a tile to inspect</span>}
       </div>
       <div className="bots-mm__key" aria-hidden>
         {KEY[prefs.colour].map(([cls, words]) => <span key={cls}><i className={cls} />{words}</span>)}

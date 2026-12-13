@@ -96,7 +96,7 @@
 .ptabs-sheet .modal-body { padding: var(--sp-3); }
 .ptabs-sheet__pages {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
 }
@@ -151,7 +151,23 @@
    read first, the tap that copies it a convenience). The small icon-only
    controls keep their drawn size and get a wider invisible hit area. */
 @media (max-width: 760px) and (pointer: coarse) {
-  :root :is(button, select, [role="tab"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="range"])):not(.mkt-bookrow):not(.ptab):not(.kc-rail-fly) { min-height: 44px; }
+  :where(button, select, [role="tab"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="range"])):where(:not(.mkt-bookrow, .ptab, .kc-rail-fly, .kc-ind-name, .kc-ind-ctl button, [role="switch"], .tf-switch, .tf-seg__opt, .tf-search__x, .cpy-toggle button, .cpy-seg button, .sv-reflink, .bots-link, .bots-r10, .bots-lat__scope, .bots-th, .bots-sort, .st-link, .st-refresh, .cp-close, .cp-iconbtn, .cp-headbtn, .cp-star, .lg-ask__x, .bots-tgate__w button, .bots-mm__zoom button, .bots-chip, .bots-tile__ctl button, .oe-pctbtn, .nav-seg button, .pfa__info, .bots-hp__h)) { min-height: 44px; }
+  /* Compact switches & icon buttons keep their compact visual box while expanding their touch hit-area to >=44px. */
+  :root :is(.tf-switch, .tf-search__x, .bots-tile__ctl button, .cp-close, .cp-iconbtn, .cp-headbtn, .cp-star, .lg-ask__x, .pfa__info) {
+    position: relative;
+  }
+  :root :is(.tf-switch, .tf-search__x, .bots-tile__ctl button, .cp-close, .cp-iconbtn, .cp-headbtn, .cp-star, .lg-ask__x, .pfa__info)::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+  :root .tf-seg { min-height: 36px; align-items: stretch; }
+  :root .tf-seg__opt { min-height: 30px; display: inline-flex; align-items: center; justify-content: center; }
+  :root .tf-num { min-height: 36px; height: auto; }
+  :root .tf-num input { min-height: 36px; }
+  :root .oe-inputrow input { min-height: 34px; }
+  :root .cpy-toggle button,
+  :root .cpy-seg button { min-height: 28px; }
 
   /* PRESS FEEDBACK (nav pass): the browser's grey tap rectangle - square over every rounded control, the only
      answer a tap got almost everywhere - is gone, and a control answers the touch itself, in CSS, in the frame the

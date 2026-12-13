@@ -25,6 +25,10 @@
 .hg-av { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: rgb(var(--ink) / 0.05); }
 .hg-legs { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 10px; }
 .hg-leg { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; background: rgb(var(--ink) / 0.04); font-size: var(--fs-xs); }
+@media (max-width: 420px) {
+  .hg-leg { grid-template-columns: auto minmax(0, 1fr); row-gap: 6px; padding: 10px; }
+  .hg-leg > :nth-child(3) { grid-column: 1 / -1; justify-self: start; }
+}
 .hg-leg > span:nth-child(2) { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hg-leg b { font-family: var(--font-num); font-weight: 500; }
 .hg-leg__d { color: var(--muted); font-family: var(--font-num); }

@@ -3,7 +3,7 @@
    picture are bright with their countdown; said lines dim. */
 .fl { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; border-radius: var(--radius-card); container-type: inline-size; }
 .fl--gate { align-items: center; justify-content: center; padding: 16px; }
-.fl__head { display: flex; flex: none; align-items: center; gap: 8px; height: 44px; padding: 0 10px; border-bottom: 1px solid rgb(var(--ink) / 0.06); }
+.fl__head { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 44px; padding: 6px 10px; border-bottom: 1px solid rgb(var(--ink) / 0.06); }
 .fl__badge { flex: none; padding: 2px 7px; border-radius: 5px; background: rgb(var(--ink) / 0.08); color: var(--muted); font-size: var(--fs-micro); font-weight: 700; letter-spacing: 0.06em; }
 .fl__badge.is-live { background: color-mix(in srgb, var(--neg) 22%, transparent); color: var(--neg); }
 .fl__name { min-width: 0; overflow: hidden; color: var(--text); font-size: var(--fs-xs); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }

@@ -536,7 +536,9 @@
    legend takes a plate back. */
 @media (max-width: 993px) {
   .kc-legend {
-    padding: 2px var(--sp-1);
+    max-width: calc(100% - 76px);
+    gap: 2px 6px;
+    padding: 4px 6px;
     border-radius: var(--radius-sm);
     /* --bg-elevated, not --bg-panel: the canvas IS --bg-panel now, so a panel
        coloured plate would be invisible and the two texts would go back to
@@ -544,6 +546,7 @@
     background: var(--bg-elevated);
     text-shadow: none;
   }
+  .kc-legend-ohlc { flex-wrap: wrap; gap: 2px 6px; }
 }
 
 /* --- floating notices ----------------------------------------------------- */
@@ -2071,18 +2074,24 @@ html.is-potato .kc-lbl__axis.is-blur { background: var(--bg); -webkit-backdrop-f
    fade lifts while one is open (a mask covers everything drawn inside the strip). */
 @media (max-width: 760px) {
   .panel.kc-panel { position: relative; }
+  .kc-stylebar { max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none; }
+  .kc-stylebar::-webkit-scrollbar { display: none; }
+  .kc-stylebar > * { flex: none; }
   .kc-toolbar {
     flex-wrap: nowrap;
+    gap: 2px;
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
-    padding-right: 28px;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent 100%);
+    padding: 0 12px 0 8px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent 100%);
     -webkit-mask-repeat: no-repeat;
     mask-repeat: no-repeat;
   }
+  .kc-toolbar button { font-size: 13px; padding: 0 5px; gap: 4px; }
+  .kc-toolbar .kc-tf { padding: 0 5px; }
   .kc-toolbar::-webkit-scrollbar { display: none; }
   .kc-toolbar:has(.menu-popup) { -webkit-mask-image: none; mask-image: none; }
   .kc-toolbar .kc-tb-group { flex: none; flex-wrap: nowrap; }

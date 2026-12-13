@@ -122,7 +122,7 @@
   color: var(--st);
   background: color-mix(in srgb, var(--st) 12%, transparent);
 }
-.bots-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.bots-state:not(.tf-pill)::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .bots-state.is-running { --st: var(--pos); }
 .bots-state.is-running::before { animation: algo-pulse 1.6s ease-in-out infinite; }
 .bots-state.is-waiting, .bots-state.is-closing { --st: var(--warn); }
@@ -197,7 +197,7 @@ button.bots-strat.is-main { border-color: color-mix(in srgb, #7aa7ff 55%, var(--
 
 /* --- the form: the copy dialog's frame (CopyHome.css .cpy-modal): capped, the body scrolls, the foot stays ---- */
 
-.modal.fx.bots-form { max-width: 560px; max-height: calc(100vh - 32px); }
+.modal.fx.bots-form { max-width: 560px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px)); }
 .bots-form .modal-body { overflow-y: auto; overscroll-behavior: contain; gap: 0; }
 .bots-form .modal-foot { display: block; padding: var(--sp-3) var(--sp-4) var(--sp-4); border-top: 1px solid var(--panel-line); background: transparent; }
 .bots-dlg .dlg-ctl > .oe-inputrow, .bots-dlg .dlg-ctl > .bots-cheap { display: inline-flex; flex-direction: column; align-items: center; line-height: 14px; }

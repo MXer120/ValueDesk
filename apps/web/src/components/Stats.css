@@ -184,10 +184,9 @@
 
 .stats-warn {
   padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--warn);
-  border-left-width: 3px;
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--line));
   border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg-elevated));
   font-size: var(--fs-xs);
 }
 .stats-warn strong { color: var(--warn); }

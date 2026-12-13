@@ -280,13 +280,13 @@ html[data-theme='light'] .pfx-table .acct-mkt img { background: #17181a; border-
   .pfx-sum__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pfx-sum__cell:nth-child(3) { border-left: 0; }
 }
-@media (max-width: 640px) {
+@media (max-width: 760px) {
   .pf.pfx { padding: var(--sp-2) var(--sp-2) var(--sp-5); }
   .pfx-title { margin: var(--sp-1); }
   .pf.pfx .pfx-tabs > .dash-tabs > .dash-tabs__bar { flex-wrap: wrap; height: auto; padding-bottom: var(--sp-2); row-gap: var(--sp-1); }
   .pf.pfx .pfx-tabs > .dash-tabs > .dash-tabs__bar .dash-tabs__list { flex: 1 0 100%; height: 40px; }
   .pf.pfx .pfx-tabs > .dash-tabs > .dash-tabs__bar .dash-tabs__actions { flex: 1 0 100%; margin: 0; padding: 0; }
-  .pfx-money { width: 100%; display: grid; grid-template-columns: 1fr 1fr 1fr 1.25fr; }
+  .pfx-money { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-1); }
   .pf.pfx .pfx-money .pf-btn { padding: 0 var(--sp-1); min-width: 0; justify-content: center; }
   .pfx-promos { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
   .pfx-promo { min-height: 0; }

@@ -437,8 +437,8 @@
   .sxb-live__k-pick { width: 100%; }
   .sxb-live__pick { margin-left: 0; width: 100%; }
   .sxb-live__body { gap: 20px; min-height: 0; padding: 12px 18px 20px; }
-  .sxb-lead { grid-template-columns: 120px minmax(0, 1fr); gap: 14px; }
-  .sxb-lead__v { font-size: 38px; line-height: 42px; }
+  .sxb-lead { grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
+  .sxb-lead__v { font-size: 34px; line-height: 38px; }
   .sxb-lead__tok { font-size: 13.5px; }
   .sxb-lead__who { margin-top: 8px; gap: 4px 10px; font-size: 12px; }
   .sxb-live__stats { padding: 14px 18px 18px; }

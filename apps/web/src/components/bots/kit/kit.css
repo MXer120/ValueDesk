@@ -282,6 +282,7 @@ html[data-theme='light'] .tf-switch__thumb, .tf-switch.is-on .tf-switch__thumb {
 .tf-btn.is-quiet:hover:not(:disabled) { background: var(--bg-elevated); }
 .tf-btn.is-danger { background: color-mix(in srgb, var(--neg) 14%, transparent); color: var(--neg); }
 .tf-btn.is-go { background: var(--pos); background-image: none; color: #04140e; border: 0; }
+html[data-theme='light'] .tf-btn.is-go { color: #fff; }
 .tf-btn.is-go:hover:not(:disabled) { background: color-mix(in srgb, var(--pos) 88%, white); }
 
 /* segments and tabs: a quiet track, a grey pill, 8px */
@@ -306,6 +307,7 @@ html[data-theme='light'] .tf-switch__thumb, .tf-switch.is-on .tf-switch__thumb {
 .tf-switch:active:not(:disabled) .tf-switch__thumb { width: 20px; }
 .tf-switch.is-on:active:not(:disabled) .tf-switch__thumb { translate: 14px 0; }
 .tf-check__box.is-on { background: var(--pos); color: #04140e; }
+html[data-theme='light'] .tf-check__box.is-on { color: #fff; }
 
 /* pills: the app's tags */
 .tf-pill.is-sm { height: 18px; padding: 0 7px; font-size: 10.5px; }

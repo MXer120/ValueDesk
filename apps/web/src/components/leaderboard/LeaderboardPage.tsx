@@ -19,7 +19,9 @@
  * carries the figure. Nothing here is invented.
  */
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { useAsync } from '../../hooks';
+import { useAsync, useMediaQuery } from '../../hooks';
+import { Modal } from '../Modal';
+import { isCopyable } from '../copy/gridModel';
 import { asOfText } from '../../asOf';
 import { mayReadAhead, peekAnswer, peekJson, readingAhead, revalidating } from '../../serverFetch';
 import { vsPaths } from '../../vsPaths';
@@ -342,7 +344,8 @@ export function LeaderboardPage(props: LeaderboardPageProps) {
 }
 
 /** Today's page, as it is live. */
-export function LeaderboardOriginal({ address, onScan, embedded = false }: LeaderboardPageProps) {
+export function LeaderboardOriginal({ address, onScan, onOpenCopy, embedded = false }: LeaderboardPageProps) {
+  const phone = useMediaQuery('(max-width: 760px)');
   const [view, setView] = useState<LbView>(() => parseView(embedded ? '' : window.location.search));
   const [statSort, setStatSort] = useState<SortKey | null>(null);
   const [board, setBoard] = useState<AssetBoard>('all');
@@ -351,6 +354,8 @@ export function LeaderboardOriginal({ address, onScan, embedded = false }: Leade
   const debounce = useRef<number>();
   const viewBtn = useRef<HTMLButtonElement>(null);
   const [viewOpen, setViewOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   const update = useCallback((patch: Partial<LbView>) => {
     setView((v) => ({ ...v, page: 1, ...patch }));
@@ -457,89 +462,196 @@ export function LeaderboardOriginal({ address, onScan, embedded = false }: Leade
 
   const partial = top?.partial?.length ? top.partial : null;
   const viewCount = (sort !== 'pnl' ? 1 : 0) + (board !== 'all' ? 1 : 0) + (minTrades !== 2 ? 1 : 0);
+  const mobileFilterCount = viewCount + (view.venues.length < LB_VENUES.length ? 1 : 0) + (multi && view.mode !== 'net' ? 1 : 0);
+  const toggleVenue = (v: Venue) => {
+    const has = view.venues.includes(v);
+    if (has && view.venues.length <= 1) return;
+    setVenues(has ? view.venues.filter((x) => x !== v) : LB_VENUES.filter((x) => view.venues.includes(x) || x === v));
+  };
   const unavailable = data?.ok === false && data.key === key && data.code === 'not_available';
 
   return (
     <section className="panel lbp" aria-busy={loading}>
-      <div className="lbp-bar">
-        {/* Everything that changes WHICH hundred is shown stays on the bar;
-            everything that only reorders or narrows it is in View. */}
-        <div className="lbp-seg lbp-side" role="radiogroup" aria-label="Leaderboard or inverse">
-          {(['top', 'worst'] as LbSide[]).map((sd) => (
-            <button key={sd} type="button" role="radio" aria-checked={view.side === sd} className={view.side === sd ? 'is-on' : ''} onClick={() => update({ side: sd })}>
-              {sd === 'top' ? 'Leaderboard' : 'Inverse'}
+      {phone ? (
+        <div className="lbp-mhead">
+          <div className="lbp-mbar">
+            <div className="lbp-seg lbp-side" role="radiogroup" aria-label="Leaderboard or inverse">
+              {(['top', 'worst'] as LbSide[]).map((sd) => (
+                <button key={sd} type="button" role="radio" aria-checked={view.side === sd} className={view.side === sd ? 'is-on' : ''} onClick={() => update({ side: sd })}>
+                  {sd === 'top' ? 'Top' : 'Inverse'}
+                </button>
+              ))}
+            </div>
+            <div className="lbp-seg lbp-mwin" role="radiogroup" aria-label="Window">
+              {LB_WINDOWS.map((w) => (
+                <button key={w} type="button" role="radio" aria-checked={view.window === w} className={view.window === w ? 'is-on' : ''} onClick={() => update({ window: w })}>
+                  {WINDOW_WORD[w]}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className={`acctf-view lbp-mfilter${mobileFilterCount > 0 ? ' is-active' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen(true)}
+            >
+              <SlidersGlyph />
+              <span>Filters</span>
+              {mobileFilterCount > 0 && <span className="acctf-count">{mobileFilterCount}</span>}
             </button>
-          ))}
+          </div>
+          <label className="lbp-search">
+            <SearchGlyph />
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) => onSearchChange(e.target.value)}
+              onKeyDown={onSearchKey}
+              placeholder="Search address"
+              aria-label="Search this hundred by address"
+              spellCheck={false}
+              autoComplete="off"
+              enterKeyHint="search"
+            />
+          </label>
+          <Modal
+            open={filtersOpen}
+            title="Leaderboard filters"
+            onClose={() => setFiltersOpen(false)}
+            size="md"
+            sheet
+            footer={(
+              <div className="lbp-msheet__foot">
+                <button
+                  type="button"
+                  className="lbp-mact"
+                  onClick={() => {
+                    pickSort('pnl');
+                    setBoard('all');
+                    setMinTrades(2);
+                    update({ venues: [...LB_VENUES], mode: 'net' });
+                  }}
+                >
+                  Reset
+                </button>
+                <button type="button" className="lbp-mact is-primary" onClick={() => setFiltersOpen(false)}>Done</button>
+              </div>
+            )}
+          >
+            <div className="lbp-msheet">
+              <div className="lbp-msheet__sec">
+                <span className="lbp-msheet__k">Venues</span>
+                <div className="lbp-msheet__chips">
+                  {LB_VENUES.map((v) => {
+                    const on = view.venues.includes(v);
+                    return (
+                      <button key={v} type="button" className={`lbp-mchip${on ? ' is-on' : ''}`} aria-pressed={on} onClick={() => toggleVenue(v)}>
+                        <VenueMark venue={v} size={14} />
+                        <span>{VENUE_LABEL[v]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {multi && (
+                <Section label="Across venues">
+                  <Seg<LbMode> value={view.mode} onChange={(m) => update({ mode: m })} options={[['net', 'Net per address'], ['single', 'Each venue']]} />
+                </Section>
+              )}
+              <Section label="Sort">
+                <Seg<SortKey> value={sort} onChange={pickSort} options={(Object.keys(SORT_WORD) as SortKey[]).map((k) => [k, k === 'accountValue' ? 'Acc. value' : SORT_WORD[k]])} cols={3} />
+              </Section>
+              <Section label="Asset group">
+                <Seg<AssetBoard> value={board} onChange={setBoard} options={BOARDS.map((x) => [x.id, x.label])} cols={3} />
+              </Section>
+              <Section label="Trades in this window">
+                <Seg<'2' | '0'> value={minTrades === 2 ? '2' : '0'} onChange={(v) => setMinTrades(v === '2' ? 2 : 0)} options={[['2', 'More than 1'], ['0', 'Any']]} />
+              </Section>
+            </div>
+          </Modal>
         </div>
-        <PlatformSelect options={LB_VENUES} value={view.venues} onChange={setVenues} />
-        {multi && (
-          <div className="lbp-seg" role="radiogroup" aria-label="Net or single">
-            {(['net', 'single'] as LbMode[]).map((m) => (
-              <button
-                key={m}
-                type="button"
-                role="radio"
-                aria-checked={view.mode === m}
-                className={view.mode === m ? 'is-on' : ''}
-                onClick={() => update({ mode: m })}
-                title={m === 'net' ? 'One row per address: PnL, volume, trades and win rate summed over the selected venues' : 'Each venue\u2019s rows side by side'}
-              >
-                {m === 'net' ? 'Net' : 'Single'}
+      ) : (
+        <div className="lbp-bar">
+          {/* Everything that changes WHICH hundred is shown stays on the bar;
+              everything that only reorders or narrows it is in View. */}
+          <div className="lbp-seg lbp-side" role="radiogroup" aria-label="Leaderboard or inverse">
+            {(['top', 'worst'] as LbSide[]).map((sd) => (
+              <button key={sd} type="button" role="radio" aria-checked={view.side === sd} className={view.side === sd ? 'is-on' : ''} onClick={() => update({ side: sd })}>
+                {sd === 'top' ? 'Leaderboard' : 'Inverse'}
               </button>
             ))}
           </div>
-        )}
-        <div className="lbp-seg" role="radiogroup" aria-label="Window">
-          {LB_WINDOWS.map((w) => (
-            <button key={w} type="button" role="radio" aria-checked={view.window === w} className={view.window === w ? 'is-on' : ''} onClick={() => update({ window: w })}>
-              {WINDOW_WORD[w]}
-            </button>
-          ))}
+          <PlatformSelect options={LB_VENUES} value={view.venues} onChange={setVenues} />
+          {multi && (
+            <div className="lbp-seg" role="radiogroup" aria-label="Net or single">
+              {(['net', 'single'] as LbMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={view.mode === m}
+                  className={view.mode === m ? 'is-on' : ''}
+                  onClick={() => update({ mode: m })}
+                  title={m === 'net' ? 'One row per address: PnL, volume, trades and win rate summed over the selected venues' : 'Each venue\u2019s rows side by side'}
+                >
+                  {m === 'net' ? 'Net' : 'Single'}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="lbp-seg" role="radiogroup" aria-label="Window">
+            {LB_WINDOWS.map((w) => (
+              <button key={w} type="button" role="radio" aria-checked={view.window === w} className={view.window === w ? 'is-on' : ''} onClick={() => update({ window: w })}>
+                {WINDOW_WORD[w]}
+              </button>
+            ))}
+          </div>
+          <label className="lbp-search">
+            <SearchGlyph />
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) => onSearchChange(e.target.value)}
+              onKeyDown={onSearchKey}
+              placeholder="Search address"
+              aria-label="Search this hundred by address"
+              spellCheck={false}
+              autoComplete="off"
+              enterKeyHint="search"
+            />
+          </label>
+          <button
+            ref={viewBtn}
+            type="button"
+            className={`acctf-view${viewOpen ? ' is-open' : ''}${viewCount > 0 ? ' is-active' : ''}`}
+            aria-haspopup="dialog"
+            aria-expanded={viewOpen}
+            onClick={() => setViewOpen((v) => !v)}
+          >
+            <SlidersGlyph />
+            <span>View</span>
+            {viewCount > 0 && <span className="acctf-count">{viewCount}</span>}
+          </button>
+          <ViewPop
+            open={viewOpen}
+            anchor={viewBtn}
+            onClose={() => setViewOpen(false)}
+            onReset={() => { pickSort('pnl'); setBoard('all'); setMinTrades(2); }}
+            resetDisabled={viewCount === 0}
+          >
+            <Section label="Sort">
+              <Seg<SortKey> value={sort} onChange={pickSort} options={(Object.keys(SORT_WORD) as SortKey[]).map((k) => [k, k === 'accountValue' ? 'Acc. value' : SORT_WORD[k]])} cols={3} />
+            </Section>
+            <Section label="Asset group">
+              <Seg<AssetBoard> value={board} onChange={setBoard} options={BOARDS.map((x) => [x.id, x.label])} cols={3} />
+            </Section>
+            <Section label="Trades in this window">
+              <Seg<'2' | '0'> value={minTrades === 2 ? '2' : '0'} onChange={(v) => setMinTrades(v === '2' ? 2 : 0)} options={[['2', 'More than 1'], ['0', 'Any']]} />
+            </Section>
+          </ViewPop>
         </div>
-        <label className="lbp-search">
-          <SearchGlyph />
-          <input
-            type="text"
-            value={draft}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onKeyDown={onSearchKey}
-            placeholder="Search address"
-            aria-label="Search this hundred by address"
-            spellCheck={false}
-            autoComplete="off"
-            enterKeyHint="search"
-          />
-        </label>
-        <button
-          ref={viewBtn}
-          type="button"
-          className={`acctf-view${viewOpen ? ' is-open' : ''}${viewCount > 0 ? ' is-active' : ''}`}
-          aria-haspopup="dialog"
-          aria-expanded={viewOpen}
-          onClick={() => setViewOpen((v) => !v)}
-        >
-          <SlidersGlyph />
-          <span>View</span>
-          {viewCount > 0 && <span className="acctf-count">{viewCount}</span>}
-        </button>
-        <ViewPop
-          open={viewOpen}
-          anchor={viewBtn}
-          onClose={() => setViewOpen(false)}
-          onReset={() => { pickSort('pnl'); setBoard('all'); setMinTrades(2); }}
-          resetDisabled={viewCount === 0}
-        >
-          <Section label="Sort">
-            <Seg<SortKey> value={sort} onChange={pickSort} options={(Object.keys(SORT_WORD) as SortKey[]).map((k) => [k, k === 'accountValue' ? 'Acc. value' : SORT_WORD[k]])} cols={3} />
-          </Section>
-          <Section label="Asset group">
-            <Seg<AssetBoard> value={board} onChange={setBoard} options={BOARDS.map((x) => [x.id, x.label])} cols={3} />
-          </Section>
-          <Section label="Trades in this window">
-            <Seg<'2' | '0'> value={minTrades === 2 ? '2' : '0'} onChange={(v) => setMinTrades(v === '2' ? 2 : 0)} options={[['2', 'More than 1'], ['0', 'Any']]} />
-          </Section>
-        </ViewPop>
-      </div>
+      )}
 
       {top?.source && <p className="lbp-note">{top.source}</p>}
       {top?.index && !top.index.complete && (
@@ -571,6 +683,11 @@ export function LeaderboardOriginal({ address, onScan, embedded = false }: Leade
           onSort={pickSort}
           // The Scan overview (every venue the address trades on), never straight into one venue.
           onOpen={(a) => onScan(a)}
+          onOpenCopy={onOpenCopy}
+          side={view.side}
+          phone={phone}
+          expandedKey={expandedKey}
+          onToggleExpand={(k) => setExpandedKey((cur) => (cur === k ? null : k))}
           me={me}
           hideAddr={hideAddr}
           maskPnl={maskPnl}
@@ -587,7 +704,7 @@ export function LeaderboardOriginal({ address, onScan, embedded = false }: Leade
 
 
 function Board({
-  rows, window, sort, dir, onSort, onOpen, me, hideAddr, maskPnl, maskEquity, rankSince, empty,
+  rows, window, sort, dir, onSort, onOpen, onOpenCopy, side, phone, expandedKey, onToggleExpand, me, hideAddr, maskPnl, maskEquity, rankSince, empty,
 }: {
   rows: Shown[] | null;
   window: BoardWindow;
@@ -595,6 +712,11 @@ function Board({
   dir: 'asc' | 'desc';
   onSort: (s: SortKey) => void;
   onOpen: (address: string, venue?: Venue) => void;
+  onOpenCopy: (address: string, venue: Venue, direction?: 'copy' | 'counter') => void;
+  side: LbSide;
+  phone: boolean;
+  expandedKey: string | null;
+  onToggleExpand: (k: string) => void;
   me: string | null;
   hideAddr: boolean;
   maskPnl: (value: string) => ReactNode;
@@ -606,6 +728,7 @@ function Board({
   if (!rows.length) return <p className="lbp-empty">{empty}</p>;
   // Movement is on the board's own (PnL) order; under another sort the rank column is that sort's position.
   const moves = sort === 'pnl';
+  const dirCopy = side === 'worst' ? 'counter' : 'copy';
   const head = (col: SortKey, label: string) => {
     const on = sort === col;
     return (
@@ -628,11 +751,13 @@ function Board({
           const pnlText = fmtPnl(pnl);
           const avText = fmtUsd(r.accountValue, 0);
           return (
-            <button
+            <div
               key={`${r.venue}-${r.address}-${place}`}
-              type="button"
+              role="button"
+              tabIndex={0}
               className={`lbp-card is-${place}`}
               onClick={() => onOpen(r.address, r.venue)}
+              onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onOpen(r.address, r.venue); } }}
             >
               <span className="lbp-card__top">
                 <span className="lbp-ava" aria-hidden="true"><Person /></span>
@@ -651,55 +776,124 @@ function Board({
                 </span>
                 <Spark pts={r.spark ?? []} up={(pnl ?? 0) >= 0} />
               </span>
-            </button>
+              {phone && isCopyable(r.venue) && (
+                <div className="lbp-card__foot">
+                  <button
+                    type="button"
+                    className={`lbp-mact is-primary${side === 'worst' ? ' is-counter' : ''}`}
+                    onClick={(e) => { e.stopPropagation(); onOpenCopy(r.address, r.venue, dirCopy); }}
+                  >
+                    {side === 'worst' ? 'Counter' : 'Copy'}
+                  </button>
+                </div>
+              )}
+            </div>
           );
         })}
       </div>
-      <div className="lbp-sheet">
-        <table className="datatable lb-table lbp-table">
-          <thead>
-            <tr>
-              <th>Rank</th>
-              <th>Trader</th>
-              {head('accountValue', 'Account value')}
-              {head('pnl', 'Net PnL')}
-              {head('volume', 'Volume')}
-              {head('winRate', 'Win rate')}
-              {head('trades', 'Trades')}
-              <th>Top assets</th>
-              <th className="lbp-th-venues">Venues</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.slice(3).map((r, i) => {
-              const isMe = !!me && r.address.toLowerCase() === me;
-              const pnl = r.pnl[window] ?? null;
-              const name = isMe && hideAddr ? maskAddress(r.address, true) : shortAddr(r.address);
-              const pnlText = fmtPnl(pnl);
-              const avText = fmtUsd(r.accountValue, 0);
-              return (
-                <tr key={`${r.venue}-${r.address}`} className={isMe ? 'lb-me' : ''}>
-                  <td className="lbp-rank">{i + 4}{moves && <RankMove rc={r.rankChange} since={rankSince} />}</td>
-                  <td>
-                    <span className="lbp-trader">
-                      <span className="lbp-ava" aria-hidden="true"><Person /></span>
-                      <button type="button" className="lb-scanlink lbp-name" onClick={() => onOpen(r.address, r.venue)}>{name}</button>
-                      {isMe && <span className="lbp-you">You</span>}
-                    </span>
-                  </td>
-                  <td className="right">{isMe ? maskEquity(avText) : avText}</td>
-                  <td className={`right ${signClass(pnl)}`}>{isMe ? maskPnl(pnlText) : pnlText}</td>
-                  <td className="right">{fmtUsd(r.volume[window] ?? null, 0)}</td>
-                  <WinRateTd row={r} />
-                  <td className="right">{fmtTrades(r)}</td>
-                  <td><AssetMarks row={r} /></td>
-                  <td className="lbp-td-venues"><VenueMarks row={r} /></td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      {phone ? (
+        <div className="lbp-mrows" role="list" aria-label="Leaderboard rows">
+          {rows.slice(3).map((r, i) => {
+            const isMe = !!me && r.address.toLowerCase() === me;
+            const pnl = r.pnl[window] ?? null;
+            const name = isMe && hideAddr ? maskAddress(r.address, true) : shortAddr(r.address);
+            const pnlText = fmtPnl(pnl);
+            const avText = fmtUsd(r.accountValue, 0);
+            const rowKey = `${r.venue}-${r.address}-${i}`;
+            const isOpen = expandedKey === rowKey;
+            const w = winRateView(r);
+            return (
+              <div key={rowKey} role="listitem" className={`lbp-mrow${isMe ? ' lb-me' : ''}${isOpen ? ' is-open' : ''}`}>
+                <button
+                  type="button"
+                  className="lbp-mrow__top"
+                  aria-expanded={isOpen}
+                  onClick={() => onToggleExpand(rowKey)}
+                >
+                  <span className="lbp-rank">{i + 4}{moves && <RankMove rc={r.rankChange} since={rankSince} />}</span>
+                  <span className="lbp-mrow__who">
+                    <span className="lbp-name">{name}</span>
+                    {isMe && <span className="lbp-you">You</span>}
+                    <VenueMarks row={r} />
+                  </span>
+                  <span className={`lbp-mrow__pnl right ${signClass(pnl)}`}>{isMe ? maskPnl(pnlText) : pnlText}</span>
+                </button>
+                {isOpen && (
+                  <div className="lbp-mrow__extra">
+                    <dl className="lbp-mrow__stats num">
+                      <div><dt>Acc. value</dt><dd>{isMe ? maskEquity(avText) : avText}</dd></div>
+                      <div><dt>Volume</dt><dd>{fmtUsd(r.volume[window] ?? null, 0)}</dd></div>
+                      <div><dt>Win rate</dt><dd className={w.tone}>{w.approx ? '≈' : ''}{w.text}</dd></div>
+                      <div><dt>Trades</dt><dd>{fmtTrades(r)}</dd></div>
+                    </dl>
+                    {(r.assets?.length ?? 0) > 0 && (
+                      <div className="lbp-mrow__assets"><span className="dim">Top</span><AssetMarks row={r} /></div>
+                    )}
+                    <div className="lbp-mrow__acts">
+                      <button type="button" className="lbp-mact" onClick={() => onOpen(r.address, r.venue)}>Scan →</button>
+                      {isCopyable(r.venue) && (
+                        <button
+                          type="button"
+                          className={`lbp-mact is-primary${side === 'worst' ? ' is-counter' : ''}`}
+                          onClick={() => onOpenCopy(r.address, r.venue, dirCopy)}
+                        >
+                          {side === 'worst' ? 'Counter' : 'Copy'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="lbp-sheet">
+          <table className="datatable lb-table lbp-table">
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Trader</th>
+                {head('accountValue', 'Account value')}
+                {head('pnl', 'Net PnL')}
+                {head('volume', 'Volume')}
+                {head('winRate', 'Win rate')}
+                {head('trades', 'Trades')}
+                <th>Top assets</th>
+                <th className="lbp-th-venues">Venues</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(3).map((r, i) => {
+                const isMe = !!me && r.address.toLowerCase() === me;
+                const pnl = r.pnl[window] ?? null;
+                const name = isMe && hideAddr ? maskAddress(r.address, true) : shortAddr(r.address);
+                const pnlText = fmtPnl(pnl);
+                const avText = fmtUsd(r.accountValue, 0);
+                return (
+                  <tr key={`${r.venue}-${r.address}`} className={isMe ? 'lb-me' : ''}>
+                    <td className="lbp-rank">{i + 4}{moves && <RankMove rc={r.rankChange} since={rankSince} />}</td>
+                    <td>
+                      <span className="lbp-trader">
+                        <span className="lbp-ava" aria-hidden="true"><Person /></span>
+                        <button type="button" className="lb-scanlink lbp-name" onClick={() => onOpen(r.address, r.venue)}>{name}</button>
+                        {isMe && <span className="lbp-you">You</span>}
+                      </span>
+                    </td>
+                    <td className="right">{isMe ? maskEquity(avText) : avText}</td>
+                    <td className={`right ${signClass(pnl)}`}>{isMe ? maskPnl(pnlText) : pnlText}</td>
+                    <td className="right">{fmtUsd(r.volume[window] ?? null, 0)}</td>
+                    <WinRateTd row={r} />
+                    <td className="right">{fmtTrades(r)}</td>
+                    <td><AssetMarks row={r} /></td>
+                    <td className="lbp-td-venues"><VenueMarks row={r} /></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </>
   );
 }

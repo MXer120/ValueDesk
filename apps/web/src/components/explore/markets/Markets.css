@@ -221,6 +221,12 @@
 .mk-search input:focus { outline: none; border-color: var(--mk-ctl-edge-on); background: var(--mk-ctl-bg-on); }
 
 .mk-table-wrap { overflow-x: auto; margin: 0 -6px; }
+@media (max-width: 760px) {
+  .mk-cats { width: 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .mk-cats::-webkit-scrollbar { display: none; }
+  .mk-cats > button { flex: none; }
+  .mk-search { flex: 1 1 100%; min-width: 0; }
+}
 .mk-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--fs-xs); }
 .mk-table th {
   position: sticky; top: 0; z-index: 1; padding: 0; background: var(--bg-panel);
