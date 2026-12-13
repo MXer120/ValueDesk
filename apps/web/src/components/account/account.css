@@ -152,6 +152,13 @@ w3m-modal[data-shared-backdrop] {
   backdrop-filter: var(--glass-pop-blur);
   font-size: 14px;
 }
+@media (max-width: 760px) {
+  .navaddr__menu.acct-menu {
+    max-height: calc(100dvh - var(--navbar-live, var(--navbar-h)) - var(--ptabs-h, 56px) - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
 .acct-menu__funds { display: grid; gap: 8px; margin-bottom: var(--sp-2); }
 .acct-menu__pair { position: relative; display: grid; gap: 8px; }
 .acct-menu__acct {

@@ -279,6 +279,7 @@ html[data-theme='light'] .vd-app { --ink: 0 0 0; }
   .vd .v4-calc__in, .vd .v4-calc__res { padding: 20px 18px; }
   .vd .v4-calc__split { grid-template-columns: 1fr 1fr; } .vd .v4-calc__split > div { padding: 12px; min-width: 0; }
   .vd .v4-calc__split b { font-size: 19px; }
+  .vd-calcs__tabs .tf-seg.is-md { height: 46px; }
   .vd-calcs__tabs .tf-seg button { min-height: 42px; }
   .vd-app { margin-inline: -8px; }
 }

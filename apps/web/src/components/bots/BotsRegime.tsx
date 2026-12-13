@@ -78,7 +78,37 @@ function Chart({ hours, win, stepMs, marks = [] }: { hours: readonly RegimeHour[
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const n = hours.length;
+  const grouped = useMemo(() => {
+    if (w >= 500 || hours.length <= 96) return { rows: hours, effStepMs: stepMs };
+    const bucket = 4;
+    const rows: RegimeHour[] = [];
+    for (let i = 0; i < hours.length; i += bucket) {
+      const slice = hours.slice(i, i + bucket);
+      const valid = slice.filter((h) => h.volumeUsd !== null);
+      if (!valid.length) {
+        rows.push({ ...slice[0]!, volumeUsd: null, volBps: slice.reduce((a, h) => a + h.volBps, 0) / slice.length });
+        continue;
+      }
+      const volSum = valid.reduce((a, h) => a + (h.volumeUsd ?? 0), 0);
+      const sum = (f: (h: RegimeHour) => number) => valid.reduce((a, h) => a + f(h), 0);
+      const avgVolBps = volSum > 0
+        ? valid.reduce((a, h) => a + h.volBps * (h.volumeUsd ?? 0), 0) / volSum
+        : valid.reduce((a, h) => a + h.volBps, 0) / valid.length;
+      rows.push({
+        t: slice[0]!.t,
+        volumeUsd: volSum,
+        t1002Usd: sum((h) => h.t1002Usd),
+        t23342Usd: sum((h) => h.t23342Usd),
+        tUniUsd: valid.some((h) => h.tUniUsd !== undefined) ? sum((h) => h.tUniUsd ?? 0) : undefined,
+        tInfUsd: valid.some((h) => h.tInfUsd !== undefined) ? sum((h) => h.tInfUsd ?? 0) : undefined,
+        volBps: avgVolBps,
+      });
+    }
+    return { rows, effStepMs: stepMs * bucket };
+  }, [hours, w, stepMs]);
+  const shownHours = grouped.rows;
+  const effStepMs = grouped.effStepMs;
+  const n = shownHours.length;
   const H = PAD.t + H_FLOW + H_GAP + H_MOVE + PAD.b;
   const plotW = w - PAD.l - PAD.r;
   const step = plotW / Math.max(1, n);
@@ -86,14 +116,14 @@ function Chart({ hours, win, stepMs, marks = [] }: { hours: readonly RegimeHour[
   const x0 = (i: number) => PAD.l + i * step;
   const flowY = (v: number) => PAD.t + (1 - v) * H_FLOW;
   const moveTop = PAD.t + H_FLOW + H_GAP;
-  const scale = niceScale(Math.max(10, ...hours.map((h) => h.volBps)) * 1.1);
+  const scale = niceScale(Math.max(10, ...shownHours.map((h) => h.volBps)) * 1.1);
   const moveY = (v: number) => moveTop + (1 - Math.min(v, scale.top) / scale.top) * H_MOVE;
-  const movePts = hours.map((h, i) => [x0(i) + step / 2, moveY(h.volBps)] as [number, number]);
+  const movePts = shownHours.map((h, i) => [x0(i) + step / 2, moveY(h.volBps)] as [number, number]);
   const moveLine = smoothPath(movePts);
   const moveArea = movePts.length ? `${moveLine}L${movePts[movePts.length - 1]![0].toFixed(1)} ${moveTop + H_MOVE}L${movePts[0]![0].toFixed(1)} ${moveTop + H_MOVE}Z` : '';
   // Time marks on the viewer's own clock (days for 7 d, 6 h for 24 h, hours for 6 h, quarters for 1 h); a midnight
   // reads as its day. On a narrow chart every other one is labelled.
-  const days = useMemo(() => hours.map((h, i) => ({ i, d: new Date(h.t) })).filter(({ d }) => (d.getHours() * 60 + d.getMinutes()) % TICK_MIN[win] === 0), [hours, win]);
+  const days = useMemo(() => shownHours.map((h, i) => ({ i, d: new Date(h.t) })).filter(({ d }) => (d.getHours() * 60 + d.getMinutes()) % TICK_MIN[win] === 0), [shownHours, win]);
   const everyDay = plotW / Math.max(1, days.length) > 70;
   const tickWords = (d: Date) => (win === '7d' || (d.getHours() === 0 && d.getMinutes() === 0)
     ? d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
@@ -104,9 +134,9 @@ function Chart({ hours, win, stepMs, marks = [] }: { hours: readonly RegimeHour[
     const i = Math.floor((e.clientX - r.left - PAD.l) / step);
     setAt(i < 0 || i >= n ? null : i);
   };
-  const h = at === null ? null : hours[at] ?? null;
+  const h = at === null ? null : shownHours[at] ?? null;
   const hm = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  const when = (t: number) => `${new Date(t).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${hm(t)}${stepMs < 3_600_000 ? `–${hm(t + stepMs)}` : ''}`;
+  const when = (t: number) => `${new Date(t).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${hm(t)}${effStepMs !== 3_600_000 ? `–${hm(t + effStepMs)}` : ''}`;
   const tipLeft = h && at !== null ? Math.min(Math.max(x0(at) + step / 2, 110), w - 110) : 0;
   return (
     <div className="bots-rg" ref={wrap}>
@@ -141,7 +171,7 @@ function Chart({ hours, win, stepMs, marks = [] }: { hours: readonly RegimeHour[
               <text x={w - PAD.r + 8} y={flowY(v) + 3.5} className="bots-rg__ax">{Math.round(v * 100)}%</text>
             </g>
           ))}
-          {hours.map((x, i) => {
+          {shownHours.map((x, i) => {
             const u = shareOf(x, 'uni'), f = shareOf(x, 'inf');
             if (u === null || f === null) return <rect key={x.t} x={x0(i)} y={PAD.t} width={step} height={H_FLOW} fill="url(#bots-rg-idle)" />;
             const rx = Math.min(1.5, bw / 3);
@@ -169,7 +199,7 @@ function Chart({ hours, win, stepMs, marks = [] }: { hours: readonly RegimeHour[
             </g>
           ))}
           {marks.map((mk) => {
-            const t0 = hours[0]?.t, t1 = (hours[n - 1]?.t ?? 0) + stepMs;
+            const t0 = shownHours[0]?.t, t1 = (shownHours[n - 1]?.t ?? 0) + effStepMs;
             if (t0 === undefined || mk.t < t0 || mk.t > t1) return null;
             const x = PAD.l + ((mk.t - t0) / (t1 - t0)) * plotW;
             return (

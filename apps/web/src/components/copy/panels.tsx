@@ -217,6 +217,14 @@ function MyCopies({ src: c, rows, onActivity }: { src: CopiesSource; rows: CopyR
     <div className="acct">
       {dialog}
       {c.live.browser.confirms.length > 0 && <p className="acct-empty">A copied trade is waiting for your answer (see the prompt at the bottom of the page).</p>}
+      {live.length > 0 && (
+        <div className="copy-stopall-bar">
+          <span className="muted">{live.length} active {live.length === 1 ? 'copy' : 'copies'}</span>
+          <button type="button" className="pf-ctl is-danger" disabled={busy === 'all'} onClick={() => void killAll()} title="Stop every copy in every mode">
+            Stop all
+          </button>
+        </div>
+      )}
       <table className="acct-table">
         <thead>
           <tr>
@@ -251,13 +259,13 @@ function MyCopies({ src: c, rows, onActivity }: { src: CopiesSource; rows: CopyR
                   </button>{' '}
                   <span className="muted">{VENUE_LABEL[lead.venue]}</span>
                 </td>
-                <td className="copy-mode">{MODE_LABEL[r.mode]}{s.settings.paper ? ' · paper' : ''}</td>
-                <td className="num">{fmtUsd(s.settings.allocationUsd, 0)}</td>
-                <td>{sizingOf(v)} · {fmtPlain(s.settings.maxLeverage)}x</td>
-                <td className="num">{fmtUsd(v.equity, 2)}</td>
-                <td className={`num ${signClass(v.pnl)}`}>{fmtSignedUsd(v.pnl)} <span className="muted">{fmtSignedPct(v.pnlPct)}</span></td>
-                <td className="num">{v.positions.length ? `${v.positions.length} · ${fmtUsd(v.grossNotional, 0)}` : DASH}</td>
-                <td className="num copy-time">{fmtDay(s.createdAt)}</td>
+                <td className="copy-mode" data-k="Mode">{MODE_LABEL[r.mode]}{s.settings.paper ? ' · paper' : ''}</td>
+                <td className="num" data-k="Alloc">{fmtUsd(s.settings.allocationUsd, 0)}</td>
+                <td data-k="Size">{sizingOf(v)} · {fmtPlain(s.settings.maxLeverage)}x</td>
+                <td className="num" data-k="Eq">{fmtUsd(v.equity, 2)}</td>
+                <td className={`num ${signClass(v.pnl)}`} data-k="PnL">{fmtSignedUsd(v.pnl)} <span className="muted">{fmtSignedPct(v.pnlPct)}</span></td>
+                <td className="num" data-k="Open">{v.positions.length ? `${v.positions.length} · ${fmtUsd(v.grossNotional, 0)}` : DASH}</td>
+                <td className="num copy-time" data-k="Since">{fmtDay(s.createdAt)}</td>
                 <td>
                   <span className={`copy-status copy-status--${s.status}`}>{STATUS_LABEL[s.status] ?? s.status}</span>{' '}
                   <IdChip label="ID" what="Copy ID" id={s.id} />
@@ -389,16 +397,16 @@ function CopyActivity({ row, rows, onPick }: { row: CopyRow | null; rows: CopyRo
             return (
               <tr key={e.id} className={e.kind === 'skip' || e.kind === 'status' ? 'muted' : undefined}>
                 <td className="copy-time">{fmtStamp(e.at)}</td>
-                <td>{e.symbol ? <CoinLabel coin={e.symbol}>{e.symbol}</CoinLabel> : DASH}</td>
-                <td className={e.kind === 'error' ? 'neg' : undefined}>
+                <td data-k="Market">{e.symbol ? <CoinLabel coin={e.symbol}>{e.symbol}</CoinLabel> : DASH}</td>
+                <td className={e.kind === 'error' ? 'neg' : undefined} data-k="Event">
                   {e.kind === 'fill' ? 'Filled' : e.kind === 'order' ? 'Sent' : e.kind === 'skip' ? 'Skipped' : e.kind === 'error' ? 'Error' : 'Status'}
                   {e.kind === 'order' || e.kind === 'fill' ? ` · ${LEG_LABEL[e.reason] ?? e.reason}` : ''}
                 </td>
-                <td className="num">{e.leader ? `${fmtSize(e.leader.before)} → ${fmtSize(e.leader.after)}` : DASH}</td>
-                <td className={`num ${signClass(signed)}`}>{signed === null ? DASH : `${signed > 0 ? '+' : '−'}${fmtSize(signed)}`}</td>
-                <td className="num">{e.price === null ? DASH : `${fmtPx(e.price)}${e.kind === 'order' ? ' lim' : ''}`}</td>
-                <td className="num">{e.notionalUsd === null ? DASH : fmtUsd(e.notionalUsd, 2)}</td>
-                <td className="muted copy-note">{e.kind === 'order' || e.kind === 'fill' ? (e.detail ?? (e.paper ? 'paper' : '')) : entryText(e)}</td>
+                <td className="num" data-k="Leader">{e.leader ? `${fmtSize(e.leader.before)} → ${fmtSize(e.leader.after)}` : DASH}</td>
+                <td className={`num ${signClass(signed)}`} data-k="Size">{signed === null ? DASH : `${signed > 0 ? '+' : '−'}${fmtSize(signed)}`}</td>
+                <td className="num" data-k="Price">{e.price === null ? DASH : `${fmtPx(e.price)}${e.kind === 'order' ? ' lim' : ''}`}</td>
+                <td className="num" data-k="Value">{e.notionalUsd === null ? DASH : fmtUsd(e.notionalUsd, 2)}</td>
+                <td className="muted copy-note" data-k="Note">{e.kind === 'order' || e.kind === 'fill' ? (e.detail ?? (e.paper ? 'paper' : '')) : entryText(e)}</td>
               </tr>
             );
           })}

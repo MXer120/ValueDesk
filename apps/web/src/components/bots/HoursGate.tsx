@@ -89,6 +89,7 @@ function MoveChart({ moves, cover, only, pick }: { moves: ReturnType<typeof useH
   dragRef.current = drag;
   const pickRef = useRef(pick);
   pickRef.current = pick;
+  const touchRef = useRef(false);
   useEffect(() => {
     const up = () => {
       const g = dragRef.current;
@@ -137,8 +138,25 @@ function MoveChart({ moves, cover, only, pick }: { moves: ReturnType<typeof useH
               <rect
                 className={`bots-hchart__hit${hover === j ? ' is-hover' : ''}`}
                 x={P + colW * j} y={P} width={colW} height={H - P}
-                onPointerEnter={() => { setHover(j); if (dragRef.current) setDrag({ ...dragRef.current, b: j }); }}
-                onPointerDown={(e) => { e.preventDefault(); const g = { a: j, b: j }; dragRef.current = g; setDrag(g); }}
+                onPointerEnter={(e) => {
+                  if (e.pointerType === 'touch') return;
+                  setHover(j);
+                  if (dragRef.current) setDrag({ ...dragRef.current, b: j });
+                }}
+                onPointerDown={(e) => {
+                  touchRef.current = e.pointerType === 'touch';
+                  if (touchRef.current) return;
+                  e.preventDefault();
+                  const g = { a: j, b: j };
+                  dragRef.current = g;
+                  setDrag(g);
+                }}
+                onClick={() => {
+                  if (!touchRef.current) return;
+                  touchRef.current = false;
+                  setHover(j);
+                  pickRef.current(j, j);
+                }}
               />
               {j % 3 === 0 && <text className="bots-hchart__x" x={xAt(j)} y={H - 4}>{hh(j).slice(0, 2)}</text>}
             </g>
@@ -196,6 +214,27 @@ export function HoursGate({ d, set }: { d: BotDraft; set: (p: Partial<BotDraft>)
         options={[{ value: 'pause', label: 'Skip set hours' }, { value: 'only', label: 'Only trade at set hours' }]}
       />
       <MoveChart moves={moves} cover={cover} only={only} pick={pickHours} />
+      <div className="bots-hgrid" role="group" aria-label="Tap hours in your local time">
+        {Array.from({ length: 24 }, (_, j) => {
+          const covered = (cover[j] ?? 0) >= 0.5;
+          const quiet = only ? !covered : covered;
+          const utc = (((Math.floor((j * 60 - offMin) / 60)) % 24) + 24) % 24;
+          const mv = moves?.avg[utc] ?? null;
+          return (
+            <button
+              key={j}
+              type="button"
+              className={`bots-hcell${quiet ? ' is-quiet' : ''}${only && covered ? ' is-active' : ''}`}
+              aria-pressed={covered}
+              aria-label={`${hh(j)}–${hh(j + 1)} (${quiet ? 'paused' : 'active'})`}
+              onClick={() => withHours([j], !covered)}
+            >
+              <b>{String(j).padStart(2, '0')}</b>
+              {mv !== null && <small>{Math.round(mv)}</small>}
+            </button>
+          );
+        })}
+      </div>
       <div className="bots-tgate__picks" aria-label="Quick picks">
         {!only && busiest.length > 0 && (
           <button type="button" className={`bots-chip${busyOn ? ' is-on' : ''}`} aria-pressed={busyOn} onClick={() => withHours(busiest, !busyOn)} title="The three hours that moved most on average over the last 7 days">

@@ -11,7 +11,8 @@ import { fmtUsd } from '../../format';
 import { VIP_BASE, hostedExecutor } from '../../copy/executor';
 import { dismissVipMove, startVipMove, useVipFollow } from '../../copy/live';
 import { notify } from '../../toast';
-import { useConfirm } from '../Modal';
+import { useMediaQuery } from '../../hooks';
+import { Modal, useConfirm } from '../Modal';
 import type { BotsCtx } from './BotsPage';
 import { goBots } from '../../bots/routes';
 import { Button, Icon, Panel, Shell, ShellHeader, StatusPill } from './kit/kit';
@@ -290,6 +291,8 @@ export function BotsVip({ ctx, compact, stage, strip }: { ctx: BotsCtx; compact?
   const stageApi = useMemo<VipStage>(() => ({ lit: setLit, fade: () => setFading(true) }), []);
   const [share, setShare] = useState<ShareWhat | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const phone = useMediaQuery('(max-width: 760px)');
   const { confirm, dialog } = useConfirm();
   // A wallet that just became VIP sees the unlock once (this browser).
   useEffect(() => {
@@ -349,13 +352,54 @@ export function BotsVip({ ctx, compact, stage, strip }: { ctx: BotsCtx; compact?
   if (strip) {
     const vip = onVip || el?.eligible;
     return (
-      <div className="vipstrip" role="group" aria-label="VIP">
-        <GoldMark size={22} />
-        <b className="vipstrip__t">{onVip ? 'VIP' : vip ? 'VIP unlocked' : 'Become VIP'}</b>
-        {!vip && <><GoldBar value={volPct} /><span className="vipstrip__n">{el ? <><em>{fmtUsd(el.volumeUsd, 0)}</em> of {fmtUsd(el.minUsd, 0)} in 14 days</> : vipReadMissing() ? 'Your progress shows with the next release' : <>$1M of your volume in 14 days</>}</span></>}
-        {vip && <span className="vipstrip__n">{onVip ? 'Your bots run on the VIP servers.' : el?.promo ? 'The lowest fees everywhere, and VIP servers.' : 'Bot fees slashed, and VIP servers.'}</span>}
-        <button type="button" className="vipstrip__go" onClick={() => goBots({ page: 'savings' })}>{vip && !onVip ? 'Move to VIP' : 'Perks'}<Icon name="arrowRight" size={13} /></button>
-      </div>
+      <>
+        {dialog}
+        <div
+          className={`vipstrip${phone ? ' is-tap' : ''}`}
+          role={phone ? 'button' : 'group'}
+          tabIndex={phone ? 0 : undefined}
+          aria-label="VIP"
+          onClick={phone ? () => setSheetOpen(true) : undefined}
+          onKeyDown={phone ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSheetOpen(true); } } : undefined}
+        >
+          <GoldMark size={22} />
+          <b className="vipstrip__t">{onVip ? 'VIP' : vip ? 'VIP unlocked' : 'Become VIP'}</b>
+          {!vip && <><GoldBar value={volPct} /><span className="vipstrip__n">{el ? <><em>{fmtUsd(el.volumeUsd, 0)}</em> of {fmtUsd(el.minUsd, 0)} in 14 days</> : vipReadMissing() ? 'Your progress shows with the next release' : <>$1M of your volume in 14 days</>}</span></>}
+          {vip && <span className="vipstrip__n">{onVip ? 'Your bots run on the VIP servers.' : el?.promo ? 'The lowest fees everywhere, and VIP servers.' : 'Bot fees slashed, and VIP servers.'}</span>}
+          <button type="button" className="vipstrip__go" onClick={(e) => { e.stopPropagation(); goBots({ page: 'savings' }); }}>{vip && !onVip ? 'Move to VIP' : 'Perks'}<Icon name="arrowRight" size={13} /></button>
+        </div>
+        {phone && (
+          <Modal open={sheetOpen} title={onVip ? 'VIP servers' : 'Become VIP'} onClose={() => setSheetOpen(false)} size="md" sheet>
+            <div className="bots-vipsheet">
+              {onVip ? (
+                <div className="bots-vip__on">
+                  <span className="bots-vip__badge" aria-hidden="true"><GoldMark size={26} /></span>
+                  <p>Your bots run on the dedicated VIP servers: orders 1.6× faster, latency down 37% in our tests.</p>
+                  <small className="bots-fine">{assignedOnly ? 'Your VIP was assigned to this wallet (early access).' : 'VIP holds while you trade $1M in 14 days.'}</small>
+                </div>
+              ) : (
+                <>
+                  <div className="bots-vip__prog">
+                    <div className="bots-vip__nums"><b>{el ? fmtUsd(el.volumeUsd, 0) : '—'}</b><span>of {fmtUsd(el?.minUsd ?? 1_000_000, 0)} in 14 days</span><em>{el ? `${Math.floor(volPct * 100)}%` : ''}</em></div>
+                    <GoldBar value={volPct} />
+                    {el && !el.eligible && <small className="bots-fine">{fmtUsd(Math.max(0, el.minUsd - el.volumeUsd), 0)} to go.</small>}
+                  </div>
+                  <ul className="bots-vip__perks">
+                    {vipPerks(!!el?.promo).map((p) => <li key={p.title}><Icon name={PERK_ICON[p.icon]} size={13} /><b>{p.title}</b>{p.sub ? <span>{p.sub}</span> : p.chips ? <span>{p.chips.join(' · ')}</span> : null}</li>)}
+                  </ul>
+                  {err && <p className="bots-err" role="alert">{err}</p>}
+                  <div className="bots-vip__act">
+                    {canMove && !ctx.ready
+                      ? <Button variant="primary" size="md" icon="bolt" className="vip-btn" onClick={() => { setSheetOpen(false); ctx.setup(true); }}>Set up to move</Button>
+                      : <Button variant="primary" size="md" icon="bolt" className="vip-btn" disabled={!canMove || !ctx.ready} onClick={() => { setSheetOpen(false); void move(); }}>Move to VIP</Button>}
+                    <Button variant="secondary" size="md" onClick={() => { setSheetOpen(false); goBots({ page: 'savings' }); }}>Open Savings</Button>
+                  </div>
+                </>
+              )}
+            </div>
+          </Modal>
+        )}
+      </>
     );
   }
   return (

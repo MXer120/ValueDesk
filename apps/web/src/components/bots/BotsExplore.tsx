@@ -12,15 +12,17 @@
 import { Fragment, useCallback, useMemo, useState } from 'react';
 import { GLOSSARY } from '../../bots/glossary';
 import { DASH, fmtUsd } from '../../format';
+import { useMediaQuery } from '../../hooks';
+import { Modal } from '../Modal';
 import { CoinIcon } from '../CoinIcon';
-import { useBotMarkets, type BotMarket } from '../../bots/data';
+import { useBotMarkets, useBotRegime, type BotMarket } from '../../bots/data';
 import { RECIPE, recipesOf, type RecipeId } from '../../bots/recipes';
 import { bestOf, estimate, exploreDraft, feeAdjOf, ownRuns, rankRecipes, type OwnRun } from '../../bots/estimate';
 import { StrategyTile } from './BotIcon';
 import { goBots, type BotsView } from '../../bots/routes';
 import { BOTS_PREFILL_KEY, BotsHead, type BotsCtx } from './BotsPage';
 import { CONF_HINT, CONF_WORDS, TAKER_COLORS, Takers, bpCls, fmtBpUsd } from './BotNewPage';
-import { MarketConditions } from './BotsRegime';
+import { MarketConditions, conditionOf } from './BotsRegime';
 import { SCORE_WORDS, marketScore, scoreColour } from '../../bots/score';
 import { Coverage, MarketMap, type MapWindow } from './BotsMarketMap';
 import { Button, Checkbox, EmptyState, Icon, Panel, ProgressBar, SearchField, Segmented, Shell, ShellHeader, Skeleton, StatCard, StatusPill } from './kit/kit';
@@ -35,6 +37,7 @@ const bp = (x: number | null) => (x === null ? DASH : `${x >= 0 ? '+' : '−'}${
  * viewer's midnight, each labelled with its own local start (a half-hour zone shows ':30').
  */
 function HourProfile({ m, feeBps }: { m: BotMarket; feeBps: number }) {
+  const [picked, setPicked] = useState<number | null>(null);
   const maxV = Math.max(1, ...m.hourly.map((h) => h.volumeUsdH));
   const now = new Date().getUTCHours();
   const off = -new Date().getTimezoneOffset();
@@ -44,20 +47,35 @@ function HourProfile({ m, feeBps }: { m: BotMarket; feeBps: number }) {
     return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
   };
   const byH = new Map(m.hourly.map((h) => [h.h, h]));
+  const sel = picked !== null ? byH.get(picked) ?? null : null;
   return (
     <div className="bots-hp">
       <div className="bots-hp__bars" role="img" aria-label="What $1M did and how much traded, by hour of your day, last 7 days">
         {order.map((u) => byH.get(u)).filter((h): h is NonNullable<typeof h> => !!h).map((h) => {
           const c = h.costBps;
           const tone = c === null ? 'none' : c <= 0 ? 'earn' : c <= feeBps + 0.4 ? 'mid' : 'dear';
+          const lbl = `${localStart(h.h)} your time · ${c === null ? 'too few fills' : `${fmtBpUsd(c)} per $1M`} · ${fmtUsd(h.volumeUsdH, 0)}/h`;
           return (
-            <span key={h.h} className={`bots-hp__h is-${tone}${h.h === now ? ' is-now' : ''}`} title={`${localStart(h.h)} your time · ${c === null ? 'too few fills' : `${fmtBpUsd(c)} per $1M`} · ${fmtUsd(h.volumeUsdH, 0)}/h`}>
+            <button
+              key={h.h}
+              type="button"
+              className={`bots-hp__h is-${tone}${h.h === now ? ' is-now' : ''}${picked === h.h ? ' is-picked' : ''}`}
+              title={lbl}
+              aria-label={lbl}
+              aria-pressed={picked === h.h}
+              onClick={() => setPicked((cur) => (cur === h.h ? null : h.h))}
+            >
               <i style={{ height: `${Math.max(6, (h.volumeUsdH / maxV) * 100)}%` }} />
-            </span>
+            </button>
           );
         })}
       </div>
       <div className="bots-hp__axis">{['00', '06', '12', '18', '24'].map((t) => <span key={t}>{t}</span>)}</div>
+      {sel && (
+        <div className="bots-hp__read" role="status">
+          <b>{localStart(sel.h)}</b> your time · {sel.costBps === null ? 'too few fills' : `${fmtBpUsd(sel.costBps)} per $1M`} · {fmtUsd(sel.volumeUsdH, 0)}/h
+        </div>
+      )}
       <div className="bots-hp__key"><span><i className="is-earn" />Earned</span><span><i className="is-mid" />Near the fee</span><span><i className="is-dear" />Costly</span><span className="is-now"><i />Now</span></div>
     </div>
   );
@@ -177,6 +195,7 @@ function Detail({ m, feeBps, runs, feeAdj = 0 }: { m: BotMarket; feeBps: number;
 type Pick = 'best' | RecipeId;
 
 export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
+  const phone = useMediaQuery('(max-width: 760px)');
   const [win, setWin] = useState<MapWindow>('24h');
   const [pick, setPick] = useState<Pick>('best');
   const [q, setQ] = useState('');
@@ -185,7 +204,10 @@ export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
   const [activity, setActivity] = useState<'any' | '100k' | '1m'>('any');
   const [sort, setSort] = useState<{ k: Key; desc: boolean }>({ k: 'score', desc: true });
   const [open, setOpen] = useState<string | null>(null);
+  const [mapSheet, setMapSheet] = useState(false);
+  const [pulseSheet, setPulseSheet] = useState(false);
   const rAny = useBotMarkets(win);
+  const regime = useBotRegime('ALL', win);
   // A server from before the 1 h / 6 h windows answers 24 h to them: never shown as the window asked for.
   const r = rAny.data && rAny.data.window !== win ? { ...rAny, data: null, error: rAny.error ?? 'this window is not on the server yet' } : rAny;
   const feeBps = r.data ? r.data.fee.makerBps + r.data.fee.builderBps : 1.3;
@@ -251,8 +273,24 @@ export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
   const windowPick = <Segmented value={win} label="Window" onChange={setWin} options={[{ value: '1h', label: '1h' }, { value: '6h', label: '6h' }, { value: '24h', label: '24h' }, { value: '7d', label: '7d' }]} />;
   const openRow = (symbol: string) => {
     setOpen(symbol);
-    requestAnimationFrame(() => document.querySelector(`[data-sym="${CSS.escape(symbol)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+    if (!phone) requestAnimationFrame(() => document.querySelector(`[data-sym="${CSS.escape(symbol)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
   };
+  const openMarket = useMemo(() => (open ? (r.data?.markets.find((m) => m.symbol === open) ?? null) : null), [open, r.data?.markets]);
+  const pulse = useMemo(() => {
+    const hs = (regime.data?.hours ?? []).filter((h) => h.volumeUsd !== null);
+    if (hs.length) {
+      const volSum = hs.reduce((a, h) => a + (h.volumeUsd ?? 0), 0);
+      const uni = volSum > 0 ? hs.reduce((a, h) => a + h.t1002Usd + (h.tUniUsd ?? 0), 0) / volSum : null;
+      const vol = volSum > 0 ? hs.reduce((a, h) => a + h.volBps * (h.volumeUsd ?? 0), 0) / volSum : null;
+      const cond = conditionOf(hs, regime.data?.typicalVolBps ?? null);
+      return { tone: (cond.tone ?? 'neutral') as 'positive' | 'negative' | 'warning' | 'neutral', label: cond.label === 'Good' ? 'Favorable flow' : `${cond.label} flow`, uniPct: uni !== null ? Math.round(uni * 100) : null, volBps: vol !== null ? Math.round(vol) : null };
+    }
+    const ms = r.data?.markets ?? [];
+    if (!ms.length) return { tone: 'neutral' as const, label: 'Flow pulse', uniPct: null, volBps: null };
+    const uni = Math.round((ms.reduce((a, m) => a + m.takers.t1002, 0) / ms.length) * 100);
+    const vol = Math.round(ms.reduce((a, m) => a + m.volBpsH, 0) / ms.length);
+    return { tone: (uni >= 40 ? 'positive' : uni < 10 ? 'negative' : 'warning') as 'positive' | 'negative' | 'warning', label: uni >= 40 ? 'Favorable flow' : uni < 10 ? 'Adverse flow' : 'Mixed flow', uniPct: uni, volBps: vol };
+  }, [regime.data, r.data?.markets]);
   const best = list.length ? [...list].sort((a, b) => costOf(a) - costOf(b))[0] : null;
   const pickName = pick === 'best' ? 'Best bot' : RECIPE[pick].name;
   // A column's class says when it goes on a narrow screen (botsPages.css, the table's container): xc-a first, xc-b next.
@@ -278,28 +316,46 @@ export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
         </div>
       </Shell>
 
-      <MarketConditions />
+      {phone ? (
+        <div className="bots-xpulse" role="region" aria-label="Flow pulse and map">
+          <div className="bots-xpulse__l">
+            <StatusPill size="sm" tone={pulse.tone} dot>{pulse.label}</StatusPill>
+            <span className="num dim">
+              {pulse.uniPct !== null ? `${pulse.uniPct}% uninf` : DASH}
+              {pulse.volBps !== null ? ` · ${pulse.volBps} bp/h` : ''}
+            </span>
+          </div>
+          <div className="bots-xpulse__acts">
+            <Button variant="secondary" size="sm" onClick={() => setPulseSheet(true)}>Pulse</Button>
+            <Button variant="secondary" size="sm" onClick={() => setMapSheet(true)}>24h map</Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <MarketConditions />
 
-      <Shell className="bots-mapcard">
-        <ShellHeader
-          icon="grid"
-          title="Market map"
-          subtitle={`Every market in the window; the score is ${pick === 'best' ? 'its best bot' : pickName}'s cost per $1M`}
-          aside={windowPick}
-        />
-        <Panel className="bots-mm__panel">
-          {r.error && !r.data ? (
-            <EmptyState compact tone="error" icon="warning" title="Map unavailable" description={`No estimates for ${win} (${r.error}).`} actions={<Button onClick={r.refresh}>Retry</Button>} />
-          ) : !r.data ? (
-            <Skeleton className="bots-mm__skel" />
-          ) : (
-            <>
-              <Coverage window={win} heldH={heldH} />
-              {mapMarkets.length || absent.length ? <MarketMap markets={mapMarkets} absent={absent} scoreOf={scoreOf} feeBps={feeBps} window={win} onOpen={openRow} /> : <EmptyState compact icon="search" title="No market traded" description="Nothing was recorded in this window." />}
-            </>
-          )}
-        </Panel>
-      </Shell>
+          <Shell className="bots-mapcard">
+            <ShellHeader
+              icon="grid"
+              title="Market map"
+              subtitle={`Every market in the window; the score is ${pick === 'best' ? 'its best bot' : pickName}'s cost per $1M`}
+              aside={windowPick}
+            />
+            <Panel className="bots-mm__panel">
+              {r.error && !r.data ? (
+                <EmptyState compact tone="error" icon="warning" title="Map unavailable" description={`No estimates for ${win} (${r.error}).`} actions={<Button onClick={r.refresh}>Retry</Button>} />
+              ) : !r.data ? (
+                <Skeleton className="bots-mm__skel" />
+              ) : (
+                <>
+                  <Coverage window={win} heldH={heldH} />
+                  {mapMarkets.length || absent.length ? <MarketMap markets={mapMarkets} absent={absent} scoreOf={scoreOf} feeBps={feeBps} window={win} onOpen={openRow} /> : <EmptyState compact icon="search" title="No market traded" description="Nothing was recorded in this window." />}
+                </>
+              )}
+            </Panel>
+          </Shell>
+        </>
+      )}
 
       <Shell className="bots-listcard">
         <ShellHeader
@@ -368,14 +424,21 @@ export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
                           <td className="right"><span className="bots-share bots-score"><ProgressBar value={marketScore(c, feeBps) ?? 0} max={100} size="sm" color={scoreColour(marketScore(c, feeBps))} label="Score" /><b>{marketScore(c, feeBps) ?? DASH}</b></span></td>
                           <td className={`right num bots-strong ${bpCls(c)}`}>{fmtBpUsd(c)}<small className="bots-range">{m.confidence === 'high' ? `${fmtBpUsd(m.estCostLowBps + shift)} to ${fmtBpUsd(m.estCostHighBps + shift)}` : <span title={CONF_HINT}>{CONF_WORDS[m.confidence]}</span>}</small></td>
                           <td><span className="bots-xbotcell"><StrategyTile strategy={rc.strategy} size={22} /><span><b>{rc.name}</b>{pick === 'best' && row && row.n > 1 && <small>best of {row.n}</small>}</span></span></td>
-                          <td className="right"><span className="bots-share"><ProgressBar value={m.takers.t1002} max={1} size="sm" color={TAKER_COLORS.patient} label="Uninformed flow share" /><b>{Math.round(m.takers.t1002 * 100)}%</b></span></td>
+                          <td className="right">
+                            <span className="bots-share"><ProgressBar value={m.takers.t1002} max={1} size="sm" color={TAKER_COLORS.patient} label="Uninformed flow share" /><b>{Math.round(m.takers.t1002 * 100)}%</b></span>
+                            <span className="bots-xflowbar" aria-hidden="true">
+                              <span style={{ width: `${Math.round(m.takers.t1002 * 100)}%`, background: TAKER_COLORS.patient }} />
+                              <span style={{ width: `${Math.max(0, Math.round(m.takers.other * 100))}%`, background: 'rgb(var(--ink) / 0.16)' }} />
+                              <span style={{ width: `${Math.round(m.takers.t23342 * 100)}%`, background: TAKER_COLORS.fast }} />
+                            </span>
+                          </td>
                           <td className="right xc-b"><span className="bots-share"><ProgressBar value={m.takers.t23342} max={1} size="sm" color={TAKER_COLORS.fast} label="Informed flow share" /><b>{Math.round(m.takers.t23342 * 100)}%</b></span></td>
                           <td className="right num dim xc-a">{m.spreadBps < 0.05 ? '<0.1' : m.spreadBps.toFixed(1)} bp</td>
                           <td className="right num dim xc-a">{Math.round(m.volBpsH)} bp/h</td>
                           <td className="right num xc-b">{fmtUsd(m.volumeUsdH, 0)}</td>
                           <td className="right"><Button variant="secondary" icon="gear" className="bots-xcfg" aria-label={`Configure a bot on ${m.base}`} onClick={(e) => { e.stopPropagation(); configure(m.symbol, row?.id ?? null); }}><span>Configure</span></Button></td>
                         </tr>
-                        {isOpen && (
+                        {!phone && isOpen && (
                           <tr className="bots-xdetail">
                             <td colSpan={11}><Detail m={m} feeBps={feeBps} runs={runs} feeAdj={feeAdj} /></td>
                           </tr>
@@ -392,6 +455,51 @@ export function BotsExplore({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
           {`Every trade on SoDEX names both accounts. For each market we take the makers our size (under a tenth of the market's maker volume, filling like a bot), measure what each fill kept 30 seconds later, and add the fees. Uninformed flow costs makers little; informed flow costs about 1 bp a fill, so a market's cost follows who takes there.`} {`On BTC this read within about 0.15 bp of our live runs. That reading is the oracle maker's; every other bot adds what our live runs and backtests measured against it, and each safeguard is read on the market's own fills (the market gate over calm minutes only, the flow gate while uninformed flow traded enough, quiet hours without their hours).`} {`Your own bots' results are blended in by volume: the more they trade, the more the estimate is theirs. Fees: SoDEX's maker fee and ValueDesk's ${(ctx.feeTenths / 10).toFixed(1)} bp. 1 bp is $100 per $1M.`}
         </p></details>
       </Shell>
+      {phone && (
+        <>
+          <Modal
+            open={!!openMarket}
+            title={openMarket ? `${openMarket.base}-USD · Opportunity & 24h` : 'Opportunity'}
+            onClose={() => setOpen(null)}
+            size="lg"
+            sheet
+          >
+            {openMarket && <Detail m={openMarket} feeBps={feeBps} runs={runs} feeAdj={feeAdj} />}
+          </Modal>
+          <Modal open={pulseSheet} title="Market conditions" onClose={() => setPulseSheet(false)} size="lg" sheet>
+            <MarketConditions />
+          </Modal>
+          <Modal open={mapSheet} title="Market map" onClose={() => setMapSheet(false)} size="lg" sheet>
+            <div className="bots-mapsheet">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <span className="dim" style={{ fontSize: 12 }}>Score: {pick === 'best' ? 'best bot' : pickName}</span>
+                {windowPick}
+              </div>
+              {r.error && !r.data ? (
+                <EmptyState compact tone="error" icon="warning" title="Map unavailable" description={`No estimates for ${win} (${r.error}).`} actions={<Button onClick={r.refresh}>Retry</Button>} />
+              ) : !r.data ? (
+                <Skeleton className="bots-mm__skel" />
+              ) : (
+                <>
+                  <Coverage window={win} heldH={heldH} />
+                  {mapMarkets.length || absent.length ? (
+                    <MarketMap
+                      markets={mapMarkets}
+                      absent={absent}
+                      scoreOf={scoreOf}
+                      feeBps={feeBps}
+                      window={win}
+                      onOpen={(sym) => { setMapSheet(false); setOpen(sym); }}
+                    />
+                  ) : (
+                    <EmptyState compact icon="search" title="No market traded" description="Nothing was recorded in this window." />
+                  )}
+                </>
+              )}
+            </div>
+          </Modal>
+        </>
+      )}
     </>
   );
 }

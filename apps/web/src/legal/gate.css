@@ -213,14 +213,14 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
     border-width: 1px 0 0;
     border-radius: var(--radius-md) var(--radius-md) 0 0;
-    animation-name: ptabs-sheet-in;
+    animation-name: vs-sheet-in;
   }
   .lg-sheet .lg-act {
     position: sticky;
     bottom: 0;
     z-index: 1;
-    margin: 0 -22px;
-    padding: var(--sp-3) 22px;
+    margin: 0 calc(-1 * var(--sp-6));
+    padding: var(--sp-3) var(--sp-6);
     border-top: 1px solid rgb(var(--ink) / 0.06);
     /* The sheet's own glass, frosting what scrolls under it: with nothing under it, it reads as the sheet. */
     -webkit-backdrop-filter: blur(18px) saturate(140%);

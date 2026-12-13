@@ -29,7 +29,7 @@
    The acknowledgement checkbox in the footer is the other half of that - see
    `requireAck` in Modal.tsx. */
 .review-hazard {
-  border-left: 3px solid var(--neg);
+  border: 1px solid color-mix(in srgb, var(--neg) 38%, var(--line));
   background: var(--ask-bg);
   padding: var(--sp-2);
   border-radius: var(--radius-sm);

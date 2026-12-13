@@ -581,7 +581,10 @@ button.navicon { position: relative; min-height: 0; }
   border-radius: 10px;
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
-.navnotes__row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
+.navnotes__row.is-new {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
 .navnotes__mark {
   width: 28px;
   height: 28px;
@@ -655,7 +658,6 @@ button.navicon { position: relative; min-height: 0; }
   max-width: var(--content-max); margin: 0 auto; padding: var(--sp-1) var(--sp-3);
   display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
   min-height: 30px;
-  border-left: 3px solid var(--accent);
 }
 /* ONE component renders this now: MaintenanceBanner, and only when the venue is
    actually degraded. The onboarding strip that used to share it - a permanent
@@ -664,8 +666,14 @@ button.navicon { position: relative; min-height: 0; }
    stops you. Both severity modifiers stay because the banner still renders
    `banner ${kind}` and a future info-level notice must not fall back to the
    warning colour. */
-.banner.info .banner-inner { border-left-color: var(--accent); }
-.banner.warn .banner-inner { border-left-color: var(--warn); }
+.banner.info {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
+  border-bottom-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+}
+.banner.warn {
+  background: color-mix(in srgb, var(--warn) 9%, var(--bg-panel));
+  border-bottom-color: color-mix(in srgb, var(--warn) 28%, var(--line));
+}
 .banner-text { flex: 1 1 260px; color: var(--text); font-size: var(--fs-xs); }
 /* The status line (status/SiteNoticeBanner.tsx): the whole line is the link to /status. */
 a.banner-hit { color: inherit; text-decoration: none; cursor: pointer; transition: background 120ms; }
@@ -1703,6 +1711,7 @@ table { border-collapse: collapse; width: 100%; }
   .modal-scrim.is-sheet-scrim { align-items: flex-end; padding: 0; }
   .modal.is-sheet {
     position: relative;
+    background: var(--bg-panel);
     max-width: none;
     max-height: calc(100dvh - var(--sp-6) - env(safe-area-inset-top, 0px));
     border-width: 1px 0 0;
@@ -2098,17 +2107,27 @@ table { border-collapse: collapse; width: 100%; }
 details > summary { cursor: pointer; }
 textarea { font-family: ui-monospace, Consolas, monospace; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-elevated); color: var(--text); }
 img { max-width: 100%; height: auto; }
+html[data-theme='light'] img.fx-brand[src*='sodex' i] {
+  background: #141414; border-radius: 50%; padding: 2px; box-sizing: border-box;
+}
 .pos { color: var(--pos); }
 .neg { color: var(--neg); }
 .ok { color: var(--pos); }
 .warn { color: var(--warn); }
 .muted { color: var(--muted); }
 .small { font-size: var(--fs-xs); }
-.status { margin: var(--sp-2) 0 0; padding: 0 0 0 var(--sp-2); border-left: 2px solid var(--line); font-size: var(--fs-xs); }
-.status.ok { border-color: var(--pos); color: var(--pos); }
-.status.err { border-color: var(--neg); color: var(--neg); }
-.status.info { border-color: var(--accent); color: var(--accent); }
-.status.warn { border-color: var(--warn); color: var(--warn); }
+.status {
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  font-size: var(--fs-xs);
+}
+.status.ok { border-color: color-mix(in srgb, var(--pos) 35%, var(--line)); background: color-mix(in srgb, var(--pos) 8%, transparent); color: var(--pos); }
+.status.err { border-color: color-mix(in srgb, var(--neg) 35%, var(--line)); background: color-mix(in srgb, var(--neg) 8%, transparent); color: var(--neg); }
+.status.info { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent); }
+.status.warn { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, transparent); color: var(--warn); }
 .balancecols > div { flex: 1; min-width: 220px; }
 code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: var(--fs-xs); word-break: break-all; color: var(--text); }
 kbd { border: 1px solid var(--line); border-bottom-width: 2px; padding: 0 3px; font-family: inherit; font-size: var(--fs-micro); border-radius: 3px; background: var(--bg-elevated); }
@@ -2561,11 +2580,40 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; padding: 0 3px; f
 
   .tickerbar { width: 100%; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
 
+  .navbar .navaddr__btn .settings__dot { top: 7px; right: 7px; }
+
+  .modal.symbolsearch {
+    width: calc(100vw - 16px);
+    max-width: none;
+    height: calc(100dvh - 24px - env(safe-area-inset-top, 0px));
+    max-height: none;
+  }
+  .symbolsearch .tabbar { overflow-x: auto; scrollbar-width: none; gap: var(--sp-2); }
+  .symbolsearch .tabbar::-webkit-scrollbar { display: none; }
+  .symbolsearch-board.split { flex-direction: column; height: auto; overflow-y: auto; }
+  .symbolsearch-board.split .board-list { flex: none; height: auto; overflow: visible; }
+  .symbolsearch-board.split .board-featured {
+    flex: none; height: auto; overflow: visible;
+    border-left: 0; border-top: 1px solid var(--line);
+    padding-left: 0; padding-top: var(--sp-3);
+  }
+  .symbolsearch-footer { flex-wrap: wrap; gap: var(--sp-2); }
+
+  /* 16px floor prevents iOS Safari auto-zoom on focus across inputs and selects. */
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea),
+  .tf-input,
+  .tf-num input,
+  .tf-search input,
+  .oe-input,
+  .lbp-search input,
+  .cpy-search input,
+  .mk-search input,
+  .sx-search .tf-search input { font-size: 16px; }
+
   /* Touch targets need real height - density is a desktop trade-off. The
-     checkbox is excluded: it is a 14px box beside its own label, the LABEL is
-     the touch target, and a 34px minimum would blow the box up to two and a
-     half times its measured size. */
-  button, input:not([type="checkbox"]), select { min-height: 34px; }
+     checkbox and intentionally compact toggle/segmented controls keep their
+     own geometry. */
+  :where(button, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select):where(:not(.tf-switch, [role="switch"], .tf-seg__opt, .tf-search__x, .tf-num input, .oe-inputrow input, .oe-pctbtn, .cpy-toggle button, .cpy-seg button, .nav-seg button, .sv-reflink, .bots-link, .bots-r10, .bots-lat__scope, .bots-th, .bots-sort, .st-link, .st-refresh, .cp-close, .cp-iconbtn, .cp-headbtn, .cp-star, .lg-ask__x, .bots-tgate__w button, .bots-mm__zoom button, .bots-chip, .bots-tile__ctl button, .pfa__info, .bots-hp__h)) { min-height: 34px; }
   .datatable td, .booktable td { padding: 6px; }
 }
 
@@ -3135,7 +3183,6 @@ input[inputmode="decimal"], input[inputmode="numeric"],
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
   border: 1px solid var(--line);
-  border-left-width: 3px;
   border-radius: var(--radius-sm);
   background: var(--glass-bg);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -3147,13 +3194,6 @@ input[inputmode="decimal"], input[inputmode="numeric"],
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .toast { background: var(--bg-elevated); }
 }
-
-/* Severity is carried by the left edge, not by the text colour: a whole
-   sentence in red is harder to read than the same sentence beside a red rule. */
-.toast--error { border-left-color: var(--neg); }
-.toast--warn { border-left-color: var(--warn); }
-.toast--ok { border-left-color: var(--pos); }
-.toast--info { border-left-color: var(--accent); }
 
 .toast__body { flex: 1 1 auto; min-width: 0; }
 .toast__msg {

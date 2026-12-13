@@ -12,7 +12,8 @@
  * venue in this browser when it scrolls into view (TraderCard.tsx).
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
-import { useAsync, useStored } from '../../hooks';
+import { useAsync, useMediaQuery, useStored } from '../../hooks';
+import { Modal } from '../Modal';
 import { DASH, fmtUsd, shortAddr } from '../../format';
 import { LoadFailed, useLoadFailedToast } from '../LoadFailed';
 import { FxSelect } from '../funds/ui';
@@ -105,6 +106,20 @@ export function Discover({ onOpen, onCopy, copying, onAddress, onScan }: Discove
     [kind, scored, scoredCounter, mixed, prefs.category, prefs.filters, prefs.sort, w, q, pasted, prefs.venues.join(',')],
   );
   const nFilters = filtersActive(prefs.filters);
+  const phone = useMediaQuery('(max-width: 760px)');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const mobileFilterCount =
+    nFilters
+    + (prefs.venues.length < GRID_VENUES.length ? 1 : 0)
+    + (prefs.sort !== 'score' ? 1 : 0)
+    + (prefs.window !== GRID_DEFAULT_WINDOW ? 1 : 0);
+  const toggleVenue = (v: Venue) => {
+    const has = prefs.venues.includes(v);
+    if (has && prefs.venues.length <= 1) return;
+    const next = has ? prefs.venues.filter((x) => x !== v) : GRID_VENUES.filter((x) => prefs.venues.includes(x) || x === v);
+    patch({ venues: next });
+    setShown(PAGE);
+  };
   // What the grid waits on: the board(s) its kind reads.
   const sources = kind === 'counter' ? [worst] : kind === 'copy' ? [boards] : [boards, worst];
   const loading = sources.some((x) => x.loading && !x.data);
@@ -119,10 +134,10 @@ export function Discover({ onOpen, onCopy, copying, onAddress, onScan }: Discove
           <p className="cpy-hero__sub">Or trade against the worst. Every trade lands in your own SoDEX account, within your limits.</p>
         </div>
         {/* The hero's art: a whale in dots (owner, 2026-10-25), where the card deck was. */}
-        <DotWhale />
+        {!phone && <DotWhale />}
       </section>
 
-      {/* The toolbar, as Hyperdash's: the categories and the view on one row, the filters on the next. */}
+      {/* The toolbar, as Hyperdash's: on a phone, category tabs + single bar with Filters bottom sheet. */}
       <div className="cpy-toolbar">
         <div className="cpy-toolbar__row">
           <nav className="cpy-cats" aria-label="Trader categories">
@@ -138,108 +153,269 @@ export function Discover({ onOpen, onCopy, copying, onAddress, onScan }: Discove
               </button>
             ))}
           </nav>
-          <div className="cpy-toolbar__end">
-            <span className="cpy-count" title={kind === 'mixed' ? 'One score for both, 0 to 100: how well copying, or countering, would have worked.' : undefined}>
-              {kind === 'mixed' && !loading && grid.length > 0 && (
-                <span className="cpy-legend" aria-label="Green cards are traders to copy, red ones traders to counter">
-                  <span className="cpy-legend__copy">copy</span>
-                  <span className="cpy-legend__counter">counter</span>
-                </span>
-              )}
-              {loading ? 'Loading…' : `${grid.length} traders`}
-            </span>
-            <FxSelect
-              label="Sort traders"
-              value={prefs.sort}
-              options={SORTS[kind].map((o) => ({ value: o.id, label: o.label }))}
-              onChange={(v) => patch({ sort: v as SortKey })}
-              searchable={false}
-              triggerClassName="cpy-select"
-              listMinWidth={290}
-              listAlign="end"
-              trigger={(o) => (
-                <>
-                  <span className="cpy-select__v">{o?.label}</span>
-                  <SortIcon />
-                </>
-              )}
-            />
-            <Toggle label="Show" value={prefs.unit} options={[{ id: 'usd', label: '$', title: 'PnL in dollars' }, { id: 'pct', label: '%', title: 'Return in percent' }]} onChange={(v) => patch({ unit: v })} />
-            <Toggle
-              label="Layout"
-              value={prefs.view}
-              options={[{ id: 'grid', label: <GridIcon />, title: 'Cards' }, { id: 'list', label: <ListIcon />, title: 'List' }]}
-              onChange={(v) => patch({ view: v })}
-            />
-          </div>
+          {!phone && (
+            <div className="cpy-toolbar__end">
+              <span className="cpy-count" title={kind === 'mixed' ? 'One score for both, 0 to 100: how well copying, or countering, would have worked.' : undefined}>
+                {kind === 'mixed' && !loading && grid.length > 0 && (
+                  <span className="cpy-legend" aria-label="Green cards are traders to copy, red ones traders to counter">
+                    <span className="cpy-legend__copy">copy</span>
+                    <span className="cpy-legend__counter">counter</span>
+                  </span>
+                )}
+                {loading ? 'Loading…' : `${grid.length} traders`}
+              </span>
+              <FxSelect
+                label="Sort traders"
+                value={prefs.sort}
+                options={SORTS[kind].map((o) => ({ value: o.id, label: o.label }))}
+                onChange={(v) => patch({ sort: v as SortKey })}
+                searchable={false}
+                triggerClassName="cpy-select"
+                listMinWidth={290}
+                listAlign="end"
+                trigger={(o) => (
+                  <>
+                    <span className="cpy-select__v">{o?.label}</span>
+                    <SortIcon />
+                  </>
+                )}
+              />
+              <Toggle label="Show" value={prefs.unit} options={[{ id: 'usd', label: '$', title: 'PnL in dollars' }, { id: 'pct', label: '%', title: 'Return in percent' }]} onChange={(v) => patch({ unit: v })} />
+              <Toggle
+                label="Layout"
+                value={prefs.view}
+                options={[{ id: 'grid', label: <GridIcon />, title: 'Cards' }, { id: 'list', label: <ListIcon />, title: 'List' }]}
+                onChange={(v) => patch({ view: v })}
+              />
+            </div>
+          )}
         </div>
 
-        <div className="cpy-toolbar__row">
-          <div className="cpy-toolbar__filters">
-            <PlatformSelect
-              options={GRID_VENUES}
-              value={prefs.venues}
-              onChange={(next) => { patch({ venues: next }); setShown(PAGE); }}
-              tag={(v) => (isCopyable(v) ? null : { text: 'View only', title: `${VENUE_LABEL[v]} traders are shown to look at: copying them is not supported yet` })}
-            />
-            <Pick
-              icon={<WalletIcon />}
-              label="Account value"
-              value={prefs.filters.minEquity}
-              options={EQUITY_STEPS.map((v) => ({ v, label: v === 0 ? 'Any' : `≥ ${fmtUsd(v, 0).replace(',000,000', 'M').replace(',000', 'k')}` }))}
-              onChange={(v) => patch({ filters: { ...prefs.filters, minEquity: v } })}
-            />
-            <Pick
-              icon={<PnlIcon />}
-              label="PnL"
-              value={prefs.filters.sideOnly ? 1 : 0}
-              options={[{ v: 0, label: 'Any' }, kind === 'copy' ? { v: 1, label: 'Profitable only' } : kind === 'counter' ? { v: 1, label: 'Losing only' } : { v: 1, label: 'Winners to copy, losers to counter', short: 'Winners / losers' }]}
-              onChange={(v) => patch({ filters: { ...prefs.filters, sideOnly: v === 1 } })}
-            />
-            <Pick
-              icon={<TargetIcon />}
-              label="Win rate"
-              value={(WIN_RATE_STEPS as readonly number[]).includes(prefs.filters.winRate) ? prefs.filters.winRate : 0}
-              options={WIN_RATE_STEPS.map((v) => ({ v, label: winRateLabel(kind, v), short: winRateLabel(kind, v, true) }))}
-              onChange={(v) => patch({ filters: { ...prefs.filters, winRate: v } })}
-            />
-            <Pick
-              icon={<GaugeIcon />}
-              label={kind === 'copy' ? 'Copy score' : kind === 'counter' ? 'Counter score' : 'Score'}
-              value={prefs.filters.minScore}
-              options={SCORE_STEPS.map((v) => ({ v, label: v === 0 ? 'Any' : `≥ ${v}` }))}
-              onChange={(v) => patch({ filters: { ...prefs.filters, minScore: v } })}
-            />
-            <Toggle
-              label="Window"
-              value={w}
-              options={GRID_WINDOWS.map((g) => ({ id: g.id, label: g.label }))}
-              onChange={(v) => patch({ window: v })}
-            />
-            {nFilters > 0 && (
-              <button type="button" className="cpy-clear" onClick={() => patch({ filters: NO_FILTERS })}>Clear {nFilters}</button>
-            )}
-          </div>
-          <div className="cpy-search">
-            <SearchGlyph />
-            <input
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && pasted) onAddress(pasted, 'hyperliquid'); }}
-              placeholder="Search an address"
-              aria-label="Search traders by address"
-              spellCheck={false}
-            />
-            {pasted && (
-              <span className="cpy-search__open">
-                {COPY_VENUES.map((v) => (
-                  <button key={v} type="button" className="cpy-chip" onClick={() => onAddress(pasted, v)}>Open on {VENUE_LABEL[v]}</button>
-                ))}
+        {phone ? (
+          <>
+            <div className="cpy-mbar">
+              <div className="cpy-search">
+                <SearchGlyph />
+                <input
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && pasted) onAddress(pasted, 'hyperliquid'); }}
+                  placeholder="Search or paste 0x…"
+                  aria-label="Search traders by address"
+                  spellCheck={false}
+                />
+                {pasted && (
+                  <span className="cpy-search__open">
+                    {COPY_VENUES.map((v) => (
+                      <button key={v} type="button" className="cpy-chip" onClick={() => onAddress(pasted, v)}>Open on {VENUE_LABEL[v]}</button>
+                    ))}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`cpy-mfilter-btn${mobileFilterCount > 0 ? ' is-active' : ''}`}
+                aria-haspopup="dialog"
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen(true)}
+              >
+                <span>Filters</span>
+                {mobileFilterCount > 0 && <span className="cpy-mfilter-n">{mobileFilterCount}</span>}
+              </button>
+            </div>
+            <div className="cpy-mmeta">
+              <span className="cpy-count">
+                {kind === 'mixed' && !loading && grid.length > 0 && (
+                  <span className="cpy-legend" aria-label="Green cards are traders to copy, red ones traders to counter">
+                    <span className="cpy-legend__copy">copy</span>
+                    <span className="cpy-legend__counter">counter</span>
+                  </span>
+                )}
+                {loading ? 'Loading…' : `${grid.length} traders · ${GRID_WINDOWS.find((g) => g.id === w)?.label ?? w}`}
               </span>
-            )}
+              {mobileFilterCount > 0 && (
+                <button
+                  type="button"
+                  className="cpy-clear"
+                  onClick={() => patch({ filters: NO_FILTERS, venues: [...GRID_VENUES], sort: 'score', window: GRID_DEFAULT_WINDOW })}
+                >
+                  Reset ({mobileFilterCount})
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="cpy-toolbar__row">
+            <div className="cpy-toolbar__filters">
+              <PlatformSelect
+                options={GRID_VENUES}
+                value={prefs.venues}
+                onChange={(next) => { patch({ venues: next }); setShown(PAGE); }}
+                tag={(v) => (isCopyable(v) ? null : { text: 'View only', title: `${VENUE_LABEL[v]} traders are shown to look at: copying them is not supported yet` })}
+              />
+              <Pick
+                icon={<WalletIcon />}
+                label="Account value"
+                value={prefs.filters.minEquity}
+                options={EQUITY_STEPS.map((v) => ({ v, label: v === 0 ? 'Any' : `≥ ${fmtUsd(v, 0).replace(',000,000', 'M').replace(',000', 'k')}` }))}
+                onChange={(v) => patch({ filters: { ...prefs.filters, minEquity: v } })}
+              />
+              <Pick
+                icon={<PnlIcon />}
+                label="PnL"
+                value={prefs.filters.sideOnly ? 1 : 0}
+                options={[{ v: 0, label: 'Any' }, kind === 'copy' ? { v: 1, label: 'Profitable only' } : kind === 'counter' ? { v: 1, label: 'Losing only' } : { v: 1, label: 'Winners to copy, losers to counter', short: 'Winners / losers' }]}
+                onChange={(v) => patch({ filters: { ...prefs.filters, sideOnly: v === 1 } })}
+              />
+              <Pick
+                icon={<TargetIcon />}
+                label="Win rate"
+                value={(WIN_RATE_STEPS as readonly number[]).includes(prefs.filters.winRate) ? prefs.filters.winRate : 0}
+                options={WIN_RATE_STEPS.map((v) => ({ v, label: winRateLabel(kind, v), short: winRateLabel(kind, v, true) }))}
+                onChange={(v) => patch({ filters: { ...prefs.filters, winRate: v } })}
+              />
+              <Pick
+                icon={<GaugeIcon />}
+                label={kind === 'copy' ? 'Copy score' : kind === 'counter' ? 'Counter score' : 'Score'}
+                value={prefs.filters.minScore}
+                options={SCORE_STEPS.map((v) => ({ v, label: v === 0 ? 'Any' : `≥ ${v}` }))}
+                onChange={(v) => patch({ filters: { ...prefs.filters, minScore: v } })}
+              />
+              <Toggle
+                label="Window"
+                value={w}
+                options={GRID_WINDOWS.map((g) => ({ id: g.id, label: g.label }))}
+                onChange={(v) => patch({ window: v })}
+              />
+              {nFilters > 0 && (
+                <button type="button" className="cpy-clear" onClick={() => patch({ filters: NO_FILTERS })}>Clear {nFilters}</button>
+              )}
+            </div>
+            <div className="cpy-search">
+              <SearchGlyph />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && pasted) onAddress(pasted, 'hyperliquid'); }}
+                placeholder="Search an address"
+                aria-label="Search traders by address"
+                spellCheck={false}
+              />
+              {pasted && (
+                <span className="cpy-search__open">
+                  {COPY_VENUES.map((v) => (
+                    <button key={v} type="button" className="cpy-chip" onClick={() => onAddress(pasted, v)}>Open on {VENUE_LABEL[v]}</button>
+                  ))}
+                </span>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
+
+      {phone && (
+        <Modal
+          open={filtersOpen}
+          title="Filter & sort traders"
+          onClose={() => setFiltersOpen(false)}
+          size="md"
+          sheet
+          footer={(
+            <div className="cpy-msheet__foot">
+              <button
+                type="button"
+                className="fx-cta fx-cta--ghost"
+                onClick={() => patch({ filters: NO_FILTERS, venues: [...GRID_VENUES], sort: 'score', window: GRID_DEFAULT_WINDOW, unit: 'usd', view: 'grid' })}
+              >
+                Reset
+              </button>
+              <button type="button" className="fx-cta" onClick={() => setFiltersOpen(false)}>Done</button>
+            </div>
+          )}
+        >
+          <div className="cpy-msheet">
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">Sort</span>
+              <div className="cpy-msheet__chips">
+                {SORTS[kind].map((o) => (
+                  <button key={o.id} type="button" className={`cpy-mchip${prefs.sort === o.id ? ' is-on' : ''}`} onClick={() => patch({ sort: o.id })}>
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="cpy-msheet__row2">
+              <div className="cpy-msheet__sec">
+                <span className="cpy-msheet__k">Window</span>
+                <Toggle label="Window" value={w} options={GRID_WINDOWS.map((g) => ({ id: g.id, label: g.label }))} onChange={(v) => patch({ window: v })} />
+              </div>
+              <div className="cpy-msheet__sec">
+                <span className="cpy-msheet__k">Show &amp; Layout</span>
+                <div className="cpy-msheet__inline">
+                  <Toggle label="Show" value={prefs.unit} options={[{ id: 'usd', label: '$' }, { id: 'pct', label: '%' }]} onChange={(v) => patch({ unit: v })} />
+                  <Toggle label="Layout" value={prefs.view} options={[{ id: 'grid', label: 'Cards' }, { id: 'list', label: 'List' }]} onChange={(v) => patch({ view: v })} />
+                </div>
+              </div>
+            </div>
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">Platforms</span>
+              <div className="cpy-msheet__chips">
+                {GRID_VENUES.map((v) => {
+                  const on = prefs.venues.includes(v);
+                  return (
+                    <button key={v} type="button" className={`cpy-mchip${on ? ' is-on' : ''}`} aria-pressed={on} onClick={() => toggleVenue(v)}>
+                      {VENUE_LABEL[v]}{!isCopyable(v) && <small> · View</small>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">Account value</span>
+              <div className="cpy-msheet__chips">
+                {EQUITY_STEPS.map((v) => (
+                  <button key={v} type="button" className={`cpy-mchip${prefs.filters.minEquity === v ? ' is-on' : ''}`} onClick={() => patch({ filters: { ...prefs.filters, minEquity: v } })}>
+                    {v === 0 ? 'Any' : `≥ ${fmtUsd(v, 0).replace(',000,000', 'M').replace(',000', 'k')}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">PnL</span>
+              <div className="cpy-msheet__chips">
+                {([
+                  [false, 'Any'],
+                  [true, kind === 'copy' ? 'Profitable only' : kind === 'counter' ? 'Losing only' : 'Winners / losers'],
+                ] as const).map(([val, lbl]) => (
+                  <button key={String(val)} type="button" className={`cpy-mchip${prefs.filters.sideOnly === val ? ' is-on' : ''}`} onClick={() => patch({ filters: { ...prefs.filters, sideOnly: val } })}>
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">Win rate</span>
+              <div className="cpy-msheet__chips">
+                {WIN_RATE_STEPS.map((v) => (
+                  <button key={v} type="button" className={`cpy-mchip${prefs.filters.winRate === v ? ' is-on' : ''}`} onClick={() => patch({ filters: { ...prefs.filters, winRate: v } })}>
+                    {winRateLabel(kind, v, true)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="cpy-msheet__sec">
+              <span className="cpy-msheet__k">{kind === 'copy' ? 'Copy score' : kind === 'counter' ? 'Counter score' : 'Score'}</span>
+              <div className="cpy-msheet__chips">
+                {SCORE_STEPS.map((v) => (
+                  <button key={v} type="button" className={`cpy-mchip${prefs.filters.minScore === v ? ' is-on' : ''}`} onClick={() => patch({ filters: { ...prefs.filters, minScore: v } })}>
+                    {v === 0 ? 'Any' : `≥ ${v}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {kind === 'counter' && (
         <p className="cpy-counter-note">
@@ -422,7 +598,7 @@ function ListRow({ s, w, onOpen, onCopy, copying }: {
       <td><ScoreMeter s={score} /></td>
       <td className={`num ${pnl === null ? '' : pnl >= 0 ? 'pos' : 'neg'}`}>{fmtSignedUsd(pnl, 0)}</td>
       <td className={`num ${score.roi === null ? '' : score.roi >= 0 ? 'pos' : 'neg'}`}>{fmtSignedPct(score.roi, 1)}</td>
-      <td className="num">{row.accountValue == null ? DASH : fmtUsd(row.accountValue, 0)}</td>
+      <td className="num" data-k="Eq">{row.accountValue == null ? DASH : fmtUsd(row.accountValue, 0)}</td>
       <td className="cpy-list__curve"><span className="cpy-card__chart"><Spark values={peek?.spark ?? null} loading={loading} className="cpy-list__spark" /><AgeHint age={age} /></span></td>
       <td className="num"><WinRate value={row.winRate} closes={row.winRateCloses} /></td>
       <td><CoinRow assets={row.assets} /></td>

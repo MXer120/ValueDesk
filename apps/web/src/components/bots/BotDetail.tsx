@@ -13,8 +13,11 @@
 import { shareCard, useShareBuildersPrefetch } from '../share/host';
 import { HedgeLegs, HedgeSettings } from './HedgeDetail';
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FINAL_STATUSES, regionPolicy, type AlgoEvent, type AlgoView } from '@copy-engine';
 import { DASH, fmtDateTime, fmtQty, fmtUsd } from '../../format';
+import { useMediaQuery } from '../../hooks';
+import { Modal } from '../Modal';
 import { fmtPriceAuto } from '../palette/model';
 import { useBotLeverage } from '../../bots/leverage';
 import { useTwins } from '../../bots/useEngines';
@@ -32,6 +35,7 @@ import { STRATEGY_INFO, botFeeWords, draftOfSpec, leverageCap, gridRange, specCh
 import { BotAvatar, BotIcon } from './BotIcon';
 import { botSeries } from './BotSheet';
 import { BotSettings, NameField } from './BotSettings';
+import { HoursGate } from './HoursGate';
 import { StopMenu } from './StopMenu';
 import { Watchdog } from './Watchdog';
 import { Term } from './Term';
@@ -227,19 +231,21 @@ function Orders({ v }: { v: AlgoView }) {
   const b = v.bot;
   if (!b || !b.orders.length) return <EmptyState compact icon="list" title={FINAL_STATUSES.has(v.algo.status) ? 'Ended' : b?.closing ? 'Closing its position' : 'Nothing resting now'} />;
   return (
-    <table className="bots-table">
-      <thead><tr><th>Side</th><th className="right">Price</th><th className="right">Size</th><th className="right">Value</th></tr></thead>
-      <tbody>
-        {[...b.orders].sort((x, y) => y.price - x.price).slice(0, 20).map((o) => (
-          <tr key={`${o.tag}-${o.price}`}>
-            <td><StatusPill size="sm" tone={o.side === 'buy' ? 'positive' : 'negative'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</StatusPill></td>
-            <td className="right num">${fmtPriceAuto(o.price)}</td>
-            <td className="right num">{fmtQty(o.quantity)}</td>
-            <td className="right num">{fmtUsd(o.price * o.quantity, 2)}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="bots-tablewrap">
+      <table className="bots-table bots-orders">
+        <thead><tr><th>Side</th><th className="right">Price</th><th className="right">Size</th><th className="right">Value</th></tr></thead>
+        <tbody>
+          {[...b.orders].sort((x, y) => y.price - x.price).slice(0, 20).map((o) => (
+            <tr key={`${o.tag}-${o.price}`}>
+              <td><StatusPill size="sm" tone={o.side === 'buy' ? 'positive' : 'negative'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</StatusPill></td>
+              <td className="right num">${fmtPriceAuto(o.price)}</td>
+              <td className="right num">{fmtQty(o.quantity)}</td>
+              <td className="right num">{fmtUsd(o.price * o.quantity, 2)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -302,9 +308,75 @@ export function LimitsProgress({ v }: { v: AlgoView }) {
   );
 }
 
+function LiveQuoteLadder({ v, estCap, onQuiet }: { v: AlgoView; estCap: number | null; onQuiet?: () => void }) {
+  const b = v.bot;
+  const orders = b?.orders ?? [];
+  const buys = orders.filter((o) => o.side === 'buy').sort((x, y) => y.price - x.price);
+  const sells = orders.filter((o) => o.side === 'sell').sort((x, y) => x.price - y.price);
+  const bid = buys[0] ?? null;
+  const ask = sells[0] ?? null;
+  const mark = b?.mark ?? null;
+  const hold = Math.abs(b?.inventoryUsd ?? 0);
+  const pct = estCap && estCap > 0 ? Math.min(100, Math.round((hold / estCap) * 100)) : 0;
+  const s = v.algo.spec as AlgoView['algo']['spec'] & { quiet?: unknown[]; maxLossUsd?: number | null; stillBps?: number };
+  const bidBp = bid && mark && mark > 0 ? (((mark - bid.price) / mark) * 10_000).toFixed(1) : null;
+  const askBp = ask && mark && mark > 0 ? (((ask.price - mark) / mark) * 10_000).toFixed(1) : null;
+  return (
+    <Shell className="bots-ladder">
+      <ShellHeader
+        icon="layers"
+        title="Live quote ladder"
+        subtitle={orders.length ? `${orders.length} resting order${orders.length === 1 ? '' : 's'}` : b?.closing ? 'Closing position' : 'No resting quotes'}
+      />
+      <Panel className="bots-ladder__panel">
+        <div className="bots-ladder__grid num">
+          <div className="bots-ladder__col is-bid">
+            <span className="bots-ladder__k">BID · b1</span>
+            <b className="pos">{bid ? `$${fmtPriceAuto(bid.price)}` : DASH}</b>
+            <small>{bid ? `${fmtQty(bid.quantity)}${bidBp !== null ? ` · +${bidBp} bp` : ''}` : 'Resting'}</small>
+          </div>
+          <div className="bots-ladder__mid">
+            <span className="bots-ladder__k">FAIR MARK</span>
+            <b>{mark ? `$${fmtPriceAuto(mark)}` : DASH}</b>
+          </div>
+          <div className="bots-ladder__col is-ask">
+            <span className="bots-ladder__k">ASK · a1</span>
+            <b className="neg">{ask ? `$${fmtPriceAuto(ask.price)}` : DASH}</b>
+            <small>{ask ? `${fmtQty(ask.quantity)}${askBp !== null ? ` · +${askBp} bp` : ''}` : 'Resting'}</small>
+          </div>
+        </div>
+        {estCap !== null && (
+          <div className="bots-ladder__inv num">
+            <div className="bots-ladder__invrow">
+              <span>Inventory · {(b?.inventoryUsd ?? 0) > 0.005 ? 'Long' : (b?.inventoryUsd ?? 0) < -0.005 ? 'Short' : 'Flat'}</span>
+              <b>{fmtUsd(hold, 0)} / {fmtUsd(estCap, 0)} ({pct}%)</b>
+            </div>
+            <ProgressBar value={hold} max={estCap} size="sm" tone={pct > 80 ? 'warning' : 'neutral'} label="Inventory cap" />
+          </div>
+        )}
+        <div className="bots-ladder__pills">
+          <span className="bots-chipx">{s.leverage ? `${s.leverage}x` : 'Auto lev'}</span>
+          {(s.stillBps ?? 0) > 0 && <span className="bots-chipx">Market gate</span>}
+          {typeof s.maxLossUsd === 'number' && <span className="bots-chipx">Max loss {fmtUsd(s.maxLossUsd, 0)}</span>}
+          {onQuiet && (
+            <button type="button" className="bots-chipx is-tap" onClick={onQuiet}>
+              Quiet hours {s.quiet?.length ? `(${s.quiet.length})` : ''} ✎
+            </button>
+          )}
+        </div>
+      </Panel>
+    </Shell>
+  );
+}
+
 export function BotDetail({ ctx, view, id }: { ctx: BotsCtx; view: BotsView; id: string }) {
   const v = ctx.bots.find((x) => x.algo.id === id) ?? null;
+  const phone = useMediaQuery('(max-width: 760px)');
   const [tab, setTab] = useState<Tab>('overview');
+  const [quietOpen, setQuietOpen] = useState(false);
+  const [quietDraft, setQuietDraft] = useState<BotDraft | null>(null);
+  const [quietBusy, setQuietBusy] = useState(false);
+  const [quietErr, setQuietErr] = useState<string | null>(null);
   const log = useBotLog(id, !!v && (tab === 'trades' || tab === 'activity' || tab === 'analysis'));
   const markets = useBotMarkets('24h', !!v && v.algo.spec.kind === 'mm');
   const back = <IconButton icon="arrowLeft" label="All bots" variant="secondary" onClick={() => goBots({ page: 'overview' })} />;
@@ -340,6 +412,29 @@ export function BotDetail({ ctx, view, id }: { ctx: BotsCtx; view: BotsView; id:
   const runMarks = [{ t: runFrom, label: 'Started' }, ...(v.algo.endedAt ? [{ t: v.algo.endedAt, label: 'Stopped' }] : [])];
   // One estimate on the page: the market's, blended with this wallet's own runs (estimate.ts), as New bot shows it.
   const estBps = v.algo.spec.kind === 'mm' && markets.data ? estimate(effectiveDraft(draftOfSpec(v.algo.spec), est), est, ownRuns(ctx.bots, markets.data.markets), feeAdjOf(ctx.feeTenths, markets.data.fee.builderBps)).bp : null;
+  const canQuiet = !ended && v.algo.spec.kind === 'mm' && !b?.closing && canUpdateOn('hosted');
+  const openQuiet = () => {
+    setQuietDraft(draftOfSpec(v.algo.spec));
+    setQuietErr(null);
+    setQuietOpen(true);
+  };
+  const saveQuiet = async () => {
+    if (!quietDraft) return;
+    const beforeSpec = specOf(effectiveDraft(draftOfSpec(v.algo.spec), est), null);
+    const afterSpec = specOf(effectiveDraft({ ...quietDraft, paper: v.algo.spec.paper }, est), null);
+    const patch = inPlacePatch(beforeSpec, afterSpec, false);
+    if (!patch) { setQuietOpen(false); return; }
+    setQuietBusy(true);
+    setQuietErr(null);
+    try {
+      await ctx.update(v.algo.id, patch);
+      setQuietOpen(false);
+    } catch (e) {
+      setQuietErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setQuietBusy(false);
+    }
+  };
   return (
     <>
       <BotsHead
@@ -355,7 +450,7 @@ export function BotDetail({ ctx, view, id }: { ctx: BotsCtx; view: BotsView; id:
             <span className="bots-chipx is-plain">{statusWords(v)}</span>
           </span>
         }
-        actions={<><Controls v={v} ctx={ctx} />{!ended && <Button variant="primary" icon="gear" onClick={() => setTab('settings')}>Edit settings</Button>}</>}
+        actions={<><Controls v={v} ctx={ctx} />{!phone && !ended && <Button variant="primary" icon="gear" onClick={() => setTab('settings')}>Edit settings</Button>}</>}
       />
 
       <Shell className="bots-kpis">
@@ -380,6 +475,7 @@ export function BotDetail({ ctx, view, id }: { ctx: BotsCtx; view: BotsView; id:
       {tab === 'overview' && (
         <div className="bots-dgrid">
           <div className="bots-dgrid__main">
+            {phone && !ended && <LiveQuoteLadder v={v} estCap={cap} onQuiet={canQuiet ? openQuiet : undefined} />}
             <FleetChart bots={[v]} title="Performance" />
             <MarketConditions symbol={v.algo.spec.symbol} initialWindow={runWindow} marks={runMarks} title={`Market conditions on ${v.algo.spec.symbol.replace(/-USD$/i, '')}`} subtitle="Who took makers' quotes and how volatile it was while this bot ran" />
           </div>
@@ -437,6 +533,35 @@ export function BotDetail({ ctx, view, id }: { ctx: BotsCtx; view: BotsView; id:
             {tab === 'activity' && <BotLog {...log} />}
           </Panel>
         </Shell>
+      )}
+      {phone && (
+        <Modal
+          open={quietOpen}
+          title="Quiet hours · Tap hours to pause"
+          onClose={() => setQuietOpen(false)}
+          size="md"
+          sheet
+          footer={(
+            <>
+              <Button variant="secondary" onClick={() => setQuietOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={quietBusy} disabled={quietBusy || !quietDraft} onClick={() => void saveQuiet()}>Save quiet schedule</Button>
+            </>
+          )}
+        >
+          <div className="bots-qsheet">
+            {quietErr && <p className="bots-err" role="alert">{quietErr}</p>}
+            {quietDraft && <HoursGate d={quietDraft} set={(p) => setQuietDraft((x) => (x ? { ...x, ...p } : x))} />}
+          </div>
+        </Modal>
+      )}
+      {phone && !ended && tab !== 'settings' && createPortal(
+        <div className="bots-detaildock" role="region" aria-label="Bot quick actions">
+          <Button variant="secondary" icon="gear" className="bots-detaildock__btn" onClick={() => setTab('settings')}>Edit settings</Button>
+          {canQuiet && (
+            <Button variant="primary" icon="clock" className="bots-detaildock__btn" onClick={openQuiet}>Quiet hours ✎</Button>
+          )}
+        </div>,
+        document.body,
       )}
     </>
   );

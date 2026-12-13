@@ -72,9 +72,8 @@
   flex-direction: column;
   gap: 2px;
   padding: var(--sp-2) var(--sp-3);
-  background: var(--bg-elevated);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--line));
   border-radius: var(--radius-sm);
   font-size: var(--fs-xs);
   line-height: 1.5;
@@ -132,9 +131,8 @@
    sits next to live market colour, and a saturated highlight row would read as
    a P&L signal. */
 .feetier-table tr.here > td {
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
   font-weight: 500;
-  box-shadow: inset 2px 0 0 var(--accent);
   transition: background var(--dur-fast) var(--ease-out);
 }
 

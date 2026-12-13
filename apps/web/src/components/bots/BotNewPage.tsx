@@ -17,11 +17,11 @@ import { onWalletPrompting, walletPrompting } from '../../wallet';
 import { GLOSSARY } from '../../bots/glossary';
 import { FINAL_STATUSES, parseAlgoSpec, regionPolicy, type MarketInfo } from '@copy-engine';
 import { requestDeposit } from '../account/actions';
-import { BETA_APPLY_URL, useBetaAccessState } from '../../beta/access';
+import { BETA_APPLY_URL } from '../../beta/access';
 import { useBotLeverage } from '../../bots/leverage';
 import { DASH, fmtUsd } from '../../format';
-import { useSymbols } from '../../hooks';
-import { useConfirm } from '../Modal';
+import { useMediaQuery, useSymbols } from '../../hooks';
+import { Modal, useConfirm } from '../Modal';
 import { marketOf } from '../algo/draft';
 import { useHistory } from '../algo/liveData';
 import { CoinIcon } from '../CoinIcon';
@@ -211,6 +211,12 @@ function MarketStep({ picked, toggle, markets, costOf, running, real }: {
         <span className="bots-toolbar__n">{picked.length} selected</span>
         <span className="bots-toolbar__sp" />
         <Segmented value={all ? 'all' : 'read'} label="Markets shown" onChange={(v) => setAll(v === 'all')} options={[{ value: 'read', label: 'Well read' }, { value: 'all', label: `All ${markets.length}` }]} />
+      </div>
+      <div className="bots-msort" role="group" aria-label="Sort markets">
+        <span>Sort</span>
+        {([['best', 'Per $1M'], ['activity', 'Activity'], ['uninformed', 'Uninformed'], ['spread', 'Spread']] as const).map(([k, lbl]) => (
+          <button key={k} type="button" className={`bots-chip${sort === k ? ' is-on' : ''}`} aria-pressed={sort === k} onClick={() => setSort(k)}>{lbl}</button>
+        ))}
       </div>
       <div className="bots-tablewrap">
         <table className="bots-table bots-mt" aria-label="Markets">
@@ -516,8 +522,6 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
   const [cat, setCat] = useState<Category>(RECIPE[startRecipe].category);
   // The Hedge tile only selects (owner 2026-11-15: it jumped straight into the hedge's own page); Next opens it.
   const [hedge, setHedge] = useState(false);
-  // Hedges are early access (owner 2026-11-15): the tile says so to a wallet not on the beta list; its page explains more.
-  const hedgeAccess = useBetaAccessState(ctx.address);
   const [picked, setPicked] = useState<string[]>(() => [view.market ?? 'BTC-USD']);
   const grid = d.strategy === 'grid';
   const places = placesFor(grid);
@@ -665,6 +669,16 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
   const can = whyNot === null;
 
   const { confirm, dialog } = useConfirm();
+  const phone = useMediaQuery('(max-width: 760px)');
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  const stripBp = useMemo(() => {
+    if (grid) return gEst?.bp ?? null;
+    if (place.step < 1 || !markets.data?.markets.length) return null;
+    const ms = picked.map((s) => markets.data!.markets.find((m) => m.symbol === s) ?? null).filter((m): m is BotMarket => !!m);
+    if (!ms.length) return null;
+    const es = ms.map((m) => estimate(effectiveDraft({ ...d, symbol: m.symbol }, m), m, runs, feeAdj)).filter((e) => e.bp !== null);
+    return es.length ? es.reduce((a, e) => a + e.bp!, 0) / es.length : null;
+  }, [grid, gEst, place.step, markets.data, picked, d, runs, feeAdj]);
   const start = async () => {
     if (!can) return;
     const list = [...picked];
@@ -791,6 +805,26 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
         </ol>
         <span className="bots-wsteps__count">{place.step + 1}/{STEPS.length}{place.part ? ` · ${PART_NAMES[place.part]}` : ''}</span>
       </nav>
+      {phone && (
+        <div className="bots-eststrip" role="region" aria-label="Live cost estimate">
+          <div className="bots-eststrip__l">
+            <span className="bots-eststrip__sub">
+              {hedge ? 'Hedge · OI balanced' : `${RECIPE[rid].name} · ${picked.length === 1 ? marketLabel(picked[0]!) : `${picked.length} markets`} · ${fmtUsd(d.orderUsd, 0)} order`}
+            </span>
+            <div className="bots-eststrip__main num">
+              {place.step >= 1 && stripBp !== null ? (
+                <>
+                  <b className={costText(stripBp).cls}>{costText(stripBp).v}</b>
+                  <small>/ $10k traded · Margin {fmtUsd(needAll, 0)}</small>
+                </>
+              ) : (
+                <small>{place.step < 1 ? 'Pick markets for live estimate' : `Margin ${fmtUsd(needAll, 0)}`}</small>
+              )}
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => setReceiptOpen(true)}>Receipt ▾</Button>
+        </div>
+      )}
       <div className="bots-wizard">
         <div className="bots-wizard__main">
           {place.step === 0 && (
@@ -822,7 +856,7 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
                     <span>Holds a long and a short of the same size: in two wallets, or against coin you hold.</span>
                     <small>For open interest without a market view.</small>
                   </span>
-                  {hedgeAccess === 'open' ? <span className="bots-cat__n">2 shapes</span> : <StatusPill size="sm" tone="brand" icon="star">Early access</StatusPill>}
+                  <span className="bots-cat__n">2 shapes</span>
                 </button>
               </div>
             </Shell>
@@ -896,7 +930,7 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
           )}
         </div>
 
-        <aside className="bots-newside">
+        <aside className={`bots-newside${phone && place.step < 4 ? ' is-mobile-step' : ''}`}>
           <Shell className="bots-sidecard">
             <Receipt chosen={place.step >= 1} gEst={gEst} range={range} d={d} eff={eff} picked={picked} markets={markets.data?.markets ?? []} feeBps={feeBps} feeAdj={feeAdj} paper={paper} floor={floor} runs={runs} free={free} need={needAll} ownUsd={alloc.perpsUsd}>
               <div className="bots-sidepanel__act">{actButtons}</div>
@@ -905,6 +939,15 @@ export function BotNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsView
           </Shell>
         </aside>
       </div>
+      {phone && (
+        <Modal open={receiptOpen} title="Estimate & receipt" onClose={() => setReceiptOpen(false)} size="md" sheet>
+          <div className="bots-rcsheet">
+            <Receipt chosen={place.step >= 1} gEst={gEst} range={range} d={d} eff={eff} picked={picked} markets={markets.data?.markets ?? []} feeBps={feeBps} feeAdj={feeAdj} paper={paper} floor={floor} runs={runs} free={free} need={needAll} ownUsd={alloc.perpsUsd}>
+              {null}
+            </Receipt>
+          </div>
+        </Modal>
+      )}
       <PhoneActionBar step={`Step ${place.step + 1} of ${STEPS.length}${place.part ? ` · ${PART_NAMES[place.part]}` : ''}`} note={at === last && whyNot && !busy ? whyNot : undefined}>{actButtons}</PhoneActionBar>
     </>
   );

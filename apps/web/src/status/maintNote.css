@@ -81,7 +81,7 @@
 }
 .toasts.is-docked .mn-note__top { gap: 8px; height: 36px; }
 .toasts.is-docked .mn-note__more {
-  position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; width: 320px; padding: 0 12px;
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; width: min(320px, calc(100vw - 16px)); padding: 0 12px;
   border: 1px solid var(--line); border-radius: 10px;
   background: var(--glass-pop-bg); -webkit-backdrop-filter: var(--glass-pop-blur); backdrop-filter: var(--glass-pop-blur);
   box-shadow: var(--shadow-modal);

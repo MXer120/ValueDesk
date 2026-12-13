@@ -164,6 +164,7 @@ html[data-theme='light'] .wh-card { --wh-c1: #007a58; --wh-c2: #2f63e0; --wh-c3:
 @media (max-width: 1000px) {
   .wh-top { grid-template-columns: minmax(0, 1fr); }
   .wh-macro { grid-template-columns: minmax(0, 1fr); }
+  .wh-cal { flex: none; height: auto; max-height: 420px; }
 }
 @media (max-width: 700px) {
   .wh-stage { padding: 18px; gap: 16px; }

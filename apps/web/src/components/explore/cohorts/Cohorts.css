@@ -1020,3 +1020,13 @@ button.coh-map__head {
 @media (prefers-reduced-motion: reduce) {
   .coh-price__candles, .coh-price__lineg { transition: none; }
 }
+@media (max-width: 760px) {
+  .coh-d__meters { grid-template-columns: minmax(0, 1fr); }
+  .coh-meter + .coh-meter { border-left: 0; border-top: 1px solid var(--panel-line); }
+  .coh-d__main { grid-template-columns: minmax(0, 1fr); }
+  .coh-d__tree { min-height: 280px; }
+  .coh-d__tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .coh-d__tabs::-webkit-scrollbar { display: none; }
+  .coh-d__tabs > button { flex: none; }
+  .coh-pick__pop { max-width: calc(100vw - 24px); }
+}

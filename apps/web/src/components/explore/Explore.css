@@ -559,7 +559,7 @@ html.is-potato .vs-explore .ex-ticker__track { animation: none !important; }
   cursor: pointer;
 }
 @media (max-width: 760px) {
-  .ex-arb__sort button,
-  .ex-band input.ex-arb__find,
+  .ex-arb__sort button { min-height: 32px; padding: 0 10px; }
+  .ex-band input.ex-arb__find { min-height: 36px; font-size: 16px; }
   .ex-arb__stale button { min-height: 0; }
 }

@@ -126,7 +126,7 @@ export function LatencyChart({ buckets, bucketMs, regionLabel, marks = [], hours
   const ticks: number[] = [];
   for (let v = 0; v <= top + 1e-9; v += step) ticks.push(Math.round(v));
   const hourTicks: number[] = [];
-  const hourStep = hours <= 12 ? 2 : 4;
+  const hourStep = w < 460 ? (hours <= 12 ? 4 : hours >= 48 ? 12 : 6) : (hours <= 12 ? 2 : 4);
   const first = Math.ceil(start / (hourStep * 3_600_000)) * hourStep * 3_600_000;
   for (let t = first; t <= end; t += hourStep * 3_600_000) hourTicks.push(t);
   const hb = hover !== null ? shown[hover] : null;
@@ -152,6 +152,14 @@ export function LatencyChart({ buckets, bucketMs, regionLabel, marks = [], hours
         viewBox={`0 0 ${w} ${H}`}
         role="img"
         aria-label={`Latency over ${hours} hours: p50, p95 and p99 in milliseconds`}
+        onPointerDown={(e) => {
+          const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+          const px = e.clientX - r.left;
+          let best = -1;
+          let dist = Infinity;
+          shown.forEach((b, i) => { const dd = Math.abs(x(b.t) - px); if (dd < dist) { dist = dd; best = i; } });
+          setHover(best >= 0 ? best : null);
+        }}
         onPointerMove={(e) => {
           const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
           const px = e.clientX - r.left;

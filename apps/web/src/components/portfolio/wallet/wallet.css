@@ -525,7 +525,9 @@ html[data-theme='light'] .pfv-pick img { background: #17181a; border-radius: 50%
 }
 @media (max-width: 420px) {
   .pfv3-in { padding: 0 12px 14px; }
-  .pfv3-in__stats > .pfv-fig { padding: 0 10px; }
+  .pfv3-in__stats { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 12px; }
+  .pfv3-in__stats > .pfv-fig + .pfv-fig { box-shadow: none; padding: 8px 0 0; border-top: 1px solid var(--pfv-hair); }
+  .pfv3-in__stats > .pfv-fig { padding: 0; }
   .pfv-pick { padding: 12px; }
   .pfv-pick__fig b { font-size: 19px; line-height: 24px; }
 }

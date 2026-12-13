@@ -25,8 +25,11 @@
 .lf.is-empty { align-items: center; justify-content: center; }
 
 .lf__head,
-.lf__bar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; }
-.lf__head { flex: none; height: 46px; }
+.lf__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; }
+.lf__head { flex: none; min-height: 46px; }
+@media (hover: none) {
+  .lf .lf__bar { opacity: 1; transform: none; pointer-events: auto; }
+}
 .lf__bar {
   position: absolute;
   inset: 0 0 auto 0;

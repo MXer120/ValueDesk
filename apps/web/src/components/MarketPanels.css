@@ -68,6 +68,11 @@
 .mkinfo-cols { display: flex; gap: var(--sp-6); flex-wrap: wrap; }
 .mkinfo-col { flex: 1 1 240px; min-width: 200px; }
 .mkinfo-col + .mkinfo-col { padding-left: var(--sp-5); border-left: 1px solid var(--line); }
+@media (max-width: 760px) {
+  .mkinfo-cols { gap: var(--sp-4); }
+  .mkinfo-col { min-width: 0; flex-basis: 100%; }
+  .mkinfo-col + .mkinfo-col { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); padding-top: var(--sp-4); }
+}
 
 .mkinfo-row { padding: var(--sp-2) 0; }
 .mkinfo-l {

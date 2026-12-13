@@ -24,7 +24,7 @@ const openTrader = (address: string, venue?: Venue) => {
 export default function CopiesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const live = useSyncExternalStore(subscribeLiveCopy, getLiveCopy, getLiveCopy);
   return (
-    <Modal open={open} title="My copies" onClose={onClose} size="lg">
+    <Modal open={open} title="My copies" onClose={onClose} size="lg" sheet>
       <div className="pf cpy-manage">
         <CopiesManager src={{ live, wallet: live.owner, onScan: openTrader }} />
       </div>

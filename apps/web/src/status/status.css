@@ -203,7 +203,8 @@
 .st-fresh__item.is-behind .st-fresh__val { color: var(--warn); }
 .st-fresh__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-@media (max-width: 560px) {
+@media (max-width: 760px) {
+  .st { padding: var(--sp-2) var(--sp-2) var(--sp-5); }
   .st-fresh__list { grid-template-columns: minmax(0, 1fr); }
   .st-bars { gap: 1px; height: 26px; }
   .st-bar { min-width: 1px; border-radius: 1px; }

@@ -1222,7 +1222,8 @@
   .cp-row-ctl { padding: var(--sp-2) var(--sp-2) 0; }
   /* One row for sections and venues: glyphs and marks alone (their names are
      the buttons' labels), so the lists keep the height. */
-  .cp-nav { flex-wrap: nowrap; }
+  .cp-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .cp-nav::-webkit-scrollbar { display: none; }
   .cp-tabs > button { padding: 0 10px; }
   .cp-tabs > button > span { display: none; }
   .cp-venues { flex-wrap: nowrap; gap: 4px; }

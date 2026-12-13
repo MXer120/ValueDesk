@@ -9,6 +9,7 @@ import { shareCard, useShareBuildersPrefetch } from '../share/host';
 import { useTheme } from '../../theme';
 import { usePrivacy, type PrivacyKey } from '../../privacy';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FINAL_STATUSES, type AlgoView } from '@copy-engine';
 import { DASH, fmtUsd } from '../../format';
 import { SetupProgress, newWalletPath, signaturesLeft } from '../../copy/CopySetupSheet';
@@ -16,7 +17,7 @@ import { openConnectDialog } from '../account/connect';
 import { CoinIcon } from '../CoinIcon';
 import { SeriesChart, type ChartSeries } from '../datachart/SeriesChart';
 import { cleanUsd, fleetSeries, fleetTotals, fleetWindow, foldRuns, realBots, type FleetSeries } from '../../bots/fleet';
-import { useStored } from '../../hooks';
+import { useMediaQuery, useStored } from '../../hooks';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { PRACTICE_BOTS, STRATEGIES, STRATEGY_INFO, botFeeWords, costPerMillion, draftFor, strategyOf, type Strategy } from '../../bots/presets';
 import { useBotLatency } from '../../bots/data';
@@ -356,6 +357,7 @@ function BotTile({ v, ctx, runs = 1 }: { v: AlgoView; ctx: BotsCtx; runs?: numbe
 
 export function BotsOverview({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
   const { bots } = ctx;
+  const phone = useMediaQuery('(max-width: 760px)');
   const [show, setShow] = useState<Show>('all');
   const [q, setQ] = useState('');
   const [sort, setSort] = useState<{ k: SortKey; desc: boolean }>({ k: 'started', desc: true });
@@ -446,49 +448,55 @@ export function BotsOverview({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
   const fleetLine = [`${t.running} running`, t.paused ? `${t.paused} paused` : '', t.stopped ? `${t.stopped} stopped` : '', t.practice.bots ? `${t.practice.bots} practice (not counted)` : ''].filter(Boolean).join(' · ');
 
   return (
-    <>
-      <BotsHead
-        view={view}
-        title="Bots"
-        sub="Market makers running 24/7 in your SoDEX account."
-        actions={ready ? (
-          <>
-            {anyRunning && <StopMenu ctx={ctx} label="Stop all" held={heldAll} disabled={ctx.busy === 'all'} onPick={(how) => void ctx.stopAll(how)} />}
-            <Button variant="primary" icon="plus" onClick={() => (ctx.ready ? goBots({ page: 'new', market: null, kind: null }) : ctx.setup(true))}>New bot</Button>
-          </>
-        ) : undefined}
-      />
-
-      {ctx.address && <ErrorBoundary name="VIP" bare><BotsVip ctx={ctx} strip /></ErrorBoundary>}
-
-      {!ctx.ready && (!ctx.seen || !bots.length) && <Setup ctx={ctx} />}
-
-      <ErrorBoundary name="Fleet">
-      <Shell className="bots-kpis">
-        <ShellHeader icon="robot" title="Fleet" subtitle={ready ? fleetLine : 'Your bots, together'} aside={<Segmented value={fleetSpan} label="Fleet timeframe" onChange={setFleetSpan} options={[{ value: '24h', label: '24H' }, { value: '7d', label: '7D' }, { value: 'all', label: 'All' }]} />} />
-        <div className="bots-kpigrid">
-          <StatCard index={0} label="Running" value={ready ? `${t.running}` : DASH} hint={ready ? [t.paused ? `${t.paused} paused` : '', t.practice.running ? `${t.practice.running} practice` : '', t.bots ? `of ${t.bots} real` : ''].filter(Boolean).join(' · ') || undefined : undefined} />
-          <StatCard index={1} label="Volume" value={amt(fmtUsd(fw.volume, 0), 'funds')} trend={ready ? trendVol : undefined} />
-          <StatCard index={2} label="Net PnL" value={amt(fmtPnl(fw.netPnl), 'pnl')} valueTone={ready ? pnlTone : undefined} trend={ready ? trendPnl : undefined} trendTone={pnlTone ?? 'neutral'} hint="After every fee, open positions at the mark" />
-          <StatCard index={3} label="Per $1M" value={val(fmtCost(fw.costPerMillion))} valueTone={ready ? costTone(fw.costPerMillion) : undefined} hint="What the volume cost, net" />
-          <StatCard index={4} label="Fees paid" value={amt(fmtUsd(fw.fees, 2), 'fees')} hint={`At least ${fmtUsd(floor.fees, 0)} per $1M`} />
-          <StatCard index={5} label="Holding" value={amt(fmtUsd(cleanUsd(t.holdingUsd), 0), 'funds')} hint={t.holdingUsd > 0.005 ? `Long ${fmtUsd(t.longUsd, 0)} · short ${fmtUsd(t.shortUsd, 0)}` : 'Running bots, now'} />
-        </div>
-      </Shell>
-
-      </ErrorBoundary>
-
-      <ErrorBoundary name="Watchdog"><FleetWatchdog bots={bots} name={botName} open={(id) => goBots({ page: 'bot', id })} /></ErrorBoundary>
-
-      <div className="bots-two">
-        <ErrorBoundary name="Latency"><LatencyCard marks={marks} ctx={ctx} /></ErrorBoundary>
-        <ErrorBoundary name="Volume and net PnL"><FleetChart bots={ready ? real : []} empty={ready && t.practice.bots ? { title: 'No real bot yet', line: 'Practice bots are not charted with real money.' } : undefined} /></ErrorBoundary>
-        <ErrorBoundary name="Market conditions"><MarketConditions /></ErrorBoundary>
+    <div className="bots-ov">
+      <div className="bots-ov__head">
+        <BotsHead
+          view={view}
+          title="Bots"
+          sub="Market makers running 24/7 in your SoDEX account."
+          actions={ready && !phone ? (
+            <>
+              {anyRunning && <StopMenu ctx={ctx} label="Stop all" held={heldAll} disabled={ctx.busy === 'all'} onPick={(how) => void ctx.stopAll(how)} />}
+              <Button variant="primary" icon="plus" onClick={() => (ctx.ready ? goBots({ page: 'new', market: null, kind: null }) : ctx.setup(true))}>New bot</Button>
+            </>
+          ) : undefined}
+        />
       </div>
 
-      {ready && <ErrorBoundary name="Margin"><AllocationPanel ctx={ctx} /></ErrorBoundary>}
+      {ctx.address && <div className="bots-ov__vip"><ErrorBoundary name="VIP" bare><BotsVip ctx={ctx} strip /></ErrorBoundary></div>}
 
-      <ErrorBoundary name="Your bots">
+      {!ctx.ready && (!ctx.seen || !bots.length) && <div className="bots-ov__setup"><Setup ctx={ctx} /></div>}
+
+      <div className="bots-ov__fleet">
+        <ErrorBoundary name="Fleet">
+          <Shell className="bots-kpis">
+            <ShellHeader icon="robot" title="Fleet" subtitle={ready ? fleetLine : 'Your bots, together'} aside={<Segmented value={fleetSpan} label="Fleet timeframe" onChange={setFleetSpan} options={[{ value: '24h', label: '24H' }, { value: '7d', label: '7D' }, { value: 'all', label: 'All' }]} />} />
+            <div className="bots-kpigrid">
+              <StatCard index={0} label="Running" value={ready ? `${t.running}` : DASH} hint={ready ? [t.paused ? `${t.paused} paused` : '', t.practice.running ? `${t.practice.running} practice` : '', t.bots ? `of ${t.bots} real` : ''].filter(Boolean).join(' · ') || undefined : undefined} />
+              <StatCard index={1} label="Volume" value={amt(fmtUsd(fw.volume, 0), 'funds')} trend={ready ? trendVol : undefined} />
+              <StatCard index={2} label="Net PnL" value={amt(fmtPnl(fw.netPnl), 'pnl')} valueTone={ready ? pnlTone : undefined} trend={ready ? trendPnl : undefined} trendTone={pnlTone ?? 'neutral'} hint="After every fee, open positions at the mark" />
+              <StatCard index={3} label="Per $1M" value={val(fmtCost(fw.costPerMillion))} valueTone={ready ? costTone(fw.costPerMillion) : undefined} hint="What the volume cost, net" />
+              <StatCard index={4} label="Fees paid" value={amt(fmtUsd(fw.fees, 2), 'fees')} hint={`At least ${fmtUsd(floor.fees, 0)} per $1M`} />
+              <StatCard index={5} label="Holding" value={amt(fmtUsd(cleanUsd(t.holdingUsd), 0), 'funds')} hint={t.holdingUsd > 0.005 ? `Long ${fmtUsd(t.longUsd, 0)} · short ${fmtUsd(t.shortUsd, 0)}` : 'Running bots, now'} />
+            </div>
+          </Shell>
+        </ErrorBoundary>
+      </div>
+
+      <div className="bots-ov__watchdog"><ErrorBoundary name="Watchdog"><FleetWatchdog bots={bots} name={botName} open={(id) => goBots({ page: 'bot', id })} /></ErrorBoundary></div>
+
+      <div className="bots-ov__charts">
+        <div className="bots-two">
+          <ErrorBoundary name="Latency"><LatencyCard marks={marks} ctx={ctx} /></ErrorBoundary>
+          <ErrorBoundary name="Volume and net PnL"><FleetChart bots={ready ? real : []} empty={ready && t.practice.bots ? { title: 'No real bot yet', line: 'Practice bots are not charted with real money.' } : undefined} /></ErrorBoundary>
+          <ErrorBoundary name="Market conditions"><MarketConditions /></ErrorBoundary>
+        </div>
+
+        {ready && <ErrorBoundary name="Margin"><AllocationPanel ctx={ctx} /></ErrorBoundary>}
+      </div>
+
+      <div className="bots-ov__list">
+        <ErrorBoundary name="Your bots">
       {!ready || (!bots.length && !ctx.loading) ? (
         <Shell className="bots-listcard">
           <ShellHeader icon="layers" title="Strategies" subtitle="Makers rest and pay the maker fee; the hedge takes on both legs" />
@@ -589,6 +597,29 @@ export function BotsOverview({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
         </Shell>
       )}
       </ErrorBoundary>
-    </>
+      </div>
+      {phone && ready && createPortal(
+        <div className="bots-ovdock" role="region" aria-label="Fleet actions">
+          {anyRunning && (
+            <StopMenu
+              ctx={ctx}
+              label={`Stop all (${bots.filter(isLive).length})`}
+              held={heldAll}
+              disabled={ctx.busy === 'all'}
+              onPick={(how) => void ctx.stopAll(how)}
+            />
+          )}
+          <Button
+            variant="primary"
+            icon="plus"
+            className="bots-ovdock__new"
+            onClick={() => (ctx.ready ? goBots({ page: 'new', market: null, kind: null }) : ctx.setup(true))}
+          >
+            New bot
+          </Button>
+        </div>,
+        document.body,
+      )}
+    </div>
   );
 }

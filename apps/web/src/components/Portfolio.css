@@ -1541,10 +1541,10 @@
 .pfa__actions button:hover:not(:disabled) { border-color: var(--muted); }
 .pfa__actions button:disabled { color: var(--disabled); cursor: default; }
 .pfa__actions .pfa__deposit {
-  border-color: transparent;
-  background: linear-gradient(90deg, rgb(255 255 255 / 0.30) 0%, rgb(255 255 255 / 0.12) 100%);
+  border-color: rgb(var(--ink) / 0.16);
+  background: linear-gradient(90deg, rgb(var(--ink) / 0.16) 0%, rgb(var(--ink) / 0.06) 100%);
 }
-.pfa__actions .pfa__deposit:hover { background: linear-gradient(90deg, rgb(255 255 255 / 0.38) 0%, rgb(255 255 255 / 0.16) 100%); }
+.pfa__actions .pfa__deposit:hover { background: linear-gradient(90deg, rgb(var(--ink) / 0.24) 0%, rgb(var(--ink) / 0.10) 100%); }
 .pfa__pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .pfa__tile {
   display: flex; flex-direction: column; gap: 4px; padding: 12px 14px;
@@ -1552,8 +1552,6 @@
 }
 .pfa__tile-k { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: var(--fs-xs); }
 .pfa__tile-v { color: var(--text); font-family: var(--font-num); font-size: 20px; font-weight: 600; line-height: 26px; }
-.pfa__info { display: inline-grid; place-items: center; color: var(--dim); cursor: help; }
-.pfa__info:hover { color: var(--muted); }
 
 /* The equity detail sheet. */
 .pfa-modal { max-width: 860px; }
