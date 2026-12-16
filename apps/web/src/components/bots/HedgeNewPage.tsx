@@ -23,7 +23,6 @@ import { PRACTICE_BOTS, refusalOf } from '../../bots/presets';
 import { HEDGE_DEFAULT, SAFETY_USED, buffersFor, hedgeNumbers, hedgeProblems, hedgeSpecs, isAddress, newPairId, savePending, type HedgeDraft } from '../../bots/hedge';
 import { useReferral } from '../../onboarding/referral';
 import { HEDGE_PAIRS_LIVE } from '../../bots/hedgeRules';
-import { applyForBeta, useBetaAccessState } from '../../beta/access';
 import { requestDeposit, requestTransfer } from '../account/actions';
 import { notify } from '../../toast';
 import { openPath } from '../../nav';
@@ -114,11 +113,7 @@ export function HedgeNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsVi
   }, [bufs.minLiqPct, bufs.growLiqPct, needUsd]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = hedgeNumbers({ ...d, paper }, mark ?? 0, maxLev, takerBps, ctx.feeTenths / 10);
   const problems = hedgeProblems({ ...d, paper }, ctx.address);
-  // Early access (owner 2026-11-15): a real hedge needs the beta list - this wallet, or for a pair either of the two
-  // (the executor's hedgeAccess decides; this is only what the page offers).
-  const meAccess = useBetaAccessState(ctx.address);
-  const partnerAccess = useBetaAccessState(d.shape === 'pair' && isAddress(d.partner) ? d.partner.trim() : null);
-  const early = meAccess === 'open' || (d.shape === 'pair' && partnerAccess === 'open');
+  // Spot and two-wallet futures OI hedges are open to every wallet (owner 2026-12-10).
   const partnerRef = useReferral(d.shape === 'pair' && isAddress(d.partner) ? d.partner.trim() : null);
   const coin = useFuturesCoin(d.shape === 'spot' ? ctx.address : null, sym?.baseCoin ?? d.symbol.replace(/-USD$/, ''));
   const coinUsd = coin !== null && mark ? coin * mark : null;
@@ -127,7 +122,6 @@ export function HedgeNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsVi
   const stepErr = at === 2 ? problems.size ?? problems.buffer ?? problems.loss ?? null : at === 3 && d.shape === 'pair' ? problems.partner ?? null : null;
   const whyNot =
     !ctx.address ? 'Connect your wallet to start a bot.'
-    : !early ? (meAccess === 'checking' ? 'Checking the beta list…' : d.shape === 'pair' ? 'Hedges are in early access: one of the two wallets must be on the beta list.' : 'Hedges are in early access: this wallet must be on the beta list.')
     : !PRACTICE_BOTS && !ctx.liveAllowed ? 'Real bots are not open for this wallet yet.'
     : pairPractice && !PRACTICE_BOTS ? 'Two-wallet hedges open once the terms allow real ones. A hedge against spot runs now.'
     : ctx.setupWhy(paper) ? ctx.setupWhy(paper)
@@ -187,13 +181,6 @@ export function HedgeNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsVi
         </Modal>
       )}
       <BotsHead view={view} title="New hedge" sub="Open interest held market-neutral: a long and a short of the same size." lead={<Button variant="quiet" icon="arrowLeft" onClick={() => goBots({ page: 'new', market: d.symbol, kind: null })}>Bot types</Button>} />
-      {ctx.address && meAccess === 'closed' && (
-        <div className="hg-early" role="note">
-          <StatusPill size="sm" tone="brand" icon="star">Early access</StatusPill>
-          <span>Hedges are open to wallets on the beta list. A two-wallet hedge runs when either of its wallets is listed.</span>
-          <Button variant="secondary" size="sm" onClick={applyForBeta}>Get access</Button>
-        </div>
-      )}
       <nav className="bots-wsteps" aria-label="Steps">
         <ol>
           {STEPS.map((st, i) => (
@@ -431,7 +418,7 @@ export function HedgeNewPage({ ctx, view }: { ctx: BotsCtx; view: Extract<BotsVi
                 <div className="bots-rc__tile"><span>Runs</span><b>{d.runHours === null ? 'Until stopped' : `${d.runHours} h`}</b></div>
               </section>
               <div className="bots-sidepanel__act">{actButtons}</div>
-              {at === last && whyNot && !busy && <p className="bots-fine" role="status">{whyNot}{ctx.address && !early && meAccess !== 'checking' ? <> <button type="button" className="bots-link" onClick={applyForBeta}>Get access</button></> : null}{ctx.address && early && ctx.setupWhy(paper) ? <> <button type="button" className="bots-link" onClick={() => ctx.setup(paper)}>Set up</button></> : null}</p>}
+              {at === last && whyNot && !busy && <p className="bots-fine" role="status">{whyNot}{ctx.address && ctx.setupWhy(paper) ? <> <button type="button" className="bots-link" onClick={() => ctx.setup(paper)}>Set up</button></> : null}</p>}
               {stepErr && at < last && <p className="bots-fine" role="status">{stepErr}</p>}
             </div>
           </Shell>

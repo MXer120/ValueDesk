@@ -22,7 +22,7 @@ export function sampleMe(vip: boolean, now = Date.now()): InviteMe {
     welcome: { active: true, usedUsd: 36_400, leftUsd: 63_600, limitUsd: 100_000 },
     vipUntil: vip ? null : now + 4 * D,
     vip,
-    vipCode: vip,
+    vipCode: true,
     credits: { balanceUsd: earned - 4.1, earnedUsd: earned, grantedUsd: 0, spentUsd: 4.1, paying: true, rates: sharesFor(vip) },
     stats: { referred: [4, 2, 1], perpsUsd: 4_820_700, spotUsd: 22_400, earnedUsd: earned },
     referrals,

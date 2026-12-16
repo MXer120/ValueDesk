@@ -28,19 +28,30 @@ const MAX_REPLY_CHARS = 4000;
 
 interface TgMessage {
   message_id?: number;
-  chat?: { id?: number | string };
+  chat?: { id?: number | string; type?: string };
   text?: string;
   caption?: string;
   reply_to_message?: { message_id?: number };
-  from?: { id?: number }; // [status hook] for ops/statusTelegram.ts
+  from?: { id?: number; username?: string; first_name?: string }; // [status hook] for ops/statusTelegram.ts & user alerts
+}
+interface TgCallbackQuery {
+  id?: string;
+  from?: { id?: number; username?: string; first_name?: string };
+  message?: TgMessage;
+  data?: string;
 }
 interface TgUpdate {
   update_id?: number;
   message?: TgMessage;
+  callback_query?: TgCallbackQuery;
 }
 
-// [status hook] The status page's commands (/incident, /update, ... - ops/statusTelegram.ts): true when handled.
+// [status hook] The status page's commands (/incident, /update, /announce ... - ops/statusTelegram.ts): true when handled.
 export type StatusCommandHook = (m: { text: string; messageId: number; fromId?: number }) => Promise<boolean>;
+/** User Telegram alerts hook (ops/tgAlerts.ts): handles /start link_..., /mute, /unmute, /test, /disconnect from any chat. */
+export type UserMessageHook = (m: TgMessage) => Promise<boolean>;
+/** User Telegram inline button callback hook (ops/tgAlerts.ts): handles Pause/Resume/Stop/Mute/Status taps. */
+export type UserCallbackHook = (cb: TgCallbackQuery) => Promise<boolean>;
 
 export interface ReplyLog {
   info(o: object, msg: string): void;
@@ -48,13 +59,13 @@ export interface ReplyLog {
 }
 
 /** One getUpdates round: what was stored. Exported for tests. */
-export async function pollReplies(store: FeedbackStore, o: TelegramOptions & { timeoutS?: number; now?: () => number; onCommand?: StatusCommandHook } = {}): Promise<{ ok: boolean; stored: number }> {
+export async function pollReplies(store: FeedbackStore, o: TelegramOptions & { timeoutS?: number; now?: () => number; onCommand?: StatusCommandHook; onUserMessage?: UserMessageHook; onCallbackQuery?: UserCallbackHook } = {}): Promise<{ ok: boolean; stored: number }> {
   const chatId = String(o.chatId ?? process.env.ALERT_TELEGRAM_CHAT_ID?.trim() ?? '');
   const offset = Number(store.getMeta(OFFSET_KEY) ?? 0) || 0;
   const timeoutS = o.timeoutS ?? POLL_S;
   const updates = await telegramCall<TgUpdate[]>(
     'getUpdates',
-    { offset, timeout: timeoutS, allowed_updates: ['message'] },
+    { offset, timeout: timeoutS, allowed_updates: ['message', 'callback_query'] },
     { ...o, timeoutMs: (timeoutS + 15) * 1000 },
   );
   if (!Array.isArray(updates)) return { ok: false, stored: 0 };
@@ -63,13 +74,21 @@ export async function pollReplies(store: FeedbackStore, o: TelegramOptions & { t
   for (const u of updates) {
     if (typeof u?.update_id !== 'number') continue;
     next = Math.max(next, u.update_id + 1);
+    if (u.callback_query && o.onCallbackQuery) {
+      await o.onCallbackQuery(u.callback_query).catch(() => false);
+      continue;
+    }
     const m = u.message;
-    if (!m || String(m.chat?.id ?? '') !== chatId) continue;
+    if (!m) continue;
+    const isOwnerChat = String(m.chat?.id ?? '') === chatId;
     const replyTo = m.reply_to_message?.message_id;
     const text = (typeof m.text === 'string' ? m.text : typeof m.caption === 'string' ? m.caption : '').trim();
-    // [status hook] A command (not a reply) from this chat - checked above - goes to the status page's handler.
-    if (o.onCommand && typeof replyTo !== 'number' && typeof m.message_id === 'number' && text.startsWith('/')
+    // Owner chat commands (/incident, /maint, /announce, ...) run first; user alert commands (/start link_..., /mute, /test, /disconnect) work from any chat.
+    if (isOwnerChat && o.onCommand && typeof replyTo !== 'number' && typeof m.message_id === 'number' && text.startsWith('/')
       && (await o.onCommand({ text, messageId: m.message_id, fromId: m.from?.id }).catch(() => true))) continue;
+    if (o.onUserMessage && typeof replyTo !== 'number' && text.startsWith('/')
+      && (await o.onUserMessage(m).catch(() => false))) continue;
+    if (!isOwnerChat) continue;
     if (typeof replyTo !== 'number' || typeof m.message_id !== 'number' || !text) continue;
     if (store.addOwnerReply(replyTo, text.slice(0, MAX_REPLY_CHARS), m.message_id, (o.now ?? Date.now)())) stored += 1;
   }
@@ -82,7 +101,7 @@ export interface ReplyPoller {
 }
 
 /** Poll for as long as the process runs. */
-export function startReplyPoller(store: FeedbackStore, o: TelegramOptions & { log?: ReplyLog; onCommand?: StatusCommandHook } = {}): ReplyPoller {
+export function startReplyPoller(store: FeedbackStore, o: TelegramOptions & { log?: ReplyLog; onCommand?: StatusCommandHook; onUserMessage?: UserMessageHook; onCallbackQuery?: UserCallbackHook } = {}): ReplyPoller {
   let stopped = false;
   let wait = 5_000;
   let timer: ReturnType<typeof setTimeout> | null = null;

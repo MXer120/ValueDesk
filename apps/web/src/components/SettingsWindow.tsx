@@ -28,6 +28,7 @@ import { LanguageRow } from './LanguageMenu';
 import { reportTranslation } from '../feedback/FeedbackButton';
 import { ProfileAccount } from '../onboarding/ProfileAccount';
 import { HelpSection } from '../feedback/HelpSection';
+import { AlertsSection } from './AlertsSettings';
 import { NUM_STYLES, NUM_STYLE_LIST, fmtFixed, fmtNum, setNumStyle, useNumStyle } from '../numStyle';
 import { CONFIRM_KINDS, CONFIRM_LABELS, resetConfirms, setConfirmOn, useConfirmPrefs } from '../trading/confirmPrefs';
 import { ALWAYS_REVIEW_NOTIONAL_USD } from './ReviewPosition';
@@ -41,6 +42,7 @@ const Icon = ({ children, size = 18 }: { children: ReactNode; size?: number }) =
 type Section = SettingsSection;
 const SECTIONS: Array<{ id: Section; label: string; hint: string; icon: ReactNode }> = [
   { id: 'profile', label: 'Profile', hint: 'Username, theme, number format', icon: <><circle cx="10" cy="7" r="3.2" /><path d="M4 17c.8-3.2 3-4.8 6-4.8s5.2 1.6 6 4.8" /></> },
+  { id: 'alerts', label: 'Telegram alerts', hint: 'Bots, copy, ValueDesk & SoDEX announcements', icon: <path d="M17.5 3.5 2.5 9.5l5.5 2 2 5.5 7.5-13.5ZM8 11.5l9.5-8" /> },
   { id: 'privacy', label: 'Privacy', hint: 'Hide your figures', icon: <path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5ZM10 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z" /> },
   { id: 'layout', label: 'Layout', hint: 'Panels on the trade page', icon: <><rect x="3" y="3.5" width="14" height="13" rx="2" /><path d="M9 3.5v13M9 9.5h8" /></> },
   { id: 'trading', label: 'Trading', hint: 'What asks before it is sent', icon: <><path d="M3 16.5V3.5M3 16.5h14" /><path d="m6 12.5 3-3.5 2.5 2 4-5" /></> },
@@ -77,7 +79,7 @@ export function SettingsWindow({ open, onClose, section, setSection, hasLayout, 
           <span className="stg__rule" aria-hidden="true" />
           <div className="stg__tabs">
             {SECTIONS.map((s) => (
-              <button key={s.id} type="button" className={`stg__tab${section === s.id ? ' is-on' : ''}`} aria-current={section === s.id ? 'page' : undefined} title={s.hint} onClick={() => setSection(s.id)}>
+              <button key={s.id} type="button" className={`stg__tab${section === s.id ? ' is-on' : ''}${s.id === 'alerts' ? ' is-tg' : ''}`} aria-current={section === s.id ? 'page' : undefined} title={s.hint} onClick={() => setSection(s.id)}>
                 <Icon size={17}>{s.icon}</Icon>
                 <span>{s.label}</span>
               </button>
@@ -93,6 +95,7 @@ export function SettingsWindow({ open, onClose, section, setSection, hasLayout, 
         <div className="stg__pane" key={section}>
           <div className="stg__panehead"><Icon size={22}>{current.icon}</Icon><h3>{current.label}</h3></div>
           {section === 'profile' && <ProfileSection address={address} />}
+          {section === 'alerts' && <AlertsSection address={address} />}
           {section === 'privacy' && <PrivacySection />}
           {section === 'layout' && <LayoutSection hasLayout={hasLayout} dashLocked={dashLocked} gear={gear} close={() => onClose()} />}
           {section === 'trading' && <TradingSection />}

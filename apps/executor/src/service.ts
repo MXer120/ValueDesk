@@ -49,6 +49,7 @@ import {
   BOT_FEE_LADDER,
   BOT_FEE_VIP,
   BETA_VIP_DAYS,
+  algoFeeFor,
   botFeeFor,
   ALGO_NAMES,
   algoSymbols,
@@ -508,6 +509,11 @@ export class ExecutorService {
     return Math.min(botFeeFor(volume, { vip: this.freshPerks(owner)?.vip === true || this.vipListed(owner) }), this.perkFee(owner, 'bots'));
   }
 
+  /** The hosted algo order fee (TWAP, VWAP, Chase, DCA...): 1.0 bp standard, 0.5 bp VIP, or lower program/credit. */
+  private algoOrderFee(owner: string, volume: number | null): number {
+    return Math.min(algoFeeFor(volume, { vip: this.freshPerks(owner)?.vip === true || this.vipListed(owner) }), this.perkFee(owner, 'copy'));
+  }
+
   /** A wallet EXECUTOR_VIP_WALLETS names: VIP whatever its volume. */
   private vipListed(owner: string): boolean {
     return (this.cfg.vipWallets ?? []).includes(owner.toLowerCase());
@@ -603,7 +609,7 @@ export class ExecutorService {
       policyFor: (s) => screenPolicy(this.policyNow(s.owner, s.country, s.observedCountry), s.owner, s.settings.leader.address),
       keyProblem: async (s) => this.guard.holdOf({ kind: 'copy', id: s.id, owner: s.owner }) ?? this.keyProblem(s.owner),
       // A copy halted, held, stopped or closed outside the copier: kept for the follower to read after signing in.
-      onNotice: (n) => db.addNotice(n),
+      onNotice: (n) => this.emitNotice(n, false),
       brake: () => this.brakeText('copies'),
       shortBrakeSince: () => {
         const b = this.brake.current();
@@ -638,8 +644,8 @@ export class ExecutorService {
       ...(deps.accountFactories?.length ? { accountFactories: deps.accountFactories } : {}),
       log: deps.log,
       sinkFor: (a) => this.algoSink(a),
-      // Bots: the bot ladder by 14-day volume; VIP, or beta in its first 30 days, the lowest step (policy.ts botFeeFor).
-      builderRate: (a) => (cfg.builderId > 0 ? (a.spec?.bot === true ? this.botFee(a.owner, this.volumeOf(a.owner)) : this.copyFee(a.owner, this.volumeOf(a.owner))) / 100_000 : 0),
+      // Bots: the bot ladder by 14-day volume; hosted algo orders: the ~1 bp algo ladder (policy.ts algoFeeFor).
+      builderRate: (a) => (cfg.builderId > 0 ? (a.spec?.bot === true ? this.botFee(a.owner, this.volumeOf(a.owner)) : this.algoOrderFee(a.owner, this.volumeOf(a.owner))) / 100_000 : 0),
       onFill: (a, usd, at) => this.noteFill(a.owner, a.spec?.bot === true ? 'bots' : 'copy', usd, at),
       problem: async (a) => this.guard.holdOf({ kind: 'algo', id: a.id, owner: a.owner }) ?? this.algoProblem(a),
       brake: () => this.brakeText('algos'),
@@ -656,7 +662,10 @@ export class ExecutorService {
       // A bot's news gate: the API server's economic calendar, read every 30 minutes.
       events: () => this.calendar?.events() ?? null,
       // An algo failed, stopped, held or finished: kept for the follower to read after signing in.
-      onNotice: (n) => db.addNotice(n),
+      onNotice: (n) => {
+        const rec = this.algos.get(n.ref);
+        this.emitNotice(n, rec?.spec?.bot === true);
+      },
       confirmGapMs: deps.readGapMs,
     });
   }
@@ -1460,12 +1469,12 @@ export class ExecutorService {
       this.db.setVipImport(job, owner, 'done', { started, held, ids: recs.map((r) => r.id) });
       // Moved back: the wallet is told here, where its page now reads.
       if (this.cfg.tier === 'standard') {
-        this.db.addNotice({
+        this.emitNotice({
           id: `vip-back:${job}`, owner, source: 'algo', ref: recs[0]?.id ?? owner, kind: 'vip-back', grade: 'info',
           title: 'Your bots moved back to the standard servers',
           body: `VIP needs $1M of your own volume in 14 days (or a VIP program). ${recs.length} bot${recs.length === 1 ? '' : 's'} moved back with ${recs.length === 1 ? 'its' : 'their'} books and keep running here. You can move to VIP again any time you qualify.`,
           at: Date.now(), paper: false,
-        });
+        }, true);
       }
       this.deps.log.info('vip: took in', { owner, job, bots: recs.length, started, held });
       return { ok: true as const, session: this.secrets.issueSession(owner, SESSION_TTL_MS), started, held };
@@ -1727,15 +1736,41 @@ export class ExecutorService {
       if (this.keyWarned.has(id)) continue;
       remember(this.keyWarned, id, true, 5_000);
       const when = new Date(k.expiresAt).toISOString().replace('T', ' ').slice(0, 16);
-      this.db.addNotice({
+      this.emitNotice({
         id, owner, source: a.source, ref: a.ref, kind: 'key-expiry', grade: step.tag === '1h' ? 'error' : 'warn',
         title: `Your trading key expires ${step.words}`,
         body: `The key your real ${a.source === 'algo' ? 'bots trade' : 'copies trade'} with expires at ${when} UTC. Renew it now: they keep running on the old key until the new one is registered.`,
         at: now, paper: false,
-      });
+      }, a.source === 'algo');
     }
   }
   private readonly keyWarned = new Map<string, true>();
+
+  /** Records a notice locally and pushes it asynchronously to Server 1 for user Telegram delivery. Never throws or blocks. */
+  private emitNotice(n: EngineNotice, isBot?: boolean): void {
+    this.db.addNotice(n);
+    const base = this.cfg.perksUrl ?? this.cfg.builderUrl ?? this.cfg.betaUrl;
+    const token = this.cfg.builderToken;
+    if (!base || !token) return;
+    let url: string;
+    try {
+      url = new URL('/api/vs/internal/tg-notice', base).toString();
+    } catch {
+      return;
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Internal-Token': token,
+      ...(this.cfg.originSecrets[0] ? { 'X-Origin-Verify': this.cfg.originSecrets[0] } : {}),
+    };
+    const f = this.deps.fetch ?? fetch;
+    void f(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...n, ...(typeof isBot === 'boolean' ? { isBot } : {}) }),
+      signal: AbortSignal.timeout(4_000),
+    }).catch(() => {});
+  }
 
   /**
    * The operator's alerts for what is ours to fix (owner 2026-11-09), never the user's: every 30 s each running real
@@ -2022,33 +2057,6 @@ export class ExecutorService {
   }
 
   /**
-   * On the beta list itself (not just bots open for all): the live-algo wallets, else server 1's `listed`, kept a minute.
-   * A read that fails answers the last known one; null: never answered.
-   */
-  private async listedAnswer(wallet: string): Promise<boolean | null> {
-    const o = wallet.toLowerCase();
-    if (liveAlgosFor(this.cfg, o)) return true;
-    const hit = this.listedCache.get(o);
-    if (hit && Date.now() - hit.at < BETA_TTL_MS) return hit.listed;
-    this.betaCache.delete(o);
-    await this.betaAnswer(o);
-    return this.listedCache.get(o)?.listed ?? null;
-  }
-
-  /**
-   * Hedges are early access (owner 2026-11-15: "make the hedge only access to whitelisted early access"): a real hedge
-   * needs its wallet on the beta list - a pair one of its two wallets ("yes if 1 of the wallets is on beta"). true: may
-   * run; false: neither is listed (both answered); null: not known (a list that does not answer).
-   */
-  private async hedgeAccess(owner: string, spec: HedgeSpec): Promise<boolean | null> {
-    const a = await this.listedAnswer(owner);
-    if (a === true || spec.shape !== 'pair' || !spec.partner) return a;
-    const b = await this.listedAnswer(spec.partner);
-    if (b === true) return true;
-    return a === false && b === false ? false : null;
-  }
-
-  /**
    * The pairs waiting for this wallet's leg (owner 2026-11-15, "make hedge as easy as possible"): a main leg another
    * wallet started that names this one and that no leg of this wallet answers yet - so the second wallet can start its
    * leg from any browser or phone, not only the one the main used. `spec` is the leg to sign: the main's, mirrored.
@@ -2072,10 +2080,10 @@ export class ExecutorService {
     return (await this.betaAnswer(owner)) === true;
   }
 
-  /** The builder fee on an algo's orders, tenths of a bp: a bot's from the bot ladder (botFeeFor), every other algo's the copy ladder's. */
+  /** The builder fee on an algo's orders, tenths of a bp: bots use botFee (0.2/0.1 bp), hosted algos use algoOrderFee (1.0/0.5 bp). */
   private async algoFee(a: AlgoRecord): Promise<number> {
     if (a.spec?.bot === true) return this.botFee(a.owner, await this.freshVolume(a.owner));
-    return this.copyFee(a.owner, await this.freshVolume(a.owner));
+    return this.algoOrderFee(a.owner, await this.freshVolume(a.owner));
   }
 
   /** The sink of an algo: the key this wallet registered for this executor, its fee (algoFee) as the builder. */
@@ -2102,10 +2110,9 @@ export class ExecutorService {
     if (key) return key;
     // A real bot runs while its wallet may run one: taken off the beta list, it is held (its quotes pulled) until it is back.
     // Only an explicit "not listed" holds it: a list that does not answer keeps the last known answer (A2).
-    if (a.spec?.bot === true && !a.spec.paper && !liveAlgosFor(this.cfg, a.owner)) {
-      if (a.spec.kind === 'hedge') {
-        if ((await this.hedgeAccess(a.owner, a.spec)) === false) return 'Held: hedges are early access, and neither wallet of it is on the beta list any more.';
-      } else if ((await this.betaAnswer(a.owner)) === false) return 'Held: real bots are for beta testers only, and this wallet is no longer on the beta list.';
+    // Hedges (spot and two-wallet OI pairs) are open to every wallet (owner 2026-12-10).
+    if (a.spec?.bot === true && !a.spec.paper && a.spec.kind !== 'hedge' && !liveAlgosFor(this.cfg, a.owner)) {
+      if ((await this.betaAnswer(a.owner)) === false) return 'Held: real bots are for beta testers only, and this wallet is no longer on the beta list.';
     }
     // A spot bot signs spot orders: the key must be registered on SoDEX's spot engine too (spotKeyProblem).
     const spot = isSpotSpec(a.spec);
@@ -2372,13 +2379,9 @@ export class ExecutorService {
     if (spec.kind === 'mm' || spec.kind === 'grid') await this.needOrderOverMinimum(spec.symbol, spec.orderUsd);
     // A hedge pair (owner 2026-11-14): its two legs are two wallets' own bots, each signed by its own wallet, each naming
     // the other - the runtime pairs only legs that name each other, so no wallet can attach itself to another's hedge.
+    // Open to every wallet (spot and futures pair OI hedges, owner 2026-12-10).
     if (spec.kind === 'hedge') {
       if (spec.shape === 'pair' && spec.partner === owner) throw new ApiError(400, 'partner', 'The second leg must be another wallet: one account cannot hold both sides of a market.');
-      // Early access: a real hedge needs the beta list - its own wallet, or for a pair one of the two (hedgeAccess). This
-      // opens real two-wallet pairs too (owner 2026-11-15); both legs only take from the book, never from each other.
-      if (!spec.paper && (await this.hedgeAccess(owner, spec)) !== true) {
-        throw new ApiError(403, 'hedge-beta', spec.shape === 'pair' ? 'Hedges are in early access: one of the two wallets must be on the beta list. Ask on Discord to join.' : 'Hedges are in early access: this wallet must be on the beta list. Ask on Discord to join.');
-      }
       await this.needOrderOverMinimum(spec.symbol, Math.min(spec.sliceUsd, spec.sizeUsd));
     }
     // A restart (feature 'bot-restart'): the bot it replaces is this wallet's own bot; a take-over keeps its market and mode.
@@ -2532,6 +2535,69 @@ export class ExecutorService {
     // A resume or a change while a VIP move runs is refused at once; a stop, a pause or a cancel always goes through.
     if ((accepted.payload.op === 'resume' || accepted.payload.op === 'update') && this.vipMoving(accepted.owner)) this.needNotMoved(accepted.owner);
     return this.serial(accepted.owner, () => this.algoActAccepted(accepted, ctx));
+  }
+
+  /**
+   * Internal Telegram button action (POST /internal/tg-action, authenticated by Server 1's internal token):
+   * executes pause, resume, or stop strictly on a bot/algo or copy owned by the verified Telegram-linked wallet.
+   */
+  async tgAction(raw: unknown): Promise<{
+    ok: true;
+    target: 'algo' | 'copy';
+    id: string;
+    action: 'pause' | 'resume' | 'stop';
+    status: string;
+    label: string;
+    isBot?: boolean;
+  }> {
+    const b = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const owner = typeof b.owner === 'string' && /^0x[0-9a-fA-F]{40}$/.test(b.owner) ? b.owner.toLowerCase() : '';
+    const target = b.target === 'algo' || b.target === 'copy' ? b.target : null;
+    const id = typeof b.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(b.id) ? b.id : '';
+    const action = b.action === 'pause' || b.action === 'resume' || b.action === 'stop' ? b.action : null;
+    if (!owner || !target || !id || !action) throw new ApiError(400, 'tg-action', 'Invalid Telegram action payload.');
+    const ctx: RequestContext = { viewerCountry: null };
+    const fail = (e: unknown): never => {
+      throw e instanceof ApiError ? e : new ApiError(409, 'state', e instanceof Error ? e.message : String(e));
+    };
+    return this.serial(owner, async () => {
+      if (target === 'algo') {
+        const a = this.algos.get(id);
+        if (!a || a.owner.toLowerCase() !== owner) throw new ApiError(404, 'algo', 'No such bot or algo order.');
+        const isBot = a.spec?.bot === true;
+        const specLabel = 'label' in a.spec && typeof a.spec.label === 'string' ? a.spec.label.trim() : '';
+        const label = specLabel || `${a.spec.symbol} ${a.spec.kind.toUpperCase()}`.trim();
+        let next: AlgoRecord;
+        if (action === 'pause') {
+          next = a.status === 'paused' ? a : await this.algos.pause(a.id).catch(fail);
+        } else if (action === 'resume') {
+          if (isBot) this.needNotMoved(owner);
+          if (!a.spec.paper) this.needNoBrake('algos');
+          this.needTerms(owner, ctx);
+          next = a.status === 'running' || a.status === 'scheduled' ? a : await this.algos.resume(a.id).catch(fail);
+        } else {
+          next = FINAL_STATUSES.has(a.status) ? a : await this.algos.cancel(a.id, {}).catch(fail);
+        }
+        this.deps.log.info('tg-action: algo updated', { owner, id: a.id, action, status: next.status });
+        return { ok: true, target: 'algo', id: a.id, action, status: next.status, label, isBot };
+      }
+      const s = this.runtime.get(id);
+      if (!s || s.owner.toLowerCase() !== owner) throw new ApiError(404, 'copy', 'No such copy.');
+      const label = `Copy ${s.settings.leader.address.slice(0, 6)}…${s.settings.leader.address.slice(-4)}`;
+      let next: Subscription;
+      if (action === 'pause') {
+        next = s.status === 'paused' ? s : await this.runtime.pause(s.id).catch(fail);
+      } else if (action === 'resume') {
+        if (!s.settings.paper) this.needNoBrake('copies');
+        this.needTerms(owner, ctx);
+        this.screen(owner, s.settings.leader.address);
+        next = s.status === 'active' ? s : await this.runtime.resume(s.id).catch(fail);
+      } else {
+        next = s.status === 'stopped' ? s : await this.runtime.stopCopy(s.id, { close: false }).catch(fail);
+      }
+      this.deps.log.info('tg-action: copy updated', { owner, id: s.id, action, status: next.status });
+      return { ok: true, target: 'copy', id: s.id, action, status: next.status, label };
+    });
   }
 
   /**

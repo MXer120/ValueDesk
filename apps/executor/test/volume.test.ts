@@ -92,7 +92,7 @@ test('fees: VIP and a program from the same read lower copy and bot fees; a prog
   await v.fresh(OWNER);
   const vfee = (spec: Record<string, unknown>) => (v.svc as unknown as { algoFee(a: { owner: string; spec: unknown }): Promise<number> }).algoFee({ owner: OWNER, spec });
   assert.equal(await vfee({ kind: 'mm', bot: true }), 1, 'VIP: the lowest bot step');
-  assert.equal(await vfee({ kind: 'twap' }), 10, 'VIP: the lowest copy step');
+  assert.equal(await vfee({ kind: 'twap' }), 5, 'VIP: the lowest hosted algo step (0.5 bp)');
   v.cleanup();
 });
 
@@ -114,7 +114,7 @@ test('fees: the invite welcome and fee credits come with a budget - the lowered 
   assert.equal(await s.algoFee({ owner: OWNER, spec: { kind: 'mm', bot: true } }), 0, '$600 of $1,000 used');
   s.noteFill(OWNER, 'copy', 400, Date.now());
   assert.equal(await s.algoFee({ owner: OWNER, spec: { kind: 'mm', bot: true } }), 2, 'used up: the bot ladder (0.2 bp), until a read says more is left');
-  assert.equal(await s.algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 25, 'copy and algos too');
+  assert.equal(await s.algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 10, 'hosted algo ladder (1.0 bp)');
   cleanup();
 
   // Credits: $1 of credit; a dollar of a copy order uses 2.4 bp of it.
@@ -128,13 +128,13 @@ test('fees: the invite welcome and fee credits come with a budget - the lowered 
   cs.noteFill(OWNER, 'copy', 4_000, Date.now()); // $0.96 of the $1
   assert.equal(await cs.algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 1);
   cs.noteFill(OWNER, 'bots', 2_000, Date.now()); // $0.06 more: over
-  assert.equal(await cs.algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 25, 'the credit is used up');
+  assert.equal(await cs.algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 10, 'the credit is used up');
   c.cleanup();
 
   // A budget that cannot be read: no lowered fee at all.
   const bad = make(() => ({ status: 200, body: { ok: true, usd: 50_000, days: 14, vip: false, fees: { copy: { fee: 0, until, budget: { capUsd: 'lots' } }, bots: null } } }));
   await bad.fresh(OWNER);
-  assert.equal(await (bad.svc as unknown as typeof s).algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 25);
+  assert.equal(await (bad.svc as unknown as typeof s).algoFee({ owner: OWNER, spec: { kind: 'twap' } }), 10);
   bad.cleanup();
 });
 

@@ -239,8 +239,8 @@ export class InviteStore {
     if (o.hasVolume) return { ok: false, code: 'has-volume' };
     // No loops: a wallet others joined already joins nobody (and so a chain only ever grows downwards).
     if (this.hasReferrals(wallet)) return { ok: false, code: 'has-referrals' };
-    // SoDEX's weekly quota per code; a join SoDEX made itself passed SoDEX's.
-    if ((o.via ?? 'signed') !== 'sodex' && this.joinsThisWeek(by, now) >= INVITES_PER_WEEK) return { ok: false, code: 'limit' };
+    // ValueDesk has no weekly join cap when INVITES_PER_WEEK is null; a join SoDEX made itself is never refused either.
+    if (INVITES_PER_WEEK !== null && (o.via ?? 'signed') !== 'sodex' && this.joinsThisWeek(by, now) >= INVITES_PER_WEEK) return { ok: false, code: 'limit' };
     try {
       this.db.prepare('INSERT INTO joins (wallet, inviter, code, at, nonce, issued_at, expires_at, chain_id, signature, welcome, vip_until, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(wallet, by, j.code, now, j.nonce, Number(j.issuedAt), Number(j.expiresAt), j.chainId, j.signature, o.welcome ? 1 : 0, o.vipUntil ?? null, o.via ?? 'signed');

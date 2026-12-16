@@ -38,7 +38,6 @@ function Steps({ me, vip }: { me: InviteMe | null; vip: boolean }) {
   const c = me?.credits;
   const rates = sharesFor(vip);
   const gold = vip ? 'vip-text' : undefined;
-  const open = me?.vipCode === true;
   return (
     <section className="rf-steps" aria-label="How referrals work">
       <article>
@@ -62,10 +61,10 @@ function Steps({ me, vip }: { me: InviteMe | null; vip: boolean }) {
             <svg viewBox="0 0 20 160" preserveAspectRatio="none" aria-hidden="true"><path d="M4 0v56l12 14v50L4 134v26" /></svg>
             <ul>
               <li className="rf-ok"><Icon name="check" size={16} />${REFERRED_START_USD / 1000}K fee tier at once</li>
-              <li className={open ? 'rf-ok is-vip' : 'rf-ok is-locked'}>{open ? <Icon name="star" size={16} /> : <Lock />}<span className={open ? 'vip-text' : undefined}>VIP {VIP_CODE_DAYS} days{open ? '' : ", with a VIP's code"}</span></li>
+              <li className="rf-ok is-vip"><Icon name="star" size={16} /><span className="vip-text">VIP {VIP_CODE_DAYS} days</span></li>
             </ul>
           </div>
-          <p className="rf-vipnote">{open ? <span className="vip-text">Unlocked by your code</span> : ''}</p>
+          <p className="rf-vipnote"><span className="vip-text">Included with every invite link</span></p>
         </div>
       </article>
       <article>
@@ -141,7 +140,8 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
           <div className="rf-pays__g">
             <h3>They get</h3>
             <ul>
-              <Pay v={`$${REFERRED_START_USD / 1000}K`} t="Fee tier from the first trade" />
+              <Pay v={`${VIP_CODE_DAYS}d VIP`} t="VIP fees & servers" gold />
+              <Pay v={`$${REFERRED_START_USD / 1000}K`} t="Fee tier from trade 1" />
               <Pay v="+5%" t="SoPoints" sodex={YOU_GET[0]!.source.url} />
             </ul>
           </div>

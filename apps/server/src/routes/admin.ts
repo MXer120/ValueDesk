@@ -43,6 +43,7 @@
  * log (admin/store.ts).
  */
 import { inviteService } from './invites.js';
+import { tgAlertService } from './tgAlerts.js';
 import { vipBox } from '../ops/vipBox.js';
 import { CODE_RE, OURS_CODE, VIP_CODE_DAYS, normCode } from '../invites/claim.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -801,6 +802,27 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions 
     const card = store().moveBoardCard(id, status, { owner: s.wallet }, {}, now());
     store().audit({ kind: 'board.move', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { id, status } }, now());
     return { ok: true, card, cards: store().boardCards() };
+  });
+
+  app.post('/api/admin/announce', { bodyLimit: 16 * 1024 }, async (req, reply) => {
+    const b = bodyOf(req);
+    const title = typeof b.title === 'string' ? b.title.replace(/\s+/g, ' ').trim() : '';
+    const body = typeof b.body === 'string' ? b.body.trim() : '';
+    const link = typeof b.link === 'string' && /^https?:\/\//.test(b.link.trim()) ? b.link.trim().slice(0, 300) : null;
+    if (!title || title.length > 200) return reply.code(400).send({ ok: false, error: 'title must be 1 to 200 characters' });
+    if (body.length > 2000) return reply.code(400).send({ ok: false, error: 'body must be at most 2000 characters' });
+    const s = session(req);
+    const t = now();
+    const r = await tgAlertService().publishAnnouncement({
+      source: 'valuedesk',
+      extId: `vd-admin:${t}:${Math.random().toString(36).slice(2, 8)}`,
+      title,
+      body,
+      link,
+      createdBy: s.wallet,
+    });
+    store().audit({ kind: 'announce.publish', ok: true, wallet: s.wallet, client: clientKey(req.ip), country: countryOf(req), detail: { id: r.item.id, title, sent: r.sent } }, t);
+    return { ok: true, announcement: r.item, sent: r.sent };
   });
 
   app.post('/api/admin/audit', { bodyLimit: 1024 }, async (req) => {

@@ -244,6 +244,8 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/feed/account upstream',
       'GET /api/health read',
       'GET /api/vs/activity/coverage read',
+      'GET /api/vs/alerts/telegram/me read',
+      'GET /api/vs/announcements read',
       'GET /api/vs/beta/listed read',
       'GET /api/vs/bots/access read',
       'GET /api/vs/bots/markets read',
@@ -313,6 +315,7 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'GET /api/vs/whales read',
       'GET /ws/liq read',
       'POST /api/admin/analytics admin',
+      'POST /api/admin/announce admin',
       'POST /api/admin/audit admin',
       'POST /api/admin/beta admin',
       'POST /api/admin/beta/add admin',
@@ -344,6 +347,10 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'POST /api/admin/users admin',
       'POST /api/beta/session auth',
       'POST /api/vs/a write',
+      'POST /api/vs/alerts/telegram/link write',
+      'POST /api/vs/alerts/telegram/prefs write',
+      'POST /api/vs/alerts/telegram/test write',
+      'POST /api/vs/alerts/telegram/unlink write',
       'POST /api/vs/client-errors write',
       'POST /api/vs/feedback write',
       'POST /api/vs/feedback/poll write',
@@ -355,6 +362,7 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
       'POST /api/vs/inbox/list write',
       'POST /api/vs/indexes/publish write',
       'POST /api/vs/indexes/unpublish write',
+      'POST /api/vs/internal/tg-notice write',
       'POST /api/vs/invites/join write',
       'POST /api/vs/sodex-auth/nonce auth',
       'POST /api/vs/sodex-auth/verify auth',
@@ -369,7 +377,7 @@ test('the allow-list is exactly docs/ARCH-traffic.md section 5', () => {
     ],
   );
   // Nothing is left marked provisional: the list is final.
-  for (const r of HOSTED_ROUTES) assert.deepEqual(Object.keys(r).filter((k) => !['method', 'url', 'cls', 'upstreamWhen'].includes(k)), [], r.url);
+  for (const r of HOSTED_ROUTES) assert.deepEqual(Object.keys(r).filter((k) => !['method', 'url', 'cls', 'upstreamWhen', 'internal'].includes(k)), [], r.url);
 });
 
 test('the allow-list holds no custodial, per-user, diagnostic or websocket route', () => {
@@ -386,7 +394,8 @@ test('the allow-list holds no custodial, per-user, diagnostic or websocket route
     // and a signed-in wallet keeps its own algos' and copies' notices in its inbox (ops/inbox.ts).
     if (r.url === '/api/vs/feedback/image') assert.ok(r.method === 'GET' && r.cls === 'read', r.url);
     else if (r.url === '/api/vs/feedback/session') assert.ok(r.method === 'POST' && r.cls === 'auth', r.url);
-    else if (r.url.startsWith('/api/vs/feedback') || r.url.startsWith('/api/vs/inbox/') || r.url === '/api/vs/client-errors' || r.url === '/api/vs/a' || r.url === '/api/vs/username' || r.url === '/api/vs/username/change' || r.url === '/api/vs/indexes/publish' || r.url === '/api/vs/indexes/unpublish' || r.url === '/api/vs/invites/join' || r.url === '/api/vs/sopoints/log' || r.url === '/api/vs/sopoints/estimate') assert.ok(r.method === 'POST' && r.cls === 'write', r.url);
+    else if (r.url === '/api/vs/alerts/telegram/me') assert.ok(r.method === 'GET' && r.cls === 'read', r.url);
+    else if (r.url.startsWith('/api/vs/feedback') || r.url.startsWith('/api/vs/inbox/') || r.url.startsWith('/api/vs/alerts/telegram/') || r.url === '/api/vs/internal/tg-notice' || r.url === '/api/vs/client-errors' || r.url === '/api/vs/a' || r.url === '/api/vs/username' || r.url === '/api/vs/username/change' || r.url === '/api/vs/indexes/publish' || r.url === '/api/vs/indexes/unpublish' || r.url === '/api/vs/invites/join' || r.url === '/api/vs/sopoints/log' || r.url === '/api/vs/sopoints/estimate') assert.ok(r.method === 'POST' && r.cls === 'write', r.url);
     // The owner's admin suite (routes/admin.ts): POST only, its own class (the suite's Origin, its own limits).
     else if (r.url.startsWith('/api/admin/')) assert.ok(r.method === 'POST' && r.cls === 'admin', r.url);
     // The beta channel's sign-in (routes/beta.ts, beta API only): a wallet's free signature, cls auth.
@@ -958,4 +967,26 @@ test('every admin route routes/admin.ts registers is on the production allowlist
   assert.ok(registered.length > 10, 'read the routes');
   const allowed = new Set(routes.filter((r) => r.method === 'POST').map((r) => r.url));
   assert.deepEqual(registered.filter((u) => !allowed.has(u)), []);
+});
+
+test('gates: internal Telegram notice POST passes without browser Origin when carrying X-Internal-Token, but rejects foreign Origins and missing tokens', async () => {
+  const app = Fastify();
+  const cfg = { enabled: true, trustProxy: false as const, originSecrets: ['0123456789abcdef0123456789abcdef'], limits: DEFAULT_LIMITS };
+  installHostedGate(app, { cfg, site: ['https://valuedesk.so'] });
+  app.post('/api/vs/internal/tg-notice', async () => ({ ok: true }));
+  app.post('/api/vs/alerts/telegram/link', async () => ({ ok: true }));
+  await app.ready();
+  const secret = { 'x-origin-verify': '0123456789abcdef0123456789abcdef', 'content-type': 'application/json' };
+  // Missing origin secret -> 403
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/internal/tg-notice', payload: '{}', headers: { 'x-internal-token': 't' } })).statusCode, 403);
+  // Missing X-Internal-Token and no Origin -> 403
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/internal/tg-notice', payload: '{}', headers: secret })).statusCode, 403);
+  // Foreign browser Origin even with X-Internal-Token -> 403
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/internal/tg-notice', payload: '{}', headers: { ...secret, origin: 'https://evil.example', 'x-internal-token': 't' } })).statusCode, 403);
+  // Server-to-server executor call (X-Origin-Verify + X-Internal-Token, no Origin) -> 200
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/internal/tg-notice', payload: '{}', headers: { ...secret, 'x-internal-token': 't' } })).statusCode, 200);
+  // User browser POST to /api/vs/alerts/telegram/link requires site Origin -> 200 with site, 403 without
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/alerts/telegram/link', payload: '{}', headers: secret })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/vs/alerts/telegram/link', payload: '{}', headers: { ...secret, origin: 'https://valuedesk.so' } })).statusCode, 200);
+  await app.close();
 });

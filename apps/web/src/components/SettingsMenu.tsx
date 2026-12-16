@@ -58,6 +58,8 @@ export function useSettingsBadge(address: string | null): { profile: boolean; an
   return { profile: wants && !profileSeen(address!), anyHidden };
 }
 
+const SETTINGS_SECTIONS = new Set<Section>(['profile', 'alerts', 'privacy', 'layout', 'trading', 'security', 'news', 'players', 'legal', 'help']);
+
 /** With `trigger` off only the window is here: it opens by openSettings() (the wallet menu, More). */
 export function SettingsMenu({ hasLayout, dashLocked, address = null, trigger = true }: { hasLayout: boolean; dashLocked: boolean; address?: string | null; trigger?: boolean }) {
   useReferral(address); // The one that reads it from SoDEX; the badges only look.
@@ -75,6 +77,20 @@ export function SettingsMenu({ hasLayout, dashLocked, address = null, trigger = 
   useEffect(() => { if (open) setMounted(true); }, [open]);
   /* Its code after the page's load event (and on a press of the gear): an open finds it in. */
   useEffect(() => prefetchAfterLoad(Window.preload), []);
+
+  // Deep-link support (e.g. https://valuedesk.so/?settings=alerts from Telegram alert buttons).
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      const want = url.searchParams.get('settings') as Section | null;
+      if (want && SETTINGS_SECTIONS.has(want)) {
+        url.searchParams.delete('settings');
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+        setSection(want);
+        setOpen(true);
+      }
+    } catch { /* ignore */ }
+  }, []);
 
   // Opened at a section from elsewhere (settingsBus.ts: a panel's right-click menu).
   useEffect(() => {

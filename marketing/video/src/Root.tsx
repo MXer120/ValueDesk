@@ -2,7 +2,7 @@ import React from 'react';
 import { ShareBot, ShareBotSq, ShareCopy, ShareCopySq, SharePortfolio, SharePortfolioHidden, SharePortfolioSq, ShareTrade, ShareTradeHidden, ShareTradeLoss, ShareTradeSq } from './launch/sharecards';
 import { PnlPortrait, PnlSquare, PnlStory, PnlWide } from './launch/pnlcards';
 import { BoxBoard, BoxMerge, BoxMergePage, BoxQqq, BoxTiers, BoxTotals, BoxWallet } from './launch/blindbox';
-import { XAvatar, XBanner, XBannerDesk, XBannerRead, XBlindBoxes, XPhoneRework, XPhoneSpeed, XSoPointsW11, XSoPointsW12, XBotsSpot, XBaseDeposit, XWeekendSpot, XThreeUpdates, XThreeUpdatesStage, XThreeUpdatesList, XBotsBtc24h, XBotsCost, XReferrals, XSoPointsLaunch, XBotsIntro, XBotsPublic, XSoPoints, XVipPost, XVipPostFees, XVipPostGold, XVipPostGoldFees, XVipPostGoldPop } from './launch/xbrand';
+import { XAvatar, XBanner, XBannerDesk, XBannerRead, XBlindBoxes, XTelegramAlerts, XPhoneRework, XPhoneSpeed, XSoPointsW11, XSoPointsW12, XBotsSpot, XBaseDeposit, XWeekendSpot, XThreeUpdates, XThreeUpdatesStage, XThreeUpdatesList, XBotsBtc24h, XBotsCost, XReferrals, XSoPointsLaunch, XBotsIntro, XBotsPublic, XSoPoints, XVipPost, XVipPostFees, XVipPostGold, XVipPostGoldFees, XVipPostGoldPop } from './launch/xbrand';
 import { XSpFitCost, XSpFitCurve, XSpFitForms, XSpFitSpot, XSpFitSpotBoth, XSpFitSpotS1, XSpFitWash } from './launch/sopointsFit';
 import { XFeeTiers } from './launch/feeTiers';
 import { Composition, Still } from 'remotion';
@@ -60,6 +60,7 @@ export const Root: React.FC = () => (
     <Still id="x-bots-btc-24h" component={XBotsBtc24h} width={1600} height={900} />
     <Still id="x-referrals" component={XReferrals} width={1600} height={900} />
     <Still id="x-blind-boxes" component={XBlindBoxes} width={1600} height={900} />
+    <Still id="x-telegram-alerts" component={XTelegramAlerts} width={1600} height={900} />
     <Still id="x-sopoints-launch" component={XSoPointsLaunch} width={1600} height={900} />
     <Still id="x-bots-public" component={XBotsPublic} width={1600} height={900} />
     <Still id="x-phone-rework" component={XPhoneRework} width={1600} height={900} />

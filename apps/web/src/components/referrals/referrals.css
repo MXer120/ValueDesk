@@ -503,9 +503,10 @@ html[data-theme='light'] .rf-page > .bots-col > .rf-claim .rf-cta:not(.is-green)
 .rf-usecode__got .dlg-label { margin: 4px 0 8px; }
 .rf-usecode__got .inv-perks { margin: 0; }
 .rf-usecode__got .inv-perks li { padding: 12px 14px; }
-/* the bar: the tiers as one, three and two */
-.rf-page .rf-pays { grid-template-columns: minmax(0, 3.4fr) minmax(0, 2fr); }
-.rf-pays .is-you ul { grid-auto-columns: auto; grid-auto-flow: column; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr); }
+/* the bar: the tiers as one, three and three */
+.rf-page .rf-pays { grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); }
+.rf-pays .is-you ul { grid-auto-columns: auto; grid-auto-flow: column; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) minmax(0, 1fr); }
+.rf-pays__g:not(.is-you) ul { grid-auto-columns: auto; grid-auto-flow: column; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.2fr) minmax(0, 0.72fr); }
 .rf-pays li b { white-space: nowrap; }
 @media (max-width: 1240px) { .rf-page .rf-pays { grid-template-columns: minmax(0, 1fr); } .rf-claim { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 20px 24px; } .rf-claim__t { grid-column: 1 / -1; } .rf-claim .rf-cta { grid-column: 1 / -1; } }
 @media (max-width: 720px) {
@@ -518,8 +519,9 @@ html[data-theme='light'] .rf-page > .bots-col > .rf-claim .rf-cta:not(.is-green)
   .rf-pays .is-you ul { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rf-page .rf-pays .is-you li, .rf-page .rf-pays .is-you li:nth-child(-n + 3) { grid-column: auto; }
   .rf-page .rf-pays .is-you li:first-child { grid-column: 1 / -1; }
-  .rf-pays__g:not(.is-you) ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rf-pays__g:not(.is-you) ul { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rf-page .rf-pays__g:not(.is-you) li { grid-column: auto; }
+  .rf-page .rf-pays__g:not(.is-you) li:first-child { grid-column: 1 / -1; }
   .rf-earn__bar .tf-seg.is-sm { height: 44px; }
   .rf-earn__bar .tf-seg__opt { padding: 0 12px; }
   .rf-earn__figs { gap: 6px 30px; }

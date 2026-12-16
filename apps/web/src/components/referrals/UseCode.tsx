@@ -54,10 +54,8 @@ export function UseCodeButton({ address, provider, me, sample = false }: { addre
 /* Sample data: a made-up SoDEX and ValueDesk. */
 const SIM_ME = { canJoin: true } as InviteMe;
 const SIM_CODES: Record<string, Verdict['state']> = { [OURS_CODE]: 'ok', FRIEND01: 'ok', ALPHA7: 'ok', FULLWEEK: 'ok', SAMPLE: 'own' };
-function simCheck(code: string, now = Date.now()): CodeCheck {
-  const d = new Date(now);
-  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7) + 7);
-  return { welcome: true, vipDays: code === 'FRIEND01' ? 7 : 0, ...(code === 'FULLWEEK' ? { fullUntil: monday } : {}) };
+function simCheck(_code: string): CodeCheck {
+  return { welcome: false, vipDays: 7 };
 }
 
 type Verdict = { code: string; state: 'asking' | 'ok' | 'bad' | 'silent' | 'own' };

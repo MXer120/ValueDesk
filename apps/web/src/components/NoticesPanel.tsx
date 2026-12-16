@@ -4,9 +4,11 @@
  * page's first render; the bell fetches it after the page's load event and on a hover or press, so it opens at once.
  * Moved here from Notices.tsx unchanged.
  */
-import { useRef, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { gradeOf, notices, subscribeNotices, type Notice } from '../notices';
+import { fetchAnnouncements, type AnnouncementItem } from '../alerts/tgAlerts';
 import { openFeedback } from '../feedback/FeedbackButton';
+import { openSettings } from '../settingsBus';
 import { renewKeyFromBell } from '../bots/routes';
 import { heldSession, signInFeedback } from '../feedback/session';
 import { syncNotices } from '../engineNotices';
@@ -52,6 +54,14 @@ export function NoticesPanel({ address, pinned, open, closing, onExited, close, 
   const list = useSyncExternalStore(subscribeNotices, notices, notices);
   const wallet = useWalletSnapshot();
   const [view, setView] = useStored<BellView>('vs.notices.view.v1', DEFAULT_VIEW);
+  const [bellTab, setBellTab] = useState<'alerts' | 'updates'>('alerts');
+  const [updates, setUpdates] = useState<AnnouncementItem[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    void fetchAnnouncements(10).then((items) => { if (alive) setUpdates(items); }).catch(() => {});
+    return () => { alive = false; };
+  }, [open]);
   viewUp.current = viewOpen;
   const viewBtn = useRef<HTMLButtonElement>(null);
   const owner = address?.toLowerCase() ?? null;
@@ -83,10 +93,25 @@ export function NoticesPanel({ address, pinned, open, closing, onExited, close, 
         onAnimationEnd={(e) => { if (closing && e.animationName === 'mo-pop-out') onExited(); }}
       >
         <div className="navnotes__head">
-          <span>Notifications</span>
-          <button ref={viewBtn} type="button" className={`navnotes__view${filtered ? ' is-on' : ''}`} aria-expanded={viewOpen} onClick={() => setViewOpen((v) => !v)}>
-            View
-          </button>
+          <span className="navnotes__tabs" role="tablist" aria-label="Notification feed">
+            <button type="button" role="tab" aria-selected={bellTab === 'alerts'} className={bellTab === 'alerts' ? 'is-on' : undefined} onClick={() => setBellTab('alerts')}>
+              Alerts
+            </button>
+            <button type="button" role="tab" aria-selected={bellTab === 'updates'} className={bellTab === 'updates' ? 'is-on' : undefined} onClick={() => setBellTab('updates')}>
+              Announcements
+            </button>
+          </span>
+          <span className="navnotes__acts">
+            <button type="button" className="navnotes__view navnotes__tg" title="Configure Telegram alerts" onClick={() => { close(); openSettings('alerts'); }}>
+              <svg viewBox="0 0 20 20" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17.2 3.6 2.8 9.4l5.3 1.9 1.9 5.3 7.2-13ZM8.1 11.3l9.1-7.7" /></svg>
+              Telegram
+            </button>
+            {bellTab === 'alerts' && (
+              <button ref={viewBtn} type="button" className={`navnotes__view${filtered ? ' is-on' : ''}`} aria-expanded={viewOpen} onClick={() => setViewOpen((v) => !v)}>
+                View
+              </button>
+            )}
+          </span>
         </div>
         <ViewPop open={viewOpen} anchor={viewBtn} onClose={() => setViewOpen(false)} onReset={() => setView(DEFAULT_VIEW)} resetDisabled={!filtered}>
           <Section label="Grade">
@@ -96,7 +121,33 @@ export function NoticesPanel({ address, pinned, open, closing, onExited, close, 
             <Seg<SourceView> value={view.source} onChange={(source) => setView({ ...view, source })} options={[['all', 'All'], ['trading', 'Algos + copies'], ['account', 'Account'], ['other', 'Other']]} cols={2} />
           </Section>
         </ViewPop>
-        {shown.length === 0 ? (
+        {bellTab === 'updates' ? (
+          updates.length === 0 ? (
+            <p className="navnotes__empty">No announcements yet.</p>
+          ) : (
+            <ul className="navnotes__list">
+              {updates.map((a) => (
+                <li key={a.id} className="navnotes__row">
+                  <span className={`navnotes__mark is-ann is-${a.source}`} aria-hidden="true">
+                    {a.source === 'valuedesk' ? 'VD' : a.source === 'sodex-maint' ? '!' : 'S'}
+                  </span>
+                  <span className="navnotes__copy">
+                    <span className="navnotes__k">{a.title}</span>
+                    {a.body && <span className="navnotes__b">{a.body}</span>}
+                    <span className="navnotes__t">
+                      {a.source === 'valuedesk' ? 'ValueDesk' : a.source === 'sodex-maint' ? 'Maintenance' : 'SoDEX'}
+                      {' · '}
+                      {new Date(a.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                      {a.link && (
+                        <> · <a className="navnotes__link" href={a.link} target="_blank" rel="noopener noreferrer">Open ↗</a></>
+                      )}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )
+        ) : shown.length === 0 ? (
           <p className="navnotes__empty">{list.length ? 'Nothing for this view.' : 'Nothing yet.'}</p>
         ) : (
           <ul className="navnotes__list">

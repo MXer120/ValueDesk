@@ -40,6 +40,7 @@ const ALL = {
   'x-bots-cost': 'valuedesk-post-bots-cost-14h-1600x900',
   'x-bots-btc-24h': 'valuedesk-post-bots-btc-cost-24h-1600x900',
   'x-referrals': 'valuedesk-post-referrals-launch-1600x900',
+  'x-telegram-alerts': 'valuedesk-post-telegram-alerts-1600x900',
   'x-sopoints-launch': 'valuedesk-post-sopoints-launch-1600x900',
   'x-bots-public': 'valuedesk-post-bots-public-1600x900',
   'x-phone-rework': 'valuedesk-post-phone-rework-1600x900',

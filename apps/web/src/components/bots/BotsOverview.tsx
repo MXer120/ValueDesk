@@ -23,6 +23,7 @@ import { PRACTICE_BOTS, STRATEGIES, STRATEGY_INFO, botFeeWords, costPerMillion, 
 import { useBotLatency } from '../../bots/data';
 import { hostedExecutor } from '../../copy/executor';
 import { goBots, type BotsView } from '../../bots/routes';
+import { openSettings } from '../../settingsBus';
 import { BotAvatar, BotIcon } from './BotIcon';
 import { LatencyChart, mergeRegions, type ChartMark } from './LatencyChart';
 import { MarketConditions } from './BotsRegime';
@@ -454,12 +455,15 @@ export function BotsOverview({ ctx, view }: { ctx: BotsCtx; view: BotsView }) {
           view={view}
           title="Bots"
           sub="Market makers running 24/7 in your SoDEX account."
-          actions={ready && !phone ? (
+          actions={ready ? (
             <>
-              {anyRunning && <StopMenu ctx={ctx} label="Stop all" held={heldAll} disabled={ctx.busy === 'all'} onPick={(how) => void ctx.stopAll(how)} />}
-              <Button variant="primary" icon="plus" onClick={() => (ctx.ready ? goBots({ page: 'new', market: null, kind: null }) : ctx.setup(true))}>New bot</Button>
+              <Button variant="secondary" icon="send" className="bots-tgbtn" onClick={() => openSettings('alerts')}>Telegram alerts</Button>
+              {!phone && anyRunning && <StopMenu ctx={ctx} label="Stop all" held={heldAll} disabled={ctx.busy === 'all'} onPick={(how) => void ctx.stopAll(how)} />}
+              {!phone && <Button variant="primary" icon="plus" onClick={() => (ctx.ready ? goBots({ page: 'new', market: null, kind: null }) : ctx.setup(true))}>New bot</Button>}
             </>
-          ) : undefined}
+          ) : (
+            <Button variant="secondary" icon="send" className="bots-tgbtn" onClick={() => openSettings('alerts')}>Telegram alerts</Button>
+          )}
         />
       </div>
 

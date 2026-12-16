@@ -70,6 +70,8 @@ export interface HostedRoute {
   cls: RateClass;
   /** Non-empty values of these query parameters move a GET into `upstream` as well. */
   upstreamWhen?: readonly string[];
+  /** Server-to-server internal POST authenticated by X-Internal-Token (no browser Origin header). */
+  internal?: true;
 }
 
 /**
@@ -201,6 +203,15 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   // A signed-in wallet's inbox: its browser-run algos' and copies' notices (ops/inbox.ts, routes/reports.ts).
   { method: 'POST', url: '/api/vs/inbox/add', cls: 'write' },
   { method: 'POST', url: '/api/vs/inbox/list', cls: 'write' },
+  // User Telegram alerts & announcements (routes/tgAlerts.ts, ops/tgAlerts.ts).
+  { method: 'GET', url: '/api/vs/alerts/telegram/me', cls: 'read' },
+  { method: 'POST', url: '/api/vs/alerts/telegram/link', cls: 'write' },
+  { method: 'POST', url: '/api/vs/alerts/telegram/prefs', cls: 'write' },
+  { method: 'POST', url: '/api/vs/alerts/telegram/test', cls: 'write' },
+  { method: 'POST', url: '/api/vs/alerts/telegram/unlink', cls: 'write' },
+  { method: 'GET', url: '/api/vs/announcements', cls: 'read' },
+  // Internal executor notice push for real-time Telegram alerts (requires X-Internal-Token; 404 without it).
+  { method: 'POST', url: '/api/vs/internal/tg-notice', cls: 'write', internal: true },
   { method: 'POST', url: '/api/vs/client-errors', cls: 'write' },
   // The app's own analytics, sent only after the visitor allowed it (routes/analytics.ts, ops/analyticsModel.ts).
   { method: 'POST', url: '/api/vs/a', cls: 'write' },
@@ -301,6 +312,7 @@ export const HOSTED_ROUTES: readonly HostedRoute[] = [
   { method: 'POST', url: '/api/admin/codes', cls: 'admin' },
   { method: 'POST', url: '/api/admin/codes/add', cls: 'admin' },
   { method: 'POST', url: '/api/admin/codes/remove', cls: 'admin' },
+  { method: 'POST', url: '/api/admin/announce', cls: 'admin' },
   // The beta channel's sign-in (routes/beta.ts): registered by the beta API only (VALUESCAN_CHANNEL=beta),
   // a 404 on the main one. A listed wallet's BetaSignIn for a 7-day token (beta/gate.ts).
   { method: 'POST', url: '/api/beta/session', cls: 'auth' },
@@ -751,7 +763,11 @@ export function installHostedGate(app: FastifyInstance, o: GateOptions): KeyedLi
     if (!route) return reply.code(404).send({ error: 'not found', source: 'server' });
     const repeated = repeatedParam(req.query);
     if (repeated) return reply.code(400).send({ error: `query parameter "${repeated}" is repeated`, source: 'validation' });
-    if (route.method === 'POST' && !isSiteOrigin(req.headers.origin, route.cls === 'admin' ? o.admin ?? [] : o.site)) {
+    const internalCall = route.internal === true
+      && req.headers.origin === undefined
+      && typeof req.headers['x-internal-token'] === 'string'
+      && req.headers['x-internal-token'].length > 0;
+    if (route.method === 'POST' && !internalCall && !isSiteOrigin(req.headers.origin, route.cls === 'admin' ? o.admin ?? [] : o.site)) {
       return reply.code(403).send({ error: 'origin not allowed', source: 'server' });
     }
     const who = clientKey(req.ip);

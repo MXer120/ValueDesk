@@ -1,10 +1,10 @@
 import { createLogger, defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { homedir, platform } from 'node:os';
+import { homedir, platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fromAppOrigin } from './src/devOrigin';
 import { thirdPartyLicences } from './tools/licenses.mjs';
@@ -440,6 +440,551 @@ function botsFixtures(): Plugin {
 }
 
 /**
+ * Dev only (VALUETRADE_DEV_API=prod): serves /api/vs/announcements (live SoDEX announcements + sample ValueDesk/maint
+ * items) and /api/vs/alerts/telegram/* interactively on localhost before Server 1 deploys the new routes. Never in a build.
+ */
+function devTgAlerts(): Plugin {
+  return {
+    name: 'vs-dev-tg-alerts',
+    apply: 'serve',
+    configureServer(server) {
+      if (!DEV_PROD) return;
+      // Read server-only local secrets from apps/web/.env.local (gitignored, never exposed to client bundle).
+      const localEnv: Record<string, string> = {};
+      try {
+        const p = fileURLToPath(new URL('./.env.local', import.meta.url));
+        if (existsSync(p)) {
+          for (const line of readFileSync(p, 'utf8').split(/\r?\n/)) {
+            const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+            if (m && m[1] && !line.trimStart().startsWith('#')) localEnv[m[1]] = m[2]!.replace(/^['"]|['"]$/g, '');
+          }
+        }
+      } catch { /* ignore */ }
+      const envVal = (k: string) => process.env[k]?.trim() || localEnv[k]?.trim() || '';
+      const devToken = () => envVal('USER_TELEGRAM_BOT_TOKEN') || envVal('ALERT_TELEGRAM_TOKEN');
+      let discoveredBotUser: string | null = envVal('USER_TELEGRAM_BOT_USERNAME').replace(/^@/, '') || null;
+      const devConfigured = () => /^\d{1,20}:[A-Za-z0-9_-]{20,80}$/.test(devToken());
+
+      const defaultPrefs = () => ({
+        enabled: true,
+        bots: { failed: true, stopped: true, paused: true, ended: true, closedOutside: true, keyExpiry: true, vip: true },
+        trading: { copyCritical: true, copyStatus: true, algo: true },
+        account: { deposit: true, withdraw: true, minUsd: 0 },
+        announcements: { valuedesk: true, sodex: true, sodexMaint: true },
+        custom: { minGrade: 'info', includePaper: false, markets: [], quietHours: { enabled: false, startHourUtc: 22, endHourUtc: 7, allowCritical: true } },
+      });
+
+      const tgPost = async <T = unknown>(method: string, body: Record<string, unknown>, timeoutMs = 8_000, signal?: AbortSignal): Promise<T | null> => {
+        const tok = devToken();
+        if (!tok) return null;
+        try {
+          const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+          const r = await fetch(`https://api.telegram.org/bot${tok}/${method}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: sig,
+          });
+          const j = (await r.json().catch(() => null)) as { ok?: boolean; result?: T } | null;
+          return r.ok && j?.ok ? (j.result ?? null) : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const ensureBotUser = async (): Promise<string | null> => {
+        if (discoveredBotUser) return discoveredBotUser;
+        if (!devConfigured()) return null;
+        const me = await tgPost<{ username?: string }>('getMe', {});
+        if (me?.username) discoveredBotUser = me.username;
+        return discoveredBotUser;
+      };
+
+      let annCache: { at: number; items: Array<Record<string, unknown>> } | null = null;
+      const refreshAnnouncements = async () => {
+        const now = Date.now();
+        const base: Array<Record<string, unknown>> = [
+          { id: 9001, source: 'valuedesk', extId: 'vd-dev-1', title: 'Spot & Futures OI Hedge Bots Open for Everyone', body: 'Run delta-neutral open-interest hedges on any SoDEX perp with two wallets or against spot collateral.', link: 'https://valuedesk.so/bots', createdAt: now - 35 * 60_000 },
+          { id: 9002, source: 'valuedesk', extId: 'vd-dev-2', title: 'Unlimited 7-Day VIP Referrals & 1.0 bp Hosted Algos', body: 'Every invite link now grants 7 days of VIP fees with no weekly limit, and hosted TWAP/VWAP/Chase orders start at 1.0 bp.', link: 'https://valuedesk.so/referrals', createdAt: now - 4 * 3_600_000 },
+        ];
+        try {
+          const r = await fetch('https://alpha-biz.sodex.dev/biz/announcements?page=1&size=8&lang=en', { signal: AbortSignal.timeout(4_000) });
+          const j = (await r.json()) as { code?: number; data?: { articles?: Array<{ id?: number; title?: string; createdAt?: number }> } };
+          if (j?.code === 0 && Array.isArray(j.data?.articles)) {
+            for (const a of j.data.articles.slice(0, 6)) {
+              if (!a.id || !a.title) continue;
+              const maint = /maint[ae]n|upgrade|downtime|suspen/i.test(a.title);
+              base.push({
+                id: a.id,
+                source: maint ? 'sodex-maint' : 'sodex',
+                extId: `sodex:${a.id}`,
+                title: a.title,
+                body: '',
+                link: `https://sodex.com/announcement?id=${a.id}`,
+                createdAt: a.createdAt ? a.createdAt * 1000 : now - 86_400_000,
+              });
+            }
+          }
+        } catch { /* fallback to base */ }
+        annCache = { at: now, items: base.sort((a, b) => Number(b.createdAt) - Number(a.createdAt)) };
+        return annCache.items;
+      };
+      // Pre-warm announcements & bot username on dev server boot
+      void refreshAnnouncements();
+      void ensureBotUser();
+
+      type DevSub = { chatId: string; username: string | null; firstName: string | null; linkedAt: number; prefs: Record<string, unknown> };
+      const stateFile = join(tmpdir(), 'valuedesk-dev-tg-alerts.json');
+      const subs = new Map<string, DevSub>();
+      const codes = new Map<string, { wallet: string; expiresAt: number }>();
+      let pollOffset = 0;
+
+      const loadState = () => {
+        try {
+          if (!existsSync(stateFile)) return;
+          const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as { pollOffset?: number; subs?: Record<string, DevSub> };
+          if (typeof raw.pollOffset === 'number' && Number.isFinite(raw.pollOffset)) pollOffset = raw.pollOffset;
+          if (raw.subs && typeof raw.subs === 'object') {
+            for (const [k, v] of Object.entries(raw.subs)) {
+              if (v && typeof v.chatId === 'string') subs.set(k.toLowerCase(), v);
+            }
+          }
+        } catch { /* start fresh */ }
+      };
+      const saveState = () => {
+        try {
+          writeFileSync(stateFile, JSON.stringify({ pollOffset, subs: Object.fromEntries(subs.entries()) }, null, 2));
+        } catch { /* ignore */ }
+      };
+      loadState();
+
+      const SITE = 'https://valuedesk.so';
+      const connectMarkup = () => ({
+        inline_keyboard: [[{ text: '🔗 Connect in ValueDesk ↗', url: `${SITE}/?settings=alerts` }]],
+      });
+      const welcomeMarkup = () => ({
+        inline_keyboard: [
+          [{ text: '🤖 Open Bots ↗', url: `${SITE}/bots` }, { text: '📋 Open Copy ↗', url: `${SITE}/copy` }],
+          [{ text: '⚙️ Alert settings ↗', url: `${SITE}/?settings=alerts` }, { text: '📊 Status', callback_data: 'tg:status' }],
+        ],
+      });
+      const statusMarkup = (muted: boolean) => ({
+        inline_keyboard: [
+          [
+            muted ? { text: '🔔 Resume alerts', callback_data: 'tg:unmute' } : { text: '🔕 Mute alerts', callback_data: 'tg:mute' },
+            { text: '⚙️ Alert settings ↗', url: `${SITE}/?settings=alerts` },
+          ],
+          [{ text: '🤖 Open Bots ↗', url: `${SITE}/bots` }, { text: '📋 Open Copy ↗', url: `${SITE}/copy` }],
+        ],
+      });
+      const testMarkup = (muted: boolean) => ({
+        inline_keyboard: [
+          [{ text: '🤖 Open Bots ↗', url: `${SITE}/bots` }, { text: '⚙️ Alert settings ↗', url: `${SITE}/?settings=alerts` }],
+          [
+            { text: '📊 Status', callback_data: 'tg:status' },
+            muted ? { text: '🔔 Resume alerts', callback_data: 'tg:unmute' } : { text: '🔕 Mute alerts', callback_data: 'tg:mute' },
+          ],
+          [{ text: '🧪 Try interactive bot controls', callback_data: 'tg:demo' }],
+        ],
+      });
+      const demoBotMarkup = (ref: string, state: 'active' | 'paused' | 'confirm-stop' | 'stopped', wasPaused = false) => {
+        if (state === 'stopped') {
+          return { inline_keyboard: [[{ text: '📊 View bot ↗', url: `${SITE}/bots` }, { text: '➕ New bot ↗', url: `${SITE}/bots/new` }]] };
+        }
+        if (state === 'confirm-stop') {
+          return {
+            inline_keyboard: [
+              [{ text: '⚠️ Confirm stop', callback_data: `ba:sc:${ref}` }, { text: 'Cancel', callback_data: `ba:${wasPaused ? 'xp' : 'x'}:${ref}` }],
+              [{ text: '📊 Open bot ↗', url: `${SITE}/bots` }],
+            ],
+          };
+        }
+        return {
+          inline_keyboard: [
+            [
+              state === 'paused' ? { text: '▶️ Resume bot', callback_data: `ba:r:${ref}` } : { text: '⏸ Pause bot', callback_data: `ba:p:${ref}` },
+              { text: '⏹ Stop bot', callback_data: `ba:s:${ref}` },
+            ],
+            [{ text: '📊 Open bot ↗', url: `${SITE}/bots` }, { text: '🔕 Mute alerts', callback_data: 'tg:mute' }],
+          ],
+        };
+      };
+
+      // Register Telegram "/" command menu on boot so users see every command directly in Telegram.
+      if (devConfigured()) {
+        void tgPost('setMyCommands', {
+          commands: [
+            { command: 'status', description: 'Check alert status and linked wallet' },
+            { command: 'mute', description: 'Pause Telegram alerts' },
+            { command: 'unmute', description: 'Resume Telegram alerts' },
+            { command: 'test', description: 'Send a test alert with interactive buttons' },
+            { command: 'demo', description: 'Try interactive Pause/Resume/Stop bot buttons' },
+            { command: 'help', description: 'Show available commands' },
+            { command: 'disconnect', description: 'Unlink this Telegram chat from ValueDesk' },
+          ],
+        });
+      }
+
+      // Live Telegram bot long-poller in dev (instant <150 ms response, just like production!).
+      let pollStopped = false;
+      const pollAbort = new AbortController();
+      type DevTgBtn = { text: string; url?: string; callback_data?: string };
+      type DevTgUpdate = {
+        update_id?: number;
+        message?: { message_id?: number; chat?: { id?: number | string }; from?: { username?: string; first_name?: string }; text?: string };
+        callback_query?: { id?: string; data?: string; message?: { message_id?: number; chat?: { id?: number | string }; reply_markup?: { inline_keyboard?: DevTgBtn[][] } } };
+      };
+      const pollOnce = async (): Promise<boolean> => {
+        if (!devConfigured() || pollStopped) return false;
+        const updates = await tgPost<DevTgUpdate[]>(
+          'getUpdates',
+          { offset: pollOffset, timeout: 20, allowed_updates: ['message', 'callback_query'] },
+          30_000,
+          pollAbort.signal,
+        );
+        if (!Array.isArray(updates)) return false;
+        if (updates.length > 0) {
+          for (const u of updates) {
+              if (typeof u.update_id === 'number') pollOffset = Math.max(pollOffset, u.update_id + 1);
+              if (u.callback_query) {
+                const cb = u.callback_query;
+                const cbId = cb.id ?? '';
+                const data = (cb.data ?? '').trim();
+                const chatId = cb.message?.chat?.id !== undefined ? String(cb.message.chat.id) : '';
+                const msgId = cb.message?.message_id;
+                const found = Array.from(subs.entries()).find(([, s]) => s.chatId === chatId);
+                if (!cbId || !chatId) continue;
+                if (data === 'tg:demo') {
+                  const label = found ? `${found[0].slice(0, 6)}…${found[0].slice(-4)}` : 'Preview wallet';
+                  await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'Sent interactive bot preview' });
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: `🟡 ValueDesk Bot [Preview]\nBTC-USD Market Maker — spread widened\nTry Pause, Resume, or 2-tap Stop below.\nWallet: ${label} · ${SITE}/bots`,
+                    reply_markup: demoBotMarkup('demo_btc_mm', 'active'),
+                  });
+                  continue;
+                }
+                const bm = /^ba:(p|r|s|sc|xp|x):([A-Za-z0-9_-]{1,40})$/.exec(data);
+                if (bm && typeof msgId === 'number') {
+                  const op = bm[1]!;
+                  const ref = bm[2]!;
+                  if (op === 'p') {
+                    await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: '⏸ Paused BTC-USD Market Maker (preview)' });
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: demoBotMarkup(ref, 'paused') });
+                  } else if (op === 'r') {
+                    await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: '▶️ Resumed BTC-USD Market Maker (preview)' });
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: demoBotMarkup(ref, 'active') });
+                  } else if (op === 's') {
+                    const wasPaused = (cb.message?.reply_markup?.inline_keyboard ?? []).some((row) => row.some((b) => b.callback_data === `ba:r:${ref}`));
+                    await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'Tap Confirm stop to stop it.' });
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: demoBotMarkup(ref, 'confirm-stop', wasPaused) });
+                  } else if (op === 'x' || op === 'xp') {
+                    await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'Cancelled' });
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: demoBotMarkup(ref, op === 'xp' ? 'paused' : 'active') });
+                  } else if (op === 'sc') {
+                    await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: '⏹ Stopped BTC-USD Market Maker (preview)' });
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: demoBotMarkup(ref, 'stopped') });
+                    await tgPost('sendMessage', {
+                      chat_id: chatId,
+                      text: '⏹ Stopped BTC-USD Market Maker (preview) via Telegram.',
+                      reply_markup: demoBotMarkup(ref, 'stopped'),
+                    });
+                  }
+                  continue;
+                }
+                if (!found) {
+                  await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'No wallet linked yet. Connect in ValueDesk → Settings → Telegram alerts.', show_alert: true });
+                  continue;
+                }
+                const [w, s] = found;
+                if (data === 'tg:status') {
+                  await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'Showing alert status' });
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: `ValueDesk Alerts Status\nWallet: ${w.slice(0, 6)}…${w.slice(-4)}\nDelivery: ${s.prefs.enabled ? 'ACTIVE' : 'MUTED'}`,
+                    reply_markup: statusMarkup(!s.prefs.enabled),
+                  });
+                } else if (data === 'tg:mute' || data === 'tg:unmute') {
+                  const enable = data === 'tg:unmute';
+                  s.prefs.enabled = enable;
+                  saveState();
+                  await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: enable ? '🔔 Alerts resumed' : '🔕 Alerts muted' });
+                  const kb = cb.message?.reply_markup?.inline_keyboard;
+                  if (kb && typeof msgId === 'number') {
+                    const nextKb = kb.map((row) => row.map((b) =>
+                      b.callback_data === 'tg:mute' || b.callback_data === 'tg:unmute'
+                        ? (enable ? { text: '🔕 Mute alerts', callback_data: 'tg:mute' } : { text: '🔔 Resume alerts', callback_data: 'tg:unmute' })
+                        : b,
+                    ));
+                    await tgPost('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: nextKb } });
+                  }
+                } else {
+                  await tgPost('answerCallbackQuery', { callback_query_id: cbId, text: 'Done' });
+                }
+                continue;
+              }
+              const msg = u.message;
+              const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
+              const text = (msg?.text ?? '').trim();
+              if (!chatId || !text) continue;
+              const cmdMatch = /^\/([a-z_]+)(?:@[A-Za-z0-9_]{3,64})?(?:\s+([\s\S]*))?$/i.exec(text);
+              if (!cmdMatch) continue;
+              const cmd = cmdMatch[1]!.toLowerCase();
+              const arg = (cmdMatch[2] ?? '').trim();
+              const found = Array.from(subs.entries()).find(([, s]) => s.chatId === chatId);
+
+              if (cmd === 'start') {
+                if (arg.startsWith('link_')) {
+                  const entry = codes.get(arg);
+                  if (entry && Date.now() < entry.expiresAt) {
+                    codes.delete(arg);
+                    const existing = subs.get(entry.wallet);
+                    subs.set(entry.wallet, {
+                      chatId,
+                      username: msg?.from?.username ?? null,
+                      firstName: msg?.from?.first_name ?? null,
+                      linkedAt: Date.now(),
+                      prefs: existing?.prefs ?? defaultPrefs(),
+                    });
+                    saveState();
+                    await tgPost('sendMessage', {
+                      chat_id: chatId,
+                      text: `✅ Connected to ValueDesk (${entry.wallet.slice(0, 6)}…${entry.wallet.slice(-4)}).\n\nYour bot, copy, transfer, and SoDEX maintenance alerts are now active. Customize them anytime in Settings → Telegram alerts.\n\nCommands: /status · /mute · /unmute · /test · /demo · /help · /disconnect`,
+                      reply_markup: welcomeMarkup(),
+                    });
+                  } else {
+                    await tgPost('sendMessage', {
+                      chat_id: chatId,
+                      text: 'That link code has expired. Open ValueDesk → Settings → Telegram alerts to generate a fresh QR / link.',
+                      reply_markup: connectMarkup(),
+                    });
+                  }
+                } else if (found) {
+                  const [w, s] = found;
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: `ValueDesk Alerts is connected to ${w.slice(0, 6)}…${w.slice(-4)} (${s.prefs.enabled ? 'ACTIVE' : 'MUTED'}).\nCommands: /status · /mute · /unmute · /test · /demo · /help · /disconnect`,
+                    reply_markup: welcomeMarkup(),
+                  });
+                } else {
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'Welcome to ValueDesk Alerts!\nTo link your wallet, open ValueDesk → Settings → Telegram alerts and scan the QR code or click Open Telegram.\n\nYou can also try /demo to preview interactive bot controls.',
+                    reply_markup: {
+                      inline_keyboard: [
+                        [{ text: '🔗 Connect in ValueDesk ↗', url: `${SITE}/?settings=alerts` }],
+                        [{ text: '🧪 Try interactive bot controls', callback_data: 'tg:demo' }],
+                      ],
+                    },
+                  });
+                }
+              } else if (cmd === 'demo') {
+                const label = found ? `${found[0].slice(0, 6)}…${found[0].slice(-4)}` : 'Preview wallet';
+                await tgPost('sendMessage', {
+                  chat_id: chatId,
+                  text: `🟡 ValueDesk Bot [Preview]\nBTC-USD Market Maker — spread widened\nTry Pause, Resume, or 2-tap Stop below.\nWallet: ${label} · ${SITE}/bots`,
+                  reply_markup: demoBotMarkup('demo_btc_mm', 'active'),
+                });
+              } else if (cmd === 'help') {
+                await tgPost('sendMessage', {
+                  chat_id: chatId,
+                  text: `ValueDesk Alerts Commands:\n/status — Check linked wallet & delivery status\n/mute — Pause Telegram alerts\n/unmute — Resume Telegram alerts\n/test — Send a test alert\n/demo — Try interactive Pause/Resume/Stop bot buttons\n/disconnect — Unlink this chat`,
+                  reply_markup: found ? welcomeMarkup() : connectMarkup(),
+                });
+              } else if (cmd === 'status') {
+                if (!found) {
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'No wallet linked yet. Open ValueDesk → Settings → Telegram alerts to connect.',
+                    reply_markup: connectMarkup(),
+                  });
+                } else {
+                  const [w, s] = found;
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: `ValueDesk Alerts Status\nWallet: ${w.slice(0, 6)}…${w.slice(-4)}\nDelivery: ${s.prefs.enabled ? 'ACTIVE' : 'MUTED'}`,
+                    reply_markup: statusMarkup(!s.prefs.enabled),
+                  });
+                }
+              } else if (cmd === 'mute' || cmd === 'unmute') {
+                if (!found) {
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'No wallet linked yet. Open ValueDesk → Settings → Telegram alerts to connect.',
+                    reply_markup: connectMarkup(),
+                  });
+                } else {
+                  const [, s] = found;
+                  const enable = cmd === 'unmute';
+                  s.prefs.enabled = enable;
+                  saveState();
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: enable ? '🔔 ValueDesk alerts resumed.' : '🔕 ValueDesk alerts muted. Tap below or send /unmute anytime to resume.',
+                    reply_markup: statusMarkup(!enable),
+                  });
+                }
+              } else if (cmd === 'test') {
+                if (!found) {
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'No wallet linked yet. Open ValueDesk → Settings → Telegram alerts to connect.',
+                    reply_markup: connectMarkup(),
+                  });
+                } else {
+                  const [w, s] = found;
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: `✅ ValueDesk Test Alert\nYour Telegram alerts are connected and working!\nWallet: ${w.slice(0, 6)}…${w.slice(-4)} · ${SITE}/?settings=alerts`,
+                    reply_markup: testMarkup(!s.prefs.enabled),
+                  });
+                }
+              } else if (cmd === 'stop' || cmd === 'disconnect') {
+                if (!found) {
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'No wallet was linked to this chat.',
+                    reply_markup: connectMarkup(),
+                  });
+                } else {
+                  subs.delete(found[0]);
+                  saveState();
+                  await tgPost('sendMessage', {
+                    chat_id: chatId,
+                    text: 'Disconnected from ValueDesk alerts.',
+                    reply_markup: { inline_keyboard: [[{ text: '🔗 Reconnect in ValueDesk ↗', url: `${SITE}/?settings=alerts` }]] },
+                  });
+                }
+              } else {
+                await tgPost('sendMessage', {
+                  chat_id: chatId,
+                  text: `Unknown command /${cmd}.\nTry /status, /mute, /unmute, /test, /demo, /help, or /disconnect.`,
+                  reply_markup: found ? welcomeMarkup() : connectMarkup(),
+                });
+              }
+          }
+          saveState();
+        }
+        return true;
+      };
+      if (devConfigured()) {
+        let retryMs = 2_000;
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        const loop = async () => {
+          if (pollStopped) return;
+          const ok = await pollOnce().catch(() => false);
+          retryMs = ok ? 2_000 : Math.min(retryMs * 2, 30_000);
+          if (!pollStopped) {
+            retryTimer = setTimeout(() => void loop(), ok ? 0 : retryMs);
+            retryTimer.unref?.();
+          }
+        };
+        void loop();
+        server.httpServer?.on('close', () => {
+          pollStopped = true;
+          pollAbort.abort();
+          if (retryTimer) clearTimeout(retryTimer);
+        });
+      }
+
+      const readBody = (req: NodeJS.ReadableStream): Promise<Record<string, unknown>> =>
+        new Promise((resolve) => {
+          const chunks: Buffer[] = [];
+          req.on('data', (c: Buffer) => chunks.push(c));
+          req.on('end', () => {
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>); }
+            catch { resolve({}); }
+          });
+        });
+      const walletFrom = (h: string | undefined): string | null => {
+        const m = /^Bearer (0x[0-9a-f]{40})\./i.exec(h?.trim() ?? '');
+        return m ? m[1]!.toLowerCase() : null;
+      };
+      const send = (res: import('node:http').ServerResponse, code: number, body: unknown) => {
+        res.statusCode = code;
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(JSON.stringify(body));
+      };
+      server.middlewares.use((req, res, next) => {
+        const url = req.url ?? '';
+        if (url.startsWith('/api/vs/announcements')) {
+          void (async () => {
+            const items = (!annCache || Date.now() - annCache.at > 5 * 60_000) ? await refreshAnnouncements() : annCache.items;
+            send(res, 200, { ok: true, announcements: items });
+          })();
+          return;
+        }
+        if (!url.startsWith('/api/vs/alerts/telegram/')) return next();
+        const w = walletFrom(req.headers.authorization);
+        if (!w) return send(res, 401, { ok: false, code: 'wallet', error: 'sign in with your wallet first' });
+        if (url === '/api/vs/alerts/telegram/me' && req.method === 'GET') {
+          void (async () => {
+            const botUsername = await ensureBotUser();
+            const sub = subs.get(w) ?? null;
+            send(res, 200, {
+              ok: true,
+              configured: devConfigured(),
+              botUsername,
+              linked: !!sub,
+              subscriber: sub ? { username: sub.username, firstName: sub.firstName, linkedAt: sub.linkedAt, prefs: sub.prefs } : null,
+            });
+          })();
+          return;
+        }
+        if (url === '/api/vs/alerts/telegram/link' && req.method === 'POST') {
+          void (async () => {
+            const botUsername = await ensureBotUser();
+            const code = `link_${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 6)}`;
+            const expiresAt = Date.now() + 15 * 60_000;
+            codes.set(code, { wallet: w, expiresAt });
+            send(res, 200, {
+              ok: true, configured: devConfigured(), botUsername, code,
+              deepLink: botUsername ? `https://t.me/${botUsername}?start=${code}` : null,
+              command: `/start ${code}`,
+              expiresAt,
+            });
+          })();
+          return;
+        }
+        if (url === '/api/vs/alerts/telegram/prefs' && req.method === 'POST') {
+          void readBody(req).then((b) => {
+            const sub = subs.get(w);
+            if (!sub) return send(res, 404, { ok: false, error: 'connect Telegram first' });
+            sub.prefs = (b.prefs ?? b) as Record<string, unknown>;
+            saveState();
+            send(res, 200, { ok: true, prefs: sub.prefs });
+          });
+          return;
+        }
+        if (url === '/api/vs/alerts/telegram/test' && req.method === 'POST') {
+          void (async () => {
+            const sub = subs.get(w);
+            if (!sub) return send(res, 404, { ok: false, error: 'connect Telegram first' });
+            if (devConfigured() && sub.chatId) {
+              const sent = await tgPost('sendMessage', {
+                chat_id: sub.chatId,
+                text: `✅ ValueDesk Test Alert\nYour Telegram alerts are connected and working!\nWallet: ${w.slice(0, 6)}…${w.slice(-4)} · ${SITE}/?settings=alerts`,
+                reply_markup: testMarkup(!sub.prefs.enabled),
+              });
+              if (!sent) return send(res, 502, { ok: false, error: 'Telegram rejected the message — check you have not blocked the bot.' });
+            }
+            send(res, 200, { ok: true, sent: true });
+          })();
+          return;
+        }
+        if (url === '/api/vs/alerts/telegram/unlink' && req.method === 'POST') {
+          subs.delete(w);
+          saveState();
+          return send(res, 200, { ok: true, linked: false });
+        }
+        return next();
+      });
+    },
+  };
+}
+
+/**
  * The site build's own two: the catalogues in parts, and the landing page's chunks, text and first index reads asked for
  * at once (the reads a page makes in its default view: src/firstReadDefaults.ts, built from the pages' own builders and
  * loaded by the plugin when a build starts - not imported here, so the dev server does not restart on every edit of
@@ -453,7 +998,7 @@ function siteBuildPlugins(): Plugin[] {
 export default defineConfig({
   customLogger: logger,
   // bootShell after routePreload: it rewrites the theme-boot.js tag routePreload places its own script after.
-  plugins: [react(), trackAppOrigin(), ...(ADMIN_PAGE ? [] : siteBuildPlugins()), bootShell({ webRoot: fileURLToPath(new URL('.', import.meta.url)) }), thirdPartyLicences(), devTestExecutor(), devInvites(), devSodexAuth(), devSopointsEstimate(), devNftFloors(), devLottery(), devSsiQuote(), devWealthRoutes(), botsFixtures()],
+  plugins: [react(), trackAppOrigin(), ...(ADMIN_PAGE ? [] : siteBuildPlugins()), bootShell({ webRoot: fileURLToPath(new URL('.', import.meta.url)) }), thirdPartyLicences(), devTestExecutor(), devInvites(), devSodexAuth(), devSopointsEstimate(), devNftFloors(), devLottery(), devSsiQuote(), devWealthRoutes(), botsFixtures(), devTgAlerts()],
   define: { __VS_BUILD__: JSON.stringify(buildId()) },
   /* No sticky hover on a touch screen: every rule styling a hovered element is behind @media (hover: hover)
      (tools/hover-media.mjs says which are left as they are, and why). Identical wherever a pointer can hover. */

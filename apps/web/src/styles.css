@@ -60,6 +60,9 @@
   /* What a green or red tinted button mixes over. */
   --mix-pos-base: #0b0d0c;
   --mix-neg-base: #0d0b0b;
+  /* Telegram brand blue (dark & light override in theme-light.css). */
+  --tg: #2AABEE;
+  --tg-ink: #2AABEE;
 
   /* THE HOME PAGE'S INK (owner 2026-11-25: the app takes the new landing page's colours; components/landing/home.css
      .h): near-black ink, warm chrome type, hairlines of light, the V's green as the one accent; the heat ramp's
@@ -603,9 +606,23 @@ button.navicon { position: relative; min-height: 0; }
 .navnotes__k { font-size: var(--fs-xs); color: var(--text); font-weight: 500; }
 .navnotes__b { color: var(--muted); font-size: var(--fs-micro); line-height: 1.4; }
 /* The head carries View (the grade / source filter, Notices.tsx); a row its time and where it came from; the inbox sign-in. */
-.navnotes__head { display: flex; align-items: center; justify-content: space-between; }
-.navnotes__view { min-height: 0; padding: 2px 8px; border: 1px solid transparent; border-radius: var(--radius-full); background: none; color: var(--muted); font-size: var(--fs-micro); letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; }
+.navnotes__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.navnotes__tabs { display: inline-flex; align-items: center; gap: 10px; }
+.navnotes__tabs button { min-height: 0; padding: 0; border: 0; background: none; color: var(--dim); font: inherit; font-size: var(--fs-micro); letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; transition: color 140ms; }
+.navnotes__tabs button:hover { color: var(--text); }
+.navnotes__tabs button.is-on { color: var(--text); font-weight: 600; }
+.navnotes__acts { display: inline-flex; align-items: center; gap: 4px; }
+.navnotes__view { min-height: 0; padding: 2px 8px; border: 1px solid transparent; border-radius: var(--radius-full); background: none; color: var(--muted); font-size: var(--fs-micro); letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; transition: background 140ms, color 140ms, border-color 140ms; }
 .navnotes__view:hover, .navnotes__view.is-on { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.navnotes__tg { display: inline-flex; align-items: center; gap: 4px; color: var(--tg-ink); background: color-mix(in srgb, var(--tg) 13%, transparent); border-color: color-mix(in srgb, var(--tg) 30%, transparent); }
+.navnotes__tg svg { color: var(--tg); flex: none; }
+.navnotes__tg:hover { color: var(--tg-ink); background: color-mix(in srgb, var(--tg) 22%, transparent); border-color: color-mix(in srgb, var(--tg) 48%, transparent); }
+.navnotes__mark.is-ann.is-valuedesk { color: var(--tg-ink); background: color-mix(in srgb, var(--tg) 16%, transparent); }
+.navnotes__mark.is-ann.is-sodex { color: var(--text); background: rgb(var(--ink) / 0.1); }
+.navnotes__mark.is-ann.is-sodex-maint { color: var(--neg-ink, var(--neg)); background: color-mix(in srgb, var(--neg) 16%, transparent); }
+.navnotes__link { color: var(--tg-ink); text-decoration: none; font-weight: 500; }
+.navnotes__link:hover { text-decoration: underline; }
+.bots-tgbtn svg { color: var(--tg); }
 .navnotes__t { color: var(--dim); font-size: var(--fs-micro); font-variant-numeric: tabular-nums; }
 .navnotes__mark.is-error { color: var(--neg); background: color-mix(in srgb, var(--neg) 16%, transparent); }
 .navnotes__mark.is-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }

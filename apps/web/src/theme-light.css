@@ -10,9 +10,11 @@ html[data-theme='light'] {
   --ink-solid: #000;
   --brand-ink: #141414;
   --scheme: light;
-  /* Green and red text on their own tinted pill. */
+  /* Green, red and Telegram blue text on their own tinted pill. */
   --pos-ink: #00553c;
   --neg-ink: #8e1f16;
+  --tg: #147DB8;
+  --tg-ink: #0E5E8C;
   --mix-pos-base: #ffffff;
   --mix-neg-base: #ffffff;
 

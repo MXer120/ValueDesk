@@ -234,7 +234,7 @@ export async function joinInvite(provider: Eip1193Provider, address: string, cod
 }
 
 /** A code whose joins of the week are taken, as SoDEX says it of its own. */
-export const fullText = (until: number): string => `This code took its ${INVITES_PER_WEEK} joins this week, SoDEX's limit. It takes new ones from ${new Date(until).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric' })}, 00:00 UTC.`;
+export const fullText = (until: number): string => `This code has reached its weekly limit${INVITES_PER_WEEK ? ` (${INVITES_PER_WEEK})` : ''}. It takes new joins from ${new Date(until).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric' })}, 00:00 UTC.`;
 
 /** A typed code, as the server (which asks SoDEX) knows it. */
 /** `fullUntil`: the code took its joins of the week (SoDEX's quota) until then. */

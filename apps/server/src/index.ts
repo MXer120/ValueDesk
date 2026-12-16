@@ -54,6 +54,8 @@ import { profileRoutes } from './routes/profiles.js';
 import { ProfileStore } from './profiles/store.js';
 import { vdIndexRoutes } from './routes/vdIndexes.js';
 import { inviteRoutes } from './routes/invites.js';
+import { tgAlertRoutes, tgAlertService } from './routes/tgAlerts.js';
+import { usesDedicatedUserBot } from './ops/tgAlerts.js';
 import { adminOriginsFrom } from './admin/auth.js';
 import { fetchExecutorHealth } from './admin/statusView.js';
 import { swr } from './admin/swr.js';
@@ -299,7 +301,13 @@ await app.register(sodexLotteryRoutes);
 // own signature, its SoDEX token passed through and never kept; and what boxes paid per tier, from the chain.
 await app.register(sodexLotteryUserRoutes());
 await app.register(boxRewardsRoutes({ file: joinPath(dataDir(), 'box-rewards.json') }));
-await app.register(reportRoutes);
+await app.register(reportRoutes, {
+  onNotices: (wallet: string, list: ReadonlyArray<Omit<import('./ops/inbox.js').InboxNotice, 'savedAt'>>) => {
+    const tg = tgAlertService();
+    for (const n of list) void tg.dispatchNotice({ ...n, owner: wallet }).catch(() => {});
+  },
+});
+await app.register(tgAlertRoutes);
 await app.register(statusRoutes);
 // The app's own analytics, after consent (routes/analytics.ts), and the owner's admin suite on
 // dev.valuedesk.so (routes/admin.ts) - off (404) until an admin password is set on this server.
@@ -656,7 +664,16 @@ if (proberEnabled(process.env, HOSTED)) {
     const { FeedbackStore } = await import('./ops/feedbackThreads.js');
     // ...and the status page's commands from the same chat (ops/statusTelegram.ts).
     const [{ statusTelegramHandler }, { StatusStore }] = await Promise.all([import('./ops/statusTelegram.js'), import('./ops/status.js')]);
-    startReplyPoller(new FeedbackStore(), { log: app.log, onCommand: statusTelegramHandler({ open: () => new StatusStore(), log: app.log }) });
+    const tg = tgAlertService();
+    startReplyPoller(new FeedbackStore(), {
+      log: app.log,
+      onCommand: statusTelegramHandler({
+        open: () => new StatusStore(),
+        log: app.log,
+        onAnnounce: (a) => tg.publishAnnouncement({ source: 'valuedesk', extId: a.extId, title: a.title, body: a.body, link: a.link ?? null, createdBy: 'telegram' }),
+      }),
+      ...(!usesDedicatedUserBot() ? { onUserMessage: (m) => tg.handleTelegramMessage(m), onCallbackQuery: (cb) => tg.handleTelegramCallback(cb) } : {}),
+    });
   }
 }
 

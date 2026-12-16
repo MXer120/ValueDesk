@@ -3,7 +3,6 @@
 export const mustTakeCode = (ref: string, hasAccount: boolean | null): boolean => ref === 'none' && hasAccount === false;
 
 /**
- * Two-wallet hedges run with real orders (owner 2026-11-15: "yes if 1 of the wallets is on beta"): hedges are early
- * access, and a pair needs one of its two wallets on the beta list (the executor's hedgeAccess decides).
+ * Spot and two-wallet futures OI hedges are open with real orders for every wallet (owner 2026-12-10).
  */
 export const HEDGE_PAIRS_LIVE = true;

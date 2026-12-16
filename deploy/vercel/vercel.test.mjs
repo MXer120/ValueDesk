@@ -1031,3 +1031,46 @@ test('the function: the own analytics of the app is a POST with the country and 
     await origin.close();
   }
 });
+
+test('the function: user Telegram alert routes pass GET/POST + Authorization never cached, while /internal/tg-notice stays closed at the public edge', async () => {
+  const seen = [];
+  const origin = await listen((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end('{"ok":true}');
+    });
+  });
+  try {
+    await withProxy({ VALUESCAN_ORIGIN_URL: `http://127.0.0.1:${origin.port}`, VALUESCAN_ORIGIN_SECRET: SECRET }, async (port) => {
+      const auth = { authorization: 'Bearer test-wallet-session-token', origin: 'https://valuedesk.so' };
+      // GET /me carries Authorization and is never CDN-cached
+      const me = await request(port, '/api/vs/alerts/telegram/me', { headers: auth });
+      assert.equal(me.status, 200);
+      assert.equal(me.headers['vercel-cdn-cache-control'], undefined);
+      assert.equal(seen.at(-1).headers.authorization, auth.authorization);
+      assert.equal(seen.at(-1).headers['x-origin-verify'], SECRET);
+
+      // POST /link, /prefs, /test, /unlink all pass through with Authorization, Content-Type, and JSON body
+      for (const path of ['/api/vs/alerts/telegram/link', '/api/vs/alerts/telegram/prefs', '/api/vs/alerts/telegram/test', '/api/vs/alerts/telegram/unlink']) {
+        const r = await request(port, path, { method: 'POST', body: '{"enabled":true}', headers: { ...auth, 'content-type': 'application/json' } });
+        assert.equal(r.status, 200, path);
+        assert.equal(seen.at(-1).method, 'POST', path);
+        assert.equal(seen.at(-1).headers.authorization, auth.authorization, path);
+        assert.equal(seen.at(-1).body, '{"enabled":true}', path);
+      }
+
+      // Public announcements GET works
+      const ann = await request(port, '/api/vs/announcements?limit=10');
+      assert.equal(ann.status, 200);
+
+      // Internal executor notice push is NOT exposed as a public POST at the Vercel edge
+      const internal = await request(port, '/api/vs/internal/tg-notice', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
+      assert.equal(internal.status, 405, 'internal executor hook must not accept public Vercel POSTs');
+    });
+  } finally {
+    await origin.close();
+  }
+});

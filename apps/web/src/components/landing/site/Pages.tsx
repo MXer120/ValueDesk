@@ -203,7 +203,7 @@ function BotTypes() {
         <p className="vd-row__k">OI hedge</p>
         <h3>Holds open interest, market-neutral.</h3>
         <p>A long and a short of the same size, in two wallets or against spot you hold. Both legs shrink before either nears its liquidation.</p>
-        <p className="vd-type__tags"><span>Perps</span><span>Perps + spot</span><span className="is-early">Early access</span></p>
+        <p className="vd-type__tags"><span>Perps</span><span>Perps + spot</span></p>
       </Reveal>
     </div>
   );

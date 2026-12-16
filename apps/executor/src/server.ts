@@ -336,6 +336,12 @@ export function createExecutorServer(svc: ExecutorService, cfg: ExecutorConfig, 
         if (!cfg.builderToken || !safeEqual(cfg.builderToken, token)) throw new ApiError(404, 'path', 'not found');
         return send(res, 200, { ok: true, stats: svc.infraStats() });
       }
+      // User Telegram alert inline buttons (server 1 asks, with its internal token): pause/resume/stop strictly for the linked wallet.
+      if (req.method === 'POST' && route === '/internal/tg-action') {
+        const token = String(req.headers['x-internal-token'] ?? '');
+        if (!cfg.builderToken || !safeEqual(cfg.builderToken, token)) throw new ApiError(404, 'path', 'not found');
+        return send(res, 200, await svc.tgAction(await readJson(req)));
+      }
       // VIP (vip.ts): the standard executor's move, followed by its owner; the VIP executor's internal import.
       if (req.method === 'GET' && route === '/vip/move') return send(res, 200, { job: svc.vipJob(svc.authenticate(bearer(req))) });
       if (req.method === 'POST' && route === '/internal/vip/import') {

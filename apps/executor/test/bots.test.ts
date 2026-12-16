@@ -14,6 +14,7 @@ import { BETA_VIP_DAYS, BOT_FEE, BOT_FEE_LADDER, BOT_FEE_VIP, COPY_FEE_LADDER, C
 import { loadConfig, type ExecutorConfig } from '../src/config.ts';
 import { ExecutorDb } from '../src/db.ts';
 import { Secrets } from '../src/secrets.ts';
+import { createExecutorServer } from '../src/server.ts';
 import { ApiError, ExecutorService } from '../src/service.ts';
 
 class Wallet {
@@ -86,8 +87,8 @@ test('bots: the executor advertises them and their fee ladder; a bot is charged 
   const fee = (spec: Record<string, unknown>) => (svc as unknown as { algoFee(a: Pick<AlgoRecord, 'owner' | 'spec'>): Promise<number> }).algoFee({ owner: '0x' + '1'.repeat(40), spec: spec as never });
   assert.equal(await fee({ kind: 'mm', bot: true }), BOT_FEE_LADDER[0]!.fee);
   assert.equal(await fee({ kind: 'dca', bot: true }), BOT_FEE_LADDER[0]!.fee, 'a bot DCA stored before they left the Bots page keeps the bot fee');
-  assert.equal(await fee({ kind: 'dca' }), COPY_FEE_LADDER[0]!.fee, 'a plain DCA stays on the copy ladder');
-  assert.equal(await fee({ kind: 'twap' }), COPY_FEE_LADDER[0]!.fee);
+  assert.equal(await fee({ kind: 'dca' }), 10, 'hosted algo orders pay 1.0 bp standard');
+  assert.equal(await fee({ kind: 'twap' }), 10);
   await cleanup();
 });
 
@@ -216,7 +217,7 @@ test('hedge: two wallets each start their own leg of a pair; a wallet cannot pai
   await cleanup();
 });
 
-test('hedge is early access (owner 2026-11-15): a real hedge needs the beta list itself - a pair one of its two wallets - even with bots open for all', async () => {
+test('spot and futures OI hedges are open to everyone (owner 2026-12-10): no beta list needed for either shape', async () => {
   const URL = { EXECUTOR_BUILDER_URL: 'http://127.0.0.1:9/api/vs/builder/volume', EXECUTOR_BUILDER_TOKEN: 't' };
   const a = new Wallet();
   const b = new Wallet();
@@ -226,30 +227,14 @@ test('hedge is early access (owner 2026-11-15): a real hedge needs the beta list
   const leg2 = (pairId: string) => ({ ...HEDGE, shape: 'pair', pairId, side: 'sell', role: 'partner', partner: a.address });
   const spot = { ...HEDGE, shape: 'spot', side: 'sell', pairId: null, partner: null };
   BETA = [];
-  BOTS_OPEN = true;
+  BOTS_OPEN = false;
   const { svc, cleanup } = make(URL);
   for (const w of [a, b]) svc.acceptTerms(w.sign(svc.executorId, 'accept-terms', TERMS), ctx);
-  // Bots are open for all, but neither wallet is listed: no real hedge, of either shape.
-  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: pair('pair-beta-0001'), seed: 1 }), ctx)), '403:hedge-beta');
-  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: spot, seed: 2 }), ctx)), '403:hedge-beta');
+  // Neither wallet is on the beta list, yet both spot and two-wallet OI hedges pass the access gate (stopping at key).
+  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: pair('pair-open-0001'), seed: 1 }), ctx)), '412:key');
+  assert.equal(await code(svc.algoStart(b.sign(svc.executorId, 'algo-start', { spec: leg2('pair-open-0001'), seed: 2 }), ctx)), '412:key');
+  assert.equal(await code(svc.algoStart(a.sign(svc.executorId, 'algo-start', { spec: spot, seed: 3 }), ctx)), '412:key');
   await cleanup();
-  // Only the second wallet is listed: both legs of the pair pass the gate (they stop at the key not registered yet).
-  BETA = [b.address];
-  BOTS_OPEN = false;
-  const two = make(URL);
-  for (const w of [a, b]) two.svc.acceptTerms(w.sign(two.svc.executorId, 'accept-terms', TERMS), ctx);
-  assert.equal(await code(two.svc.algoStart(a.sign(two.svc.executorId, 'algo-start', { spec: pair('pair-beta-0002'), seed: 3 }), ctx)), '412:key');
-  assert.equal(await code(two.svc.algoStart(b.sign(two.svc.executorId, 'algo-start', { spec: leg2('pair-beta-0002'), seed: 4 }), ctx)), '412:key');
-  // A spot hedge is one wallet: the unlisted one is refused, the listed one passes.
-  assert.equal(await code(two.svc.algoStart(a.sign(two.svc.executorId, 'algo-start', { spec: spot, seed: 5 }), ctx)), '403:hedge-beta');
-  assert.equal(await code(two.svc.algoStart(b.sign(two.svc.executorId, 'algo-start', { spec: spot, seed: 6 }), ctx)), '412:key');
-  await two.cleanup();
-  // The live test's own wallet needs no listing.
-  BETA = [];
-  const tester = make({ ...URL, EXECUTOR_LIVE_ALGOS_WALLETS: a.address });
-  tester.svc.acceptTerms(a.sign(tester.svc.executorId, 'accept-terms', TERMS), ctx);
-  assert.notEqual(await code(tester.svc.algoStart(a.sign(tester.svc.executorId, 'algo-start', { spec: pair('pair-beta-0003'), seed: 7 }), ctx)), '403:hedge-beta');
-  await tester.cleanup();
   BOTS_OPEN = undefined;
 });
 
@@ -270,4 +255,54 @@ test('bots: a running grid takes its take-profit and stop prices in place (2026-
   assert.ok(hs.kind === 'hedge' && hs.sizeUsd === 2_000 && hs.minLiqPct === 4);
   assert.equal(await code(up(h.algo.id, { minLiqPct: 9 })), '409:state', 'the buffer must stay under the grow-back buffer');
   await cleanup();
+});
+
+test('internal Telegram action: requires internal token, enforces strict owner check, and runs pause -> resume -> stop', async () => {
+  const { cfg, svc, cleanup } = make({ EXECUTOR_BUILDER_TOKEN: 'tg-exec-secret' });
+  const owner = new Wallet();
+  const stranger = new Wallet();
+  const ctx = { viewerCountry: 'SG' };
+  svc.acceptTerms(owner.sign(svc.executorId, 'accept-terms', TERMS), ctx);
+  const bot = await svc.algoStart(owner.sign(svc.executorId, 'algo-start', { spec: { ...MM, label: 'BTC Desk' }, seed: 9 }), ctx);
+
+  // Wrong owner is rejected with 404 (can never pause/stop another wallet's bot)
+  assert.equal(await code(svc.tgAction({ owner: stranger.address, target: 'algo', id: bot.algo.id, action: 'pause' })), '404:algo');
+  assert.equal(await code(svc.tgAction({ owner: owner.address, target: 'algo', id: bot.algo.id, action: 'invalid' })), '400:tg-action');
+
+  // HTTP route rejects missing or wrong X-Internal-Token with 404, accepts valid token
+  const http = createExecutorServer(svc, cfg, silent);
+  await new Promise<void>((r) => http.listen(0, '127.0.0.1', () => r()));
+  try {
+    const port = (http.address() as { port: number }).port;
+    const post = (headers: Record<string, string>, body: unknown) =>
+      fetch(`http://127.0.0.1:${port}/api/copy/v1/internal/tg-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+
+    const rUnauth = await post({}, { owner: owner.address, target: 'algo', id: bot.algo.id, action: 'pause' });
+    assert.equal(rUnauth.status, 404);
+    const rWrong = await post({ 'X-Internal-Token': 'nope' }, { owner: owner.address, target: 'algo', id: bot.algo.id, action: 'pause' });
+    assert.equal(rWrong.status, 404);
+
+    // Valid token: pause -> idempotent pause -> resume -> stop
+    const rPause = await post({ 'X-Internal-Token': 'tg-exec-secret' }, { owner: owner.address, target: 'algo', id: bot.algo.id, action: 'pause' });
+    assert.equal(rPause.status, 200);
+    const jPause = (await rPause.json()) as { ok: boolean; status: string; label: string; isBot: boolean };
+    assert.equal(jPause.ok, true);
+    assert.equal(jPause.status, 'paused');
+    assert.equal(jPause.label, 'BTC Desk');
+    assert.equal(jPause.isBot, true);
+
+    const rResume = await svc.tgAction({ owner: owner.address, target: 'algo', id: bot.algo.id, action: 'resume' });
+    assert.ok(rResume.status === 'running' || rResume.status === 'scheduled');
+
+    const rStop = await svc.tgAction({ owner: owner.address, target: 'algo', id: bot.algo.id, action: 'stop' });
+    assert.ok(rStop.status === 'cancelled' || rStop.status === 'done' || rStop.status === 'stopping');
+  } finally {
+    http.closeAllConnections?.();
+    await new Promise<void>((r) => http.close(() => r()));
+    await cleanup();
+  }
 });

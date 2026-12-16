@@ -67,6 +67,7 @@ const PATHS = {
   dock: <><rect x="3" y="4" width="14" height="12" rx="2.4" /><path d="M11.5 4v12" /><path d="M13.6 7.4h1.4M13.6 10h1.4" /></>,
   window: <><rect x="3" y="4" width="14" height="12" rx="2.4" /><rect x="6" y="7" width="8" height="6" rx="1.2" /></>,
   users: <><circle cx="8" cy="7.5" r="2.6" /><path d="M3.4 15.6c.6-2.4 2.4-3.6 4.6-3.6s4 1.2 4.6 3.6" /><path d="M12.8 5.2a2.4 2.4 0 0 1 0 4.6M14.6 12.4c1.2.5 1.9 1.6 2.2 3.2" /></>,
+  send: <path d="M17.2 3.6 2.8 9.4l5.3 1.9 1.9 5.3 7.2-13ZM8.1 11.3l9.1-7.7" />,
 } as const;
 export type IconName = keyof typeof PATHS;
 

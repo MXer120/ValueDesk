@@ -1133,3 +1133,169 @@ export const XBlindBoxes: React.FC = () => (
     </div>
   </AbsoluteFill>
 );
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/**
+ * Launch post (1600x900): Telegram alerts via @ValueDeskAlertsbot — bots & hedges, copy trading & algos,
+ * deposits & withdrawals, and ValueDesk / SoDEX announcements & maintenance.
+ */
+const TG_BLUE = '#2AABEE';
+const TG_GLOW = '42,171,238';
+const TG_AMBER = '#f2b84b';
+const TG_RED = '#f0616d';
+
+const TelegramPlane: React.FC<{ size?: number }> = ({ size = 24 }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} fill="#fff" style={{ display: 'block' }}>
+    <path d="M20.665 3.717 2.935 10.554c-1.21.486-1.203 1.161-.222 1.462l4.552 1.42 10.532-6.645c.498-.303.953-.14.579.192l-8.533 7.701h-.002l.002.001-.314 4.692c.46 0 .663-.211.921-.46l2.211-2.15 4.599 3.397c.848.467 1.457.227 1.668-.785l3.019-14.228c.309-1.239-.473-1.8-1.282-1.434Z" />
+  </svg>
+);
+
+const TG_USE_CASES: Array<{
+  tag: string;
+  tagColor: string;
+  tagBg: string;
+  dot: string;
+  time: string;
+  title: string;
+  sub: string;
+  highlight?: boolean;
+}> = [
+  {
+    tag: 'Bots & Hedges',
+    tagColor: TG_BLUE,
+    tagBg: 'rgba(42,171,238,0.16)',
+    dot: TG_BLUE,
+    time: 'now',
+    title: 'BTC Maker stopped · Loss limit hit',
+    sub: 'Errors, stops, liquidations, key expiry (14d → 1h) & VIP moves',
+    highlight: true,
+  },
+  {
+    tag: 'Copy & Algos',
+    tagColor: '#c9d1d9',
+    tagBg: 'rgba(255,255,255,0.08)',
+    dot: TG_BLUE,
+    time: '2m',
+    title: 'Copy alert · Leader closed ETH short',
+    sub: 'Copy halts, delistings, and TWAP / VWAP / Chase fills',
+  },
+  {
+    tag: 'Transfers',
+    tagColor: SIGNAL,
+    tagBg: 'rgba(0,180,129,0.16)',
+    dot: SIGNAL,
+    time: '8m',
+    title: 'Deposit credited · +$5,000 USDC',
+    sub: 'Instant deposit & withdrawal alerts with minimum amount filter',
+  },
+  {
+    tag: 'Status & News',
+    tagColor: TG_AMBER,
+    tagBg: 'rgba(242,184,75,0.15)',
+    dot: TG_RED,
+    time: '1h',
+    title: 'SoDEX upgrade scheduled · 02:00 UTC',
+    sub: 'Live maintenance windows, new listings & ValueDesk updates',
+  },
+];
+
+export const XTelegramAlerts: React.FC = () => (
+  <AbsoluteFill style={{ background: INK, overflow: 'hidden' }}>
+    <Ground />
+    <Dots cell={50} />
+    <Glints cell={50} color={TG_BLUE} at={[[2, 1, 3], [14, 16, 2], [30, 15, 1, true]]} />
+    <AbsoluteFill style={{ background: `radial-gradient(680px 540px at 1160px 440px, rgba(${TG_GLOW},0.19) 0%, rgba(${TG_GLOW},0) 100%)` }} />
+
+    {/* Left column: ValueDesk brand lockup, announcement pill, headline, subtitle, CTA */}
+    <div style={{ position: 'absolute', left: 120, top: 112, width: 620 }}>
+      <Lockup height={50} rule point={TG_BLUE} />
+      <div style={{ marginTop: 48, display: 'inline-flex', alignItems: 'center', gap: 12, padding: '9px 20px 9px 15px', borderRadius: 999, background: `rgba(${TG_GLOW},0.13)`, boxShadow: `inset 0 0 0 1px rgba(${TG_GLOW},0.38)` }}>
+        <span style={{ width: 11, height: 11, borderRadius: 99, background: TG_BLUE, boxShadow: `0 0 0 5px rgba(${TG_GLOW},0.24), 0 0 14px rgba(${TG_GLOW},0.9)` }} />
+        <span style={{ fontFamily: FONT_TEXT, fontWeight: 600, fontSize: 18, letterSpacing: '0.16em', color: TG_BLUE }}>NEW · TELEGRAM ALERTS</span>
+      </div>
+      <div style={{ marginTop: 26, fontFamily: FONT_DISPLAY, fontWeight: 600, fontSize: 82, lineHeight: 1.0, letterSpacing: '-0.045em', color: WHITE, whiteSpace: 'nowrap' }}>
+        Every alert,<br />straight to<br /><span style={{ color: TG_BLUE }}>Telegram.</span>
+      </div>
+      <div style={{ marginTop: 26, fontFamily: FONT_TEXT, fontSize: 25, lineHeight: 1.42, color: MUTED, whiteSpace: 'nowrap' }}>
+        Bots, copy trading, transfers, and SoDEX<br />maintenance — link once with a QR scan.
+      </div>
+      <div style={{ marginTop: 36, display: 'flex', alignItems: 'center', gap: 22 }}>
+        <span style={{ padding: '14px 28px', borderRadius: 999, background: WHITE, color: INK, fontFamily: FONT_TEXT, fontWeight: 600, fontSize: 23 }}>Turn on alerts</span>
+        <span style={{ fontFamily: FONT_TEXT, fontSize: 23, color: MUTED }}>{URL}</span>
+      </div>
+      <div style={{ marginTop: 32, display: 'flex', alignItems: 'center', gap: 11, fontFamily: FONT_TEXT, fontSize: 19, color: FAINT, whiteSpace: 'nowrap' }}>
+        <Mark size={20} point={TG_BLUE} /><span>@ValueDeskAlertsbot · Quiet hours &amp; custom filters.</span>
+      </div>
+    </div>
+
+    {/* Right column: angled frosted Telegram alerts showcase card */}
+    <div style={{ position: 'absolute', left: 790, top: 76, width: 690, height: 748, perspective: 2200 }}>
+      <div
+        style={{
+          position: 'relative',
+          width: '100%',
+          padding: '28px 30px 26px',
+          boxSizing: 'border-box',
+          borderRadius: 28,
+          background: 'linear-gradient(168deg, rgba(28,34,39,0.96), rgba(14,16,18,0.98) 72%)',
+          boxShadow: `0 0 0 1.2px rgba(${TG_GLOW},0.34), inset 0 1px 0 rgba(255,255,255,0.12), 0 46px 110px rgba(0,0,0,0.78), 0 0 80px rgba(${TG_GLOW},0.16)`,
+          transform: 'rotateY(-9deg) rotateX(3deg) rotateZ(-0.8deg)',
+        }}
+      >
+        {/* Bot header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 20, borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div style={{ width: 46, height: 46, borderRadius: 14, background: `linear-gradient(155deg, #5cc4f7, ${TG_BLUE})`, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: `0 8px 22px rgba(${TG_GLOW},0.38)` }}>
+              <TelegramPlane size={23} />
+            </div>
+            <div>
+              <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 600, fontSize: 24, letterSpacing: '-0.02em', color: WHITE }}>ValueDesk Alerts</div>
+              <div style={{ fontFamily: FONT_NUM, fontSize: 16, color: TG_BLUE, marginTop: 2 }}>@ValueDeskAlertsbot</div>
+            </div>
+          </div>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, padding: '6px 14px', borderRadius: 999, background: `rgba(${TG_GLOW},0.15)`, boxShadow: `inset 0 0 0 1px rgba(${TG_GLOW},0.32)`, fontFamily: FONT_TEXT, fontWeight: 600, fontSize: 15, letterSpacing: '0.08em', color: TG_BLUE }}>
+            <span style={{ width: 8, height: 8, borderRadius: 99, background: TG_BLUE }} />
+            CONNECTED
+          </span>
+        </div>
+
+        {/* 4 real use-case notification rows */}
+        <div style={{ marginTop: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {TG_USE_CASES.map((item) => (
+            <div
+              key={item.tag}
+              style={{
+                padding: '17px 20px',
+                borderRadius: 18,
+                background: item.highlight ? `rgba(${TG_GLOW},0.10)` : 'rgba(255,255,255,0.04)',
+                boxShadow: item.highlight
+                  ? `inset 0 0 0 1px rgba(${TG_GLOW},0.36)`
+                  : 'inset 0 0 0 1px rgba(255,255,255,0.075)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 7 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, padding: '3px 11px', borderRadius: 999, background: item.tagBg, fontFamily: FONT_TEXT, fontWeight: 600, fontSize: 14, color: item.tagColor }}>
+                  <span style={{ width: 7, height: 7, borderRadius: 99, background: item.dot }} />
+                  {item.tag}
+                </span>
+                <span style={{ fontFamily: FONT_NUM, fontSize: 14, color: FAINT }}>{item.time}</span>
+              </div>
+              <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 600, fontSize: 22, letterSpacing: '-0.02em', color: WHITE, lineHeight: 1.22 }}>
+                {item.title}
+              </div>
+              <div style={{ fontFamily: FONT_TEXT, fontSize: 16, color: MUTED, marginTop: 5, lineHeight: 1.35 }}>
+                {item.sub}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Card footer */}
+        <div style={{ marginTop: 20, paddingTop: 18, borderTop: '1px dashed rgba(255,255,255,0.12)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontFamily: FONT_TEXT, fontSize: 17 }}>
+          <span style={{ color: MUTED }}>One-scan QR · Mute or customize anytime</span>
+          <span style={{ fontFamily: FONT_NUM, fontWeight: 600, color: TG_BLUE }}>Free for all wallets</span>
+        </div>
+      </div>
+    </div>
+  </AbsoluteFill>
+);

@@ -111,6 +111,8 @@ export interface ReportRouteOptions {
   owner?: OwnerChannel;
   /** Each forward to the owner as it starts (tests wait on it). */
   onForward?: (p: Promise<void>) => void;
+  /** Called for each notice saved into a wallet's inbox (e.g. user Telegram alerts). */
+  onNotices?: (wallet: string, notices: ReadonlyArray<Omit<import('../ops/inbox.js').InboxNotice, 'savedAt'>>) => void;
   now?: () => number;
 }
 
@@ -297,7 +299,9 @@ export async function reportRoutes(app: FastifyInstance, opts: ReportRouteOption
     if (!wallet) return reply;
     const parsed = parseInboxBatch(jsonBody(req.body), wallet, now());
     if (!parsed.ok) return reply.code(400).send({ ok: false, error: parsed.error });
-    return { ok: true, added: inbox().add(wallet, parsed.notices, now()) };
+    const added = inbox().add(wallet, parsed.notices, now());
+    if (added > 0 && opts.onNotices) opts.onNotices(wallet, parsed.notices);
+    return { ok: true, added };
   });
 
   app.post('/api/vs/inbox/list', { bodyLimit: 1024 }, async (req, reply) => {

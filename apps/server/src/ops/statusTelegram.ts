@@ -38,6 +38,7 @@ const COMMANDS: Record<string, string> = {
   maintenance: 'maintenance',
   status: 'list',
   show: 'show',
+  announce: 'announce',
 };
 
 const LAST_KEY = 'tg_last_command';
@@ -56,6 +57,8 @@ export interface StatusTelegramOptions extends TelegramOptions {
   now?: () => number;
   /** Test seam: what is said back. */
   reply?: (text: string, replyTo: number) => Promise<unknown>;
+  /** Optional callback to broadcast a ValueDesk announcement to opted-in Telegram subscribers. */
+  onAnnounce?: (a: { title: string; body: string; link?: string | null; extId: string }) => Promise<{ sent: number }>;
   site?: string;
   log?: { warn(o: object, msg: string): void };
 }
@@ -78,6 +81,20 @@ export function statusTelegramHandler(o: StatusTelegramOptions): (m: CommandMess
       if (m.messageId <= last) return true;
       store.notices.setMeta(LAST_KEY, String(m.messageId));
       const words = tokenize(c.rest);
+      if (c.name === 'announce') {
+        const title = words[0]?.trim() ?? '';
+        const body = words.slice(1).join(' ').trim();
+        if (!title || title.toLowerCase() === 'help') {
+          text = 'Usage: /announce "Title" Message body here';
+        } else if (!o.onAnnounce) {
+          text = 'Announcements are not enabled on this server.';
+        } else {
+          const r = await o.onAnnounce({ title, body, extId: `vd-tg:${m.messageId}` });
+          text = `Announcement published and delivered to ${r.sent} Telegram subscriber${r.sent === 1 ? '' : 's'}.`;
+        }
+        await reply(text, m.messageId).catch(() => null);
+        return true;
+      }
       const argv = c.name === 'list' && words[0]?.toLowerCase() === 'help' ? ['help'] : [c.name, ...words];
       const r = runStatusCommand(argv, store.notices, { now: (o.now ?? Date.now)(), site: o.site });
       if (r.changed) writeHistory(store);

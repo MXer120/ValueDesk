@@ -34,7 +34,7 @@ export function botCard(v: AlgoView, now = Date.now()): CardData | null {
   const st = strategyOf(v.algo.spec);
   if (!b || !st) return null;
   const s = v.algo.spec;
-  const name = MAKERS.has(st) ? 'Market maker' : `${STRATEGY_INFO[st].name} bot`;
+  const name = MAKERS.has(st) ? 'Market maker' : st === 'hedge' ? 'OI hedge bot' : `${STRATEGY_INFO[st].name} bot`;
   const since = v.algo.startedAt ?? v.algo.createdAt;
   const ended = v.algo.endedAt;
   const when = ended ? `Ran ${duration(ended - since)}` : `Running ${duration(now - since)}`;

@@ -250,5 +250,22 @@ export function botFeeFor(volumeUsd: number | null | undefined, o: { vip?: boole
   return o.vip ? BOT_FEE_VIP : copyFeeFor(volumeUsd, BOT_FEE_LADDER);
 }
 
+/**
+ * THE HOSTED ALGO ORDER FEE (owner 2026-12-10): TWAP, VWAP, POV, Iceberg, Chase, Scale, DCA, Swarm, Conditional,
+ * Trailing, Bracket and Basket orders on the hosted executor pay ~1.0 bp standard (down from the 2.5 bp copy ladder),
+ * stepping down with 14-day volume and 0.5 bp for VIP wallets.
+ */
+export const ALGO_FEE_LADDER: readonly CopyFeeStep[] = [
+  { fromUsd: 0, fee: 10 },
+  { fromUsd: 500_000, fee: 8 },
+  { fromUsd: 2_000_000, fee: 5 },
+];
+export const ALGO_FEE_VIP = 5;
+
+/** The hosted algo order fee for a wallet: VIP pays ALGO_FEE_VIP (0.5 bp), else by its 14-day volume (from 1.0 bp). */
+export function algoFeeFor(volumeUsd: number | null | undefined, o: { vip?: boolean } = {}): number {
+  return o.vip ? ALGO_FEE_VIP : copyFeeFor(volumeUsd, ALGO_FEE_LADDER);
+}
+
 /** Tenths of a bp -> '0.025%'. */
 export const feePercent = (tenthsBps: number): string => `${(tenthsBps / 1000).toFixed(tenthsBps % 10 === 0 ? 2 : 3)}%`;
