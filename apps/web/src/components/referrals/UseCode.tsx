@@ -42,7 +42,8 @@ export function UseCodeButton({ address, provider, me, sample = false }: { addre
     );
   }
   // While the dialog is open it stays, whatever the state becomes: it says so itself.
-  if (!address || !provider || (!open && (state !== 'none' || !sc.ready))) return null;
+  // Also shown when SoDEX already bound a code (e.g. applied on sodex.com first) while the wallet can still join on ValueDesk.
+  if (!address || !provider || (!open && !sc.ready) || (!open && state !== 'none' && me?.canJoin !== true)) return null;
   return (
     <>
       <button type="button" className="rf-howbtn is-code" onClick={() => setOpen(true)}>Use a code</button>
@@ -54,10 +55,8 @@ export function UseCodeButton({ address, provider, me, sample = false }: { addre
 /* Sample data: a made-up SoDEX and ValueDesk. */
 const SIM_ME = { canJoin: true } as InviteMe;
 const SIM_CODES: Record<string, Verdict['state']> = { [OURS_CODE]: 'ok', FRIEND01: 'ok', ALPHA7: 'ok', FULLWEEK: 'ok', SAMPLE: 'own' };
-function simCheck(code: string, now = Date.now()): CodeCheck {
-  const d = new Date(now);
-  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7) + 7);
-  return { welcome: true, vipDays: code === 'FRIEND01' ? 7 : 0, ...(code === 'FULLWEEK' ? { fullUntil: monday } : {}) };
+function simCheck(_code: string): CodeCheck {
+  return { welcome: false, vipDays: 7 };
 }
 
 type Verdict = { code: string; state: 'asking' | 'ok' | 'bad' | 'silent' | 'own' };
@@ -127,7 +126,7 @@ export function UseCodeDialog({ address, provider, me, initial, locked, onClose,
   const full = !!check?.fullUntil && check.fullUntil > Date.now() && !joined;
   const canJoin = ok && !ours && !full && (joined || me?.canJoin === true);
   const needJoin = canJoin && !joined;
-  const done = applied && !needJoin;
+  const done = (applied || (joined && sodex === 'other')) && !needJoin;
   const waiting = ok && opened && !applied && sodex !== 'other';
 
   // Back from the SoDEX tab, and every few seconds while it is open: asked again, so the dialog turns by itself.
@@ -187,12 +186,12 @@ export function UseCodeDialog({ address, provider, me, initial, locked, onClose,
 
   const hint = !ok ? null
     : done ? (sodex === 'pending' ? 'SoDEX finishes it after your first deposit.' : null)
-    : sodex === 'other' ? 'This wallet has another referrer on SoDEX now.'
     : full ? <>{fullText(check!.fullUntil!)} <span>It still counts on SoDEX.</span></>
     : !ours && !canJoin && me?.blocked === 'has-volume' ? 'This wallet has traded on ValueDesk already, so the code counts on SoDEX only.'
     : !ours && !canJoin && me?.blocked === 'has-referrals' ? 'Others joined with your code already, so this one counts on SoDEX only.'
     : waiting ? null
-    : needJoin ? 'One free signature here, then you confirm on sodex.com. No funds move.'
+    : needJoin ? (applied ? 'One free signature here — already applied on SoDEX. No funds move.' : sodex === 'other' ? 'One free signature here to join on ValueDesk (your SoDEX referrer stays as is). No funds move.' : 'One free signature here, then you confirm on sodex.com. No funds move.')
+    : sodex === 'other' ? 'This wallet has another referrer on SoDEX now.'
     : 'You confirm with your wallet on sodex.com. No funds move.';
 
   const squad = YOU_GET.find((b) => b.id === 'squad')!;
@@ -214,8 +213,8 @@ export function UseCodeDialog({ address, provider, me, initial, locked, onClose,
         <section className="rf-usecode__got" aria-label="What you got">
           <div className="dlg-label"><span>You got</span></div>
           <ul className="inv-perks">
-            <li title={points.line}><b>+5%</b><span>SoPoints on SoDEX <Src s={points.source} /></span></li>
-            <li title={squad.line}><b>up to +25%</b><span>{ours ? "Squad boost in ValueDesk's Squad" : "Squad boost in your inviter's Squad"} <Src s={squad.source} /></span></li>
+            {applied && <li title={points.line}><b>+5%</b><span>SoPoints on SoDEX <Src s={points.source} /></span></li>}
+            {applied && <li title={squad.line}><b>up to +25%</b><span>{ours ? "Squad boost in ValueDesk's Squad" : "Squad boost in your inviter's Squad"} <Src s={squad.source} /></span></li>}
             {got?.welcome && <li><b>$0</b><span>{`ValueDesk fee on your first ${welcomeText()}`}</span></li>}
             {joined && <li><b>${REFERRED_START_USD / 1000}K</b><span>ValueDesk fee tier from your first trade</span></li>}
             {vipDays > 0 && <li><b className="vip-text">VIP</b><span>{vipDays === 1 ? 'ValueDesk fee for 1 day' : `ValueDesk fee for ${vipDays} days`}</span></li>}

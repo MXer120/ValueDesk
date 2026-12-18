@@ -86,11 +86,10 @@ export const claimWindow = (t: number): { week: number; opensAt: number; closesA
 };
 
 /**
- * Joins a code takes a week, as SoDEX's (owner 2026-11-25 "reuse same for us"; SoDEX: "Maximum of 3 successful referrals
- * per week. Quota resets every Monday at 00:00 UTC", sodex.com/assets/locales/en/referrals.json). A join SoDEX already made
- * (via 'sodex') is counted, never refused: SoDEX's own quota let it through.
+ * Joins a code takes a week on ValueDesk: null = unlimited (owner 2026-12-10: no limit on ValueDesk joins or 7-day
+ * VIP invites; SoDEX keeps its own weekly quota separately on sodex.com).
  */
-export const INVITES_PER_WEEK = 3;
+export const INVITES_PER_WEEK: number | null = null;
 /** Monday 00:00 UTC on or before `t`. */
 export const inviteWeekStart = (t: number): number => {
   const d = new Date(t);
@@ -211,8 +210,8 @@ export interface InviteMe {
   history: InviteEntry[];
   /** The whole ledger by UTC day (absent: as above). */
   days?: CreditDay[];
-  /** Joins with this wallet's code this week, of INVITES_PER_WEEK (absent: a server from before the limit). */
-  invites?: { week: number; max: number; resetsAt: number };
+  /** Joins with this wallet's code this week (`max`: null = unlimited). */
+  invites?: { week: number; max: number | null; resetsAt: number };
   /**
    * How fresh this is (absent: a server from before 2026-11-29). `counted`: the volume and fees of this wallet and its
    * referrals are counted up to then (the earliest of them; null: none of them was read yet). `credited`: when the

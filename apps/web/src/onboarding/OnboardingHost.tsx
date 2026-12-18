@@ -106,7 +106,7 @@ export function OnboardingHost({ gate, address, provider, onFinish }: {
   };
   return (
     <Suspense fallback={null}>
-      <Onboarding startAt={open.step} offerReferral={open.offerReferral} address={address} onEnd={end} />
+      <Onboarding startAt={open.step} offerReferral={open.offerReferral} address={address} provider={provider} onEnd={end} />
     </Suspense>
   );
 }

@@ -60,8 +60,8 @@ test('fee credits need no claim: earned, they count at once, whenever earned; sp
   assert.ok(near(me.credits.balanceUsd, 2.5));
 });
 
-test("SoDEX's quota: 3 joins a code a week, from Monday 00:00 UTC; a join SoDEX made is counted, never refused", () => {
-  assert.equal(INVITES_PER_WEEK, 3);
+test('unlimited weekly joins on ValueDesk (owner 2026-12-10): Monday week starts stay tracked, codes never fill up', () => {
+  assert.equal(INVITES_PER_WEEK, null);
   const mon = Date.UTC(2027, 0, 4);
   assert.equal(new Date(mon).getUTCDay(), 1);
   assert.equal(inviteWeekStart(mon), mon);
@@ -73,17 +73,15 @@ test("SoDEX's quota: 3 joins a code a week, from Monday 00:00 UTC; a join SoDEX 
     const j: InviteJoin = { wallet: wallet(), code: 'FRIEND01', statement: '', nonce: 'n', issuedAt: String(at), expiresAt: String(at), chainId: 286623, signature: '0x' };
     return s.join(j, owner, { hasVolume: false, welcome: true, via }, at);
   };
-  for (let i = 0; i < 3; i++) assert.equal(join(i === 1 ? 'terms' : 'signed', mon + i * 86_400_000).ok, true);
-  const full = join('signed', mon + 3 * 86_400_000);
-  assert.deepEqual([full.ok, !full.ok && full.code], [false, 'limit']);
-  assert.equal(join('terms', mon + 3 * 86_400_000).ok, false);
-  assert.equal(join('sodex', mon + 3 * 86_400_000).ok, true, 'SoDEX bound it: its quota let it through');
+  for (let i = 0; i < 6; i++) assert.equal(join(i === 1 ? 'terms' : i === 5 ? 'sodex' : 'signed', mon + i * 3_600_000).ok, true);
   clock.now = mon + 3 * 86_400_000;
-  assert.deepEqual(svc.fullOf(owner, clock.now), { full: { until: mon + 7 * 86_400_000 } });
-  assert.deepEqual(svc.me(owner).invites, { week: 4, max: 3, resetsAt: mon + 7 * 86_400_000 });
-  // Monday again: room for three more.
-  assert.equal(join('signed', mon + 7 * 86_400_000).ok, true);
-  assert.deepEqual(svc.fullOf(owner, mon + 7 * 86_400_000), {});
+  assert.deepEqual(svc.fullOf(owner, clock.now), {});
+  assert.deepEqual(svc.me(owner).invites, { week: 6, max: null, resetsAt: mon + 7 * 86_400_000 });
+  // Monday again: weekly count resets, still unlimited.
+  clock.now = mon + 7 * 86_400_000;
+  assert.equal(join('signed', clock.now).ok, true);
+  assert.deepEqual(svc.fullOf(owner, clock.now), {});
+  assert.equal(svc.me(owner).invites?.week, 1);
 });
 
 test('by day: every day of the ledger summed, past what the history lists', () => {

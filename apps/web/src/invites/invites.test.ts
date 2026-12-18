@@ -5,6 +5,7 @@ import { INVITE_STATEMENT, inviteTypedData } from '@sign/invites/claim';
 import { inviteJoinDigest } from '@sign/invites/check';
 import { inviteLink, inviteParam, withInvite } from './invites';
 import { INVITE_KEY, KEEP_MS, OWN_KEY, keepInvite, pendingInvite, writeInvite } from './capture';
+import { refreshVipStanding, vipStandingOf } from './vipStanding';
 
 test('the referral parameter: a SoDEX code, any case, never ValueDesk\'s own', () => {
   assert.equal(inviteParam('?ref=WNQITYUE'), 'WNQITYUE');
@@ -50,4 +51,36 @@ test('what the wallet signs is exactly what the server checks (typed data = the 
   const f = { wallet: '0x00000000000000000000000000000000000000a1', code: 'WNQITYUE', statement: INVITE_STATEMENT, nonce: 'b'.repeat(32), issuedAt: '1800000000000', expiresAt: '1800000300000', chainId: 286623 };
   const td = inviteTypedData(f);
   assert.deepEqual(Buffer.from(hashTypedData(td as unknown as Parameters<typeof hashTypedData>[0])).toString('hex'), Buffer.from(inviteJoinDigest(f)).toString('hex'));
+});
+
+test('refreshVipStanding bypasses HTTP cache and re-fetches if called while a stale read is in flight', async () => {
+  const addr = '0x00000000000000000000000000000000000000b2';
+  const origFetch = globalThis.fetch;
+  const calls: Array<{ url: string; cache?: RequestCache }> = [];
+  let releaseFirst!: () => void;
+  const firstHold = new Promise<void>((r) => { releaseFirst = r; });
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), cache: init?.cache });
+      if (calls.length === 1) {
+        await firstHold;
+        return new Response(JSON.stringify({ ok: true, eligible: false, volumeUsd: 0, minUsd: 1_000_000, days: 14, promo: null }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, eligible: true, volumeUsd: 0, minUsd: 1_000_000, days: 14, promo: { until: Date.now() + 7 * 86_400_000, label: 'VIP invite' } }), { status: 200 });
+    }) as typeof fetch;
+
+    // First read starts and hangs; a forced refresh (e.g. right after joinInvite) arrives mid-flight.
+    refreshVipStanding(addr);
+    refreshVipStanding(addr);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.cache, 'no-store');
+    releaseFirst();
+    for (let i = 0; i < 20 && vipStandingOf(addr)?.eligible !== true; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(calls.length, 2, 'queued follow-up fetch ran after the in-flight read finished');
+    assert.equal(calls[1]?.cache, 'no-store');
+    assert.equal(vipStandingOf(addr)?.eligible, true);
+    assert.equal(vipStandingOf(addr)?.promo?.label, 'VIP invite');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

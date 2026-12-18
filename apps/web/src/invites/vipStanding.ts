@@ -14,6 +14,7 @@ let missing = false;
 const held = new Map<string, Eligibility>();
 const readAt = new Map<string, number>();
 const inFlight = new Set<string>();
+const pendingRefresh = new Set<string>();
 const users = new Map<string, number>();
 const listeners = new Set<() => void>();
 let rev = 0;
@@ -24,11 +25,11 @@ export const vipReadMissing = (): boolean => missing;
 
 function read(address: string, force = false): void {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  if (inFlight.has(address)) return;
+  if (inFlight.has(address)) { if (force) pendingRefresh.add(address); return; }
   if (!force && Date.now() - (readAt.get(address) ?? 0) < EVERY_MS - 1_000) return;
   inFlight.add(address);
   readAt.set(address, Date.now());
-  fetch(`/api/vs/bots/vip?address=${address}`, { headers: { Accept: 'application/json' } })
+  fetch(`/api/vs/bots/vip?address=${address}`, { cache: 'no-store', headers: { Accept: 'application/json' } })
     .then((r) => {
       const was = missing;
       missing = r.status === 404;
@@ -39,7 +40,17 @@ function read(address: string, force = false): void {
       if (b?.ok) { held.set(address, b); bump(); }
     })
     .catch(() => undefined)
-    .finally(() => inFlight.delete(address));
+    .finally(() => {
+      inFlight.delete(address);
+      if (pendingRefresh.delete(address)) read(address, true);
+    });
+}
+
+/** Force a fresh VIP standing read (e.g. right after joining with an invite code). */
+export function refreshVipStanding(address: string): void {
+  const a = address.toLowerCase();
+  readAt.delete(a);
+  read(a, true);
 }
 
 let timer: number | null = null;

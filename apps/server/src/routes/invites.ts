@@ -84,13 +84,14 @@ export async function inviteRoutes(app: FastifyInstance, opts: InviteRouteOption
   const now = opts.now ?? Date.now;
   let svc: InviteService | null = opts.service ?? null;
   const service = (): InviteService => (svc ??= inviteService(opts.builder));
-  if (opts.keep ?? channelFrom(process.env) === 'main') {
-    // Started with the server: credits must switch on and off whether or not anyone opens the page.
-    try {
-      service().start();
-    } catch (e) {
-      app.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'invites: the credit job could not start');
-    }
+  // Hook invite perks (7-day VIP invite gifts, credits, volume floor) into BuilderService at boot on both main and beta;
+  // only start the periodic credit/SoDEX job when `keep` is on (main API).
+  const keep = opts.keep ?? channelFrom(process.env) === 'main';
+  try {
+    const s = service();
+    if (keep) s.start();
+  } catch (e) {
+    app.log.warn({ err: e instanceof Error ? e.message : String(e) }, 'invites: the service could not start');
   }
   const limited = (ip: string, cls: 'iw' | 'ir', limit: Limit): number | null => limiter.take(`${cls}|${clientKey(ip)}`, limit, now());
   const slow = (reply: { header(k: string, v: string): unknown; code(n: number): { send(b: unknown): unknown } }, wait: number) => {

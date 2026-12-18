@@ -18,7 +18,8 @@ import { BotsVip } from './BotsVip';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { AlgoView } from '@copy-engine';
-import { FINAL_STATUSES, copyTermsValid } from '@copy-engine';
+import { BOT_FEE_VIP, FINAL_STATUSES, copyTermsValid } from '@copy-engine';
+import { useVipStanding } from '../../invites/vipStanding';
 import type { Eip1193Provider } from '../../wallet';
 import { fmtUsd } from '../../format';
 import { useLiveCopy, readiness, signIn as signInExecutor, approveKey } from '../../copy/live';
@@ -297,6 +298,13 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     await act('cancel', v.algo.id, { now: how === 'instant', how });
   };
 
+  const standing = useVipStanding(address);
+  const meFee = meBots(live.hosted.me);
+  const standingVip = standing?.eligible === true;
+  const rawFee = meFee?.feeTenths ?? live.hosted.info?.bots?.ladder?.[0]?.fee ?? BOT_FEE_FIRST_STEP_TENTHS;
+  const feeTenths = standingVip ? Math.min(rawFee, BOT_FEE_VIP) : rawFee;
+  const feeVip = meFee?.vip === true || standingVip;
+
   const ctx: BotsCtx = useMemo(() => ({
     address,
     bots,
@@ -309,8 +317,8 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     },
     supported,
     liveAllowed: liveBotsFor(address),
-    feeTenths: meBots(live.hosted.me)?.feeTenths ?? live.hosted.info?.bots?.ladder?.[0]?.fee ?? BOT_FEE_FIRST_STEP_TENTHS,
-    feeVip: meBots(live.hosted.me)?.vip === true,
+    feeTenths,
+    feeVip,
     busy,
     live,
     setup: (paper) => setSetup({ paper }),
@@ -440,7 +448,7 @@ function BotsPageOpen({ address, provider }: { address: string | null; provider:
     pauseAll: (list) => run('all', async () => { for (const v of list) await act('pause', v.algo.id); }, `${list.length} bot${list.length === 1 ? '' : 's'} paused.`),
     resumeAll: (list) => run('all', async () => { for (const v of list) await act('resume', v.algo.id); }, `${list.length} bot${list.length === 1 ? '' : 's'} resumed.`),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [address, bots, loading, error, ready, seen, supported, live, busy, view, update, act, stopAll, start, confirm]);
+  }), [address, bots, loading, error, ready, seen, supported, live, feeTenths, feeVip, busy, view, update, act, stopAll, start, confirm]);
 
   // A stopped bot that left a remainder under SoDEX's minimum order (it cannot be closed by itself): said once per bot
   // and browser, with the way out on the notice (owner 2026-11-10: an instant stop left one and nothing said so).

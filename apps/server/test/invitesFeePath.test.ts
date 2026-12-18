@@ -74,23 +74,31 @@ async function world(o: { programs?: FeeProgram[]; owners?: Record<string, strin
   return { svc, inv, store, app, clock, terms, volume };
 }
 
-test('no welcome on new joins (owner 2026-12-06): the check and the join say none, the wallet pays its referred tier, not 0', async () => {
+test('no welcome on new joins (owner 2026-12-06): the check and the join say none, the wallet gets 7d VIP immediately', async () => {
   const inviter = wallet();
   const fresh = wallet();
   const { app, clock, terms, volume } = await world({ owners: { INVITER1: inviter.address } });
   const before = terms(fresh.address);
+  const vipBefore = await app.inject({ method: 'GET', url: `/api/vs/bots/vip?address=${fresh.address}` });
+  assert.equal(vipBefore.headers['cache-control'], 'no-store');
+  assert.equal(vipBefore.json().eligible, false);
   const check = await app.inject({ method: 'GET', url: '/api/vs/invites/check?code=inviter1' });
-  assert.deepEqual(check.json(), { ok: true, valid: true, welcome: false, vipDays: 0 });
+  assert.deepEqual(check.json(), { ok: true, valid: true, welcome: false, vipDays: 7 });
   const joined = await app.inject({ method: 'POST', url: '/api/vs/invites/join', payload: { join: signJoin(fresh, 'INVITER1', clock.now()) } });
   assert.equal(joined.statusCode, 200, joined.body);
   assert.equal(joined.json().welcome, false);
+  assert.equal(joined.json().vipUntil, clock.now() + 7 * 86_400_000);
+  const vipAfter = await app.inject({ method: 'GET', url: `/api/vs/bots/vip?address=${fresh.address}` });
+  assert.equal(vipAfter.headers['cache-control'], 'no-store');
+  assert.equal(vipAfter.json().eligible, true);
+  assert.deepEqual(vipAfter.json().promo, { until: clock.now() + 7 * 86_400_000, label: 'VIP invite' });
   const t = terms(fresh.address);
   assert.ok(t.fee.perps > WELCOME_FEE && t.fee.spot > WELCOME_FEE, `a ValueDesk fee: ${t.fee.perps}/${t.fee.spot}`);
-  assert.ok(t.fee.perps <= before.fee.perps && t.fee.spot <= before.fee.spot, 'the referred start tier, never above the fee before');
+  assert.ok(t.fee.perps <= before.fee.perps && t.fee.spot <= before.fee.spot, 'the VIP invite fee, never above the fee before');
   const v = await volume(fresh.address);
-  // Nothing lowers copy and bots: the executor charges its own ladder (null), no welcome budget.
-  assert.equal(v.fees.copy, null);
-  assert.equal(v.fees.bots, null);
+  // 7-day VIP fee applies on copy and bots, no welcome budget.
+  assert.equal(v.fees.bots.fee, 1);
+  assert.equal(v.fees.bots.budget, undefined);
   const me = (await app.inject({ method: 'GET', url: `/api/vs/invites/me?address=${fresh.address}` })).json();
   assert.equal(me.welcome, null);
 });
@@ -103,7 +111,7 @@ test('the welcome (wallets that joined while it was open): a joined wallet signs
   assert.ok(before.fee.perps > 0 && before.fee.spot > 0, 'a wallet that has not joined pays its tier');
   // The page checks the code, the wallet signs, the server takes the join.
   const check = await app.inject({ method: 'GET', url: '/api/vs/invites/check?code=inviter1' });
-  assert.deepEqual(check.json(), { ok: true, valid: true, welcome: true, vipDays: 0 });
+  assert.deepEqual(check.json(), { ok: true, valid: true, welcome: true, vipDays: 7 });
   const joined = await app.inject({ method: 'POST', url: '/api/vs/invites/join', payload: { join: signJoin(fresh, 'INVITER1', clock.now()) } });
   assert.equal(joined.statusCode, 200, joined.body);
   assert.equal(joined.json().welcome, true);
@@ -122,15 +130,19 @@ test('the welcome (wallets that joined while it was open): a joined wallet signs
   const add = svc.store!.db.prepare('INSERT INTO traded (builder, address, engine, day, micro) VALUES (?, ?, ?, ?, ?)');
   add.run(BUILDER, fresh.address, 'perps', dayOf(clock.now()), 60_000 * 1e6);
   assert.equal((await volume(fresh.address)).fees.bots.budget.capUsd, 40_000);
-  // $40k more: used up - the signed fee and the executor's are the tier's again.
+  // $40k more: used up - the signed fee and the executor's are back to its 7d VIP window, then its referred tier.
   add.run(BUILDER, fresh.address, 'spot', dayOf(clock.now()), 40_000 * 1e6);
-  // Back on a tier - the one of REFERRED_START_USD, not the first (owner 2026-11-15: referred traders start at tier 1).
+  const after100k = await volume(fresh.address);
+  assert.equal(after100k.fees.bots.fee, 1, 'still in its 7-day VIP invite window');
+  assert.equal(after100k.fees.copy.fee, 10);
+  // Once the 7-day VIP window ends too, it falls back to the referred start tier ($100k).
+  clock.t += 7 * 86_400_000 + 1;
   const back = terms(fresh.address);
   assert.deepEqual([before.fee.perps, before.fee.spot], [20, 20], 'not joined: the first tier');
   assert.deepEqual([back.fee.perps, back.fee.spot], [15, 20], 'joined: the tier of $100k');
-  const after100k = await volume(fresh.address);
-  assert.deepEqual(after100k.fees, { copy: null, bots: null });
-  assert.ok(after100k.usd >= REFERRED_START_USD, `the executor's ladder reads at least $100k: ${after100k.usd}`);
+  const afterVip = await volume(fresh.address);
+  assert.deepEqual(afterVip.fees, { copy: null, bots: null });
+  assert.ok(afterVip.usd >= REFERRED_START_USD, `the executor's ladder reads at least $100k: ${afterVip.usd}`);
   assert.equal(svc.standardFee(fresh.address, 'copy'), copyLadderFee(REFERRED_START_USD));
   assert.equal(svc.standardFee(fresh.address, 'bots'), botLadderFee(REFERRED_START_USD));
   assert.equal(svc.standardFee(inviter.address, 'bots'), botLadderFee(0), 'a wallet that joined no one: its own volume');
@@ -163,7 +175,7 @@ test('VIP credit removed: nobody is given any, and what is left of one already g
   assert.equal(me(used).credits.grantedUsd, 2);
 });
 
-test('VIP codes: who joins a VIP\'s code, or one upgraded on the dev page, is VIP for 7 days (fee and standing) - its own code gives no VIP days on', async () => {
+test('VIP codes: every valid referral link grants 7-day VIP (fee and standing) with no weekly limit', async () => {
   const vip = wallet();
   const plain = wallet();
   const [a, b, c, d] = [wallet(), wallet(), wallet(), wallet()];
@@ -173,26 +185,25 @@ test('VIP codes: who joins a VIP\'s code, or one upgraded on the dev page, is VI
   const post = async (x: ReturnType<typeof wallet>, code: string) => (await w.app.inject({ method: 'POST', url: '/api/vs/invites/join', payload: { join: signJoin(x, code, w.clock.now()) } })).json();
   const progs = (x: string) => w.svc.loweredFor(x, w.clock.now()).fees;
   assert.equal(await check('VIPVIP11'), 7);
-  assert.equal(await check('PLAIN111'), 0);
+  assert.equal(await check('PLAIN111'), 7, 'every valid code grants 7 days of VIP');
   const r = await post(a, 'VIPVIP11');
   assert.equal(r.vipUntil, w.clock.now() + 7 * 86_400_000);
-  assert.equal((await post(b, 'PLAIN111')).vipUntil, null);
+  assert.equal((await post(b, 'PLAIN111')).vipUntil, w.clock.now() + 7 * 86_400_000);
   assert.equal(w.inv.giftsFor(a.address, w.clock.now())[0]!.fee, VIP_PROGRAM_FEE);
-  assert.deepEqual(w.inv.giftsFor(b.address, w.clock.now()), []);
-  // VIP for its days (owner 2026-11-28: "users joining with a vip link actually get vip for 7days"): the app's VIP check,
-  // the referral page's VIP, the bots page's promo. Its own code gives no VIP days on (no chain of VIP codes).
+  assert.equal(w.inv.giftsFor(b.address, w.clock.now())[0]!.fee, VIP_PROGRAM_FEE);
+  // Every referred wallet gets VIP for 7 days (fee, standing, VIP servers), and every valid code grants 7 days of VIP too.
   assert.equal(w.inv.isVip(a.address), true);
   assert.equal(w.inv.isVip(a.address, true), false);
   assert.equal(w.svc.vipProgramOf(a.address)?.until, w.clock.now() + 7 * 86_400_000);
   assert.equal(w.svc.vipProgramOf(a.address, w.clock.now(), false), null);
-  assert.equal(w.inv.isVip(b.address), false);
+  assert.equal(w.inv.isVip(b.address), true);
   assert.equal(w.inv.me(a.address).vip, true);
-  assert.equal(await check('JOINED11'), 0);
+  assert.equal(await check('JOINED11'), 7);
   assert.equal(w.svc.vipProgramOf(a.address, w.clock.now() + 7 * 86_400_000), null, 'no VIP after its days');
   // The welcome is lower while it lasts; after it the VIP fee holds (standardFee: without welcome and credits).
   assert.equal(progs(a.address).bots!.fee, 0);
   assert.equal(w.svc.standardFee(a.address, 'bots'), 1);
-  assert.equal(w.svc.standardFee(b.address, 'bots'), 2);
+  assert.equal(w.svc.standardFee(b.address, 'bots'), 1);
   // The executor (volume route), found 2026-11-30 (a VIP-invite wallet showed "Standard 0.2 bp"): the welcome goes out with
   // a budget the executor counts from `through`. A wallet the ledger has not taken on has no fill of ours, so `through` is
   // now (it was 0, which the executor drops as unknown): the welcome applies at once, below its VIP.
@@ -201,17 +212,16 @@ test('VIP codes: who joins a VIP\'s code, or one upgraded on the dev page, is VI
   assert.equal(ex.fees.bots.budget.kind, 'welcome');
   assert.equal(ex.fees.bots.budget.through, w.clock.now(), 'counted from now, not 0');
   assert.equal(ex.fees.bots.budget.capUsd, WELCOME_USD);
-  // A joined wallet with no VIP keeps the welcome with its budget, as before.
+  // A joined wallet keeps the welcome with its budget, as before.
   assert.equal((await w.volume(b.address)).fees.bots.budget.kind, 'welcome');
-  // Upgraded on the dev page.
+  // Multiple joins on the same plain code all get 7-day VIP without any weekly limit.
   assert.equal(w.inv.store.addVipCode('PLAIN111', vip.address, w.clock.now()), true);
   assert.equal(await check('PLAIN111'), 7);
   assert.ok((await post(c, 'PLAIN111')).vipUntil);
-  assert.deepEqual(w.inv.store.joinsOfCode('PLAIN111', w.clock.now()), { joins: 2, vipNow: 1 });
+  assert.deepEqual(w.inv.store.joinsOfCode('PLAIN111', w.clock.now()), { joins: 2, vipNow: 2 });
   assert.equal(w.inv.me(plain.address).vipCode, true);
-  // Downgraded: new joins get none, those made keep theirs.
   w.inv.store.removeVipCode('PLAIN111');
-  assert.equal((await post(d, 'PLAIN111')).vipUntil, null);
+  assert.ok((await post(d, 'PLAIN111')).vipUntil, 'still grants 7d VIP with no limit');
   assert.equal(w.inv.giftsFor(c.address, w.clock.now()).length, 1);
   assert.deepEqual(w.inv.giftsFor(c.address, w.clock.now() + 7 * 86_400_000), []);
 });

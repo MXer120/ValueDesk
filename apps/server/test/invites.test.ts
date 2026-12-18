@@ -129,7 +129,7 @@ test("a code's owner comes from SoDEX once and is kept; nobody's is asked again 
   assert.equal(asked.length, 3);
   assert.equal(await svc.ownerOf('SILENT'), undefined);
   assert.deepEqual(await svc.check(OURS_CODE), { valid: false, welcome: false, vipDays: 0, silent: false });
-  assert.deepEqual(await svc.check('AAAA1111'), { valid: true, welcome: false, vipDays: 0, silent: false });
+  assert.deepEqual(await svc.check('AAAA1111'), { valid: true, welcome: false, vipDays: VIP_CODE_DAYS, silent: false });
   assert.deepEqual(await svc.check('SILENT'), { valid: false, welcome: false, vipDays: 0, silent: true });
 });
 
@@ -155,22 +155,19 @@ test('joining: the wallet signs; never itself, never a wallet with volume or wit
   assert.deepEqual(await join(inviter, 'FRESH123'), { ok: false, code: 'has-referrals' });
 });
 
-test("invites as SoDEX's: 3 a code a week, each with the welcome; the check says when it is full", async () => {
+test('invites have no weekly cap on ValueDesk (owner 2026-12-10): every join succeeds with 7-day VIP', async () => {
   const inviter = wallet();
   const vips = new Set([inviter.address]);
   const { s, svc, join, clock } = setup({ INVITER1: inviter.address }, {}, vips);
-  for (let i = 0; i < 3; i++) { const r = await join(wallet(), 'INVITER1'); assert.ok(r.ok && r.join.welcome); }
-  assert.deepEqual(await join(wallet(), 'INVITER1'), { ok: false, code: 'limit' });
-  const full = await svc.check('INVITER1');
-  assert.ok(full.valid && full.full && full.full.until > clock.now && full.full.until - clock.now <= 7 * 86_400_000);
-  // The next week: three more, the welcome for each.
+  for (let i = 0; i < 5; i++) { const r = await join(wallet(), 'INVITER1'); assert.ok(r.ok && r.join.welcome); }
+  const open = await svc.check('INVITER1');
+  assert.deepEqual(open, { valid: true, welcome: false, vipDays: VIP_CODE_DAYS, silent: false });
   clock.now += 7 * 86_400_000;
-  assert.deepEqual(await svc.check('INVITER1'), { valid: true, welcome: false, vipDays: VIP_CODE_DAYS, silent: false });
   const late = wallet();
   assert.ok((await join(late, 'INVITER1')).ok);
   assert.equal(svc.welcomeActive(late.address), true);
-  assert.equal(s.referralsOf(inviter.address).length, 4);
-  assert.deepEqual(svc.me(inviter.address).stats.referred, [4, 0, 0]);
+  assert.equal(s.referralsOf(inviter.address).length, 6);
+  assert.deepEqual(svc.me(inviter.address).stats.referred, [6, 0, 0]);
 });
 
 test('an order is valued by what it was: copies, bots (algo children), site trading', () => {
@@ -311,10 +308,10 @@ test('a lost referral put back on SoDEX\'s word: only the inviter SoDEX names, n
   const { L, s, svc } = setup({ EDDIE: inv, OTHER123: alt }, inviters);
   // It traded before it could join: that is what the lost link cost it.
   L.trade(w1, 'o1', T0 - HOUR, 15, 10_000);
-  assert.deepEqual(await svc.restore(w1, inv, 'eddie', T0 - 2 * HOUR, true), { ok: true, welcome: false, vipUntil: null });
+  assert.deepEqual(await svc.restore(w1, inv, 'eddie', T0 - 2 * HOUR, true), { ok: true, welcome: false, vipUntil: T0 + VIP_CODE_DAYS * 86_400_000 });
   assert.equal(s.joinOf(w1), null, 'a dry run writes nothing');
   assert.equal((await svc.restore(w1, inv, 'EDDIE', T0 - 2 * HOUR)).ok, true);
-  assert.deepEqual({ ...s.joinOf(w1) }, { wallet: w1, inviter: inv, code: 'EDDIE', at: T0 - 2 * HOUR, welcome: false, vipUntil: null });
+  assert.deepEqual({ ...s.joinOf(w1) }, { wallet: w1, inviter: inv, code: 'EDDIE', at: T0 - 2 * HOUR, welcome: false, vipUntil: T0 + VIP_CODE_DAYS * 86_400_000 });
   assert.equal(svc.me(inv).stats.referred[0], 1);
   svc.tick();
   assert.ok(Math.abs(svc.me(inv).credits.earnedUsd - 10_000 * 0.00015 * TIER_SHARES[0]) < 1e-6, 'what it paid since its first visit counts');
@@ -407,15 +404,15 @@ test('the SoDEX check: a new wallet SoDEX names an inviter for becomes its refer
   assert.ok(!asked.includes(fresh) && !asked.includes(quiet));
 });
 
-test('a VIP code renamed on SoDEX keeps its VIP days: the upgrade follows its owner (codes may be changed once)', async () => {
+test('every valid referral code grants 7-day VIP, including renamed codes and any other wallet', async () => {
   const owner = wallet().address.toLowerCase();
   const { s, svc } = setup({ OLDCODE1: owner, NEWCODE1: owner });
-  assert.deepEqual(await svc.check('OLDCODE1'), { valid: true, welcome: false, vipDays: 0, silent: false });
+  assert.deepEqual(await svc.check('OLDCODE1'), { valid: true, welcome: false, vipDays: VIP_CODE_DAYS, silent: false });
   s.addVipCode('OLDCODE1', owner, T0);
   assert.equal((await svc.check('OLDCODE1')).vipDays, VIP_CODE_DAYS);
   assert.equal((await svc.check('NEWCODE1')).vipDays, VIP_CODE_DAYS, 'the new name of the same wallet');
   const other = setup({ OTHERCO1: wallet().address.toLowerCase() });
-  assert.equal((await other.svc.check('OTHERCO1')).vipDays, 0, "another wallet's code gets nothing from it");
+  assert.equal((await other.svc.check('OTHERCO1')).vipDays, VIP_CODE_DAYS);
 });
 
 test('how fresh the page is: counted up to the earliest of the wallet and its referrals, our waiting orders holding it back (2026-11-29)', async () => {

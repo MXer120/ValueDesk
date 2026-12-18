@@ -170,7 +170,8 @@ export async function builderRoutes(app: FastifyInstance, opts: BuilderRouteOpti
    * ask before a move. A wallet's builder volume is public on SoDEX already; it says nothing of anyone else.
    */
   app.get('/api/vs/bots/vip', async (req, reply) => {
-    reply.header('Cache-Control', 'private, max-age=30');
+    // Never HTTP-cached: right after a referral join or admin VIP grant, the page re-reads standing and must see VIP at once.
+    reply.header('Cache-Control', 'no-store');
     const q = (req.query ?? {}) as Record<string, unknown>;
     if (typeof q.address !== 'string' || !ADDRESS_RE.test(q.address)) return reply.code(400).send({ ok: false, error: 'a valid 0x wallet address is required' });
     const v = service.vipOf(q.address.toLowerCase());

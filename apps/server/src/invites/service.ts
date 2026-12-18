@@ -254,20 +254,21 @@ export class InviteService {
     return owner ? { valid: true, welcome: this.welcomeOpen, vipDays: this.vipDaysOf(code, owner), silent: false, ...this.fullOf(owner) } : { valid: false, welcome: false, vipDays: 0, silent: false };
   }
 
-  /** The code's joins of this week are taken: until when. */
+  /** The code's joins of this week are taken: until when (always open when INVITES_PER_WEEK is null). */
   fullOf(owner: string, now = this.now()): { full?: { until: number } } {
-    return this.store.joinsThisWeek(owner, now) >= INVITES_PER_WEEK ? { full: { until: inviteWeekStart(now) + 7 * 86_400_000 } } : {};
+    return INVITES_PER_WEEK !== null && this.store.joinsThisWeek(owner, now) >= INVITES_PER_WEEK
+      ? { full: { until: inviteWeekStart(now) + 7 * 86_400_000 } }
+      : {};
   }
 
   /* -------------------------------------------------------------- ledger readings ----- */
 
   /**
-   * Days of the VIP fee a wallet joining with this code now gets: its owner is VIP (as the app shows it; not through a VIP
-   * code it joined with itself), or the code was upgraded on the dev page - under this name or an earlier one of the same
-   * owner (a code changed on SoDEX keeps its upgrade: owner 2026-11-26, codes may be customised once).
+   * Days of the VIP fee a wallet joining with this code now gets: every valid referral link grants VIP_CODE_DAYS
+   * (owner 2026-12-10: no limit on 7-day VIP invites for any code).
    */
-  vipDaysOf(code: string, owner: string): number {
-    return this.store.isVipCode(code) || this.store.ownsVipCode(owner) || this.isVip(owner, true) ? VIP_CODE_DAYS : 0;
+  vipDaysOf(_code: string, _owner: string): number {
+    return VIP_CODE_DAYS;
   }
 
   /** A joined wallet's VIP days while they last: its VIP fee and VIP standing (builder vipProgramOf), not VIP days for its own code. */
@@ -483,7 +484,7 @@ export class InviteService {
       welcome: used === null ? null : { active: used < WELCOME_USD * MICRO, usedUsd: Math.min(WELCOME_USD, used / MICRO), leftUsd: Math.max(0, WELCOME_USD - used / MICRO), limitUsd: WELCOME_USD },
       vipUntil: join?.vipUntil && join.vipUntil > this.now() ? join.vipUntil : null,
       vip,
-      vipCode: vip || this.store.ownsVipCode(a),
+      vipCode: true,
       credits: { balanceUsd: t.balance / MICRO, earnedUsd: t.earned / MICRO, grantedUsd: t.granted / MICRO, spentUsd: t.spent / MICRO, paying: this.paying.has(a), rates },
       stats: { referred, perpsUsd: perps / MICRO, spotUsd: spot / MICRO, earnedUsd: t.earned / MICRO },
       referrals,

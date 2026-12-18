@@ -38,7 +38,6 @@ function Steps({ me, vip }: { me: InviteMe | null; vip: boolean }) {
   const c = me?.credits;
   const rates = sharesFor(vip);
   const gold = vip ? 'vip-text' : undefined;
-  const open = me?.vipCode === true;
   return (
     <section className="rf-steps" aria-label="How referrals work">
       <article>
@@ -62,10 +61,10 @@ function Steps({ me, vip }: { me: InviteMe | null; vip: boolean }) {
             <svg viewBox="0 0 20 160" preserveAspectRatio="none" aria-hidden="true"><path d="M4 0v56l12 14v50L4 134v26" /></svg>
             <ul>
               <li className="rf-ok"><Icon name="check" size={16} />${REFERRED_START_USD / 1000}K fee tier at once</li>
-              <li className={open ? 'rf-ok is-vip' : 'rf-ok is-locked'}>{open ? <Icon name="star" size={16} /> : <Lock />}<span className={open ? 'vip-text' : undefined}>VIP {VIP_CODE_DAYS} days{open ? '' : ", with a VIP's code"}</span></li>
+              <li className="rf-ok is-vip"><Icon name="star" size={16} /><span className="vip-text">VIP {VIP_CODE_DAYS} days</span></li>
             </ul>
           </div>
-          <p className="rf-vipnote">{open ? <span className="vip-text">Unlocked by your code</span> : ''}</p>
+          <p className="rf-vipnote"><span className="vip-text">Included with every invite link</span></p>
         </div>
       </article>
       <article>
@@ -141,7 +140,8 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
           <div className="rf-pays__g">
             <h3>They get</h3>
             <ul>
-              <Pay v={`$${REFERRED_START_USD / 1000}K`} t="Fee tier from the first trade" />
+              <Pay v={`${VIP_CODE_DAYS}d VIP`} t="VIP fees & servers" gold />
+              <Pay v={`$${REFERRED_START_USD / 1000}K`} t="Fee tier from trade 1" />
               <Pay v="+5%" t="SoPoints" sodex={YOU_GET[0]!.source.url} />
             </ul>
           </div>
@@ -163,7 +163,7 @@ export function GiftPage({ v, s, provider }: { v: RefView; s: SodexRewards; prov
             <div><dt>Your fee while they last</dt><dd>{localize((CREDIT_FEE / 10).toFixed(1))} bp</dd></div>
             <div><dt>Credits spent on fees</dt><dd>{me ? usd2(me.credits.spentUsd) : DASH}</dd></div>
             <div><dt>USDC claimed from SoDEX</dt><dd>{s.claimedUsd !== null ? usd2(s.claimedUsd) : DASH}</dd></div>
-            {me?.invites ? <div title="Joins with your code this week. SoDEX's limit, reset every Monday 00:00 UTC"><dt>Joins this week</dt><dd>{me.invites.week} of {me.invites.max}</dd></div>
+            {me?.invites ? <div title={me.invites.max !== null ? "Joins with your code this week. Reset every Monday 00:00 UTC" : "Joins with your code this week (resets Monday 00:00 UTC)"}><dt>Joins this week</dt><dd>{me.invites.max !== null ? `${me.invites.week} of ${me.invites.max}` : me.invites.week}</dd></div>
               : s.stats && s.stats.weekInvitesMax !== null && s.stats.weekInvitesMax > 0 ? <div><dt>SoDEX invites this week</dt><dd>{s.stats.weekInvites} of {s.stats.weekInvitesMax}</dd></div> : null}
             <div><dt>Volume referred</dt><dd>{me ? compact(me.stats.perpsUsd + me.stats.spotUsd) : DASH}</dd></div>
             {me?.welcome?.active && <div><dt>Left at $0 ValueDesk fee</dt><dd>{fmtUsd(me.welcome.leftUsd, 0)}</dd></div>}

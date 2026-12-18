@@ -410,7 +410,7 @@ export function BotsVip({ ctx, compact, stage, strip }: { ctx: BotsCtx; compact?
       {share && <VipShare what={share} onClose={() => setShare(null)} />}
       {unlock && <UnlockScene onVip={onVip} stage={stageApi} onShare={() => setShare({ kind: 'unlock', promo: !!el?.promo })} promo={el?.promo ?? null} volume={el && el.volumeUsd >= el.minUsd ? el.volumeUsd : null} onClose={() => { setUnlock(false); setFading(false); }} onMove={() => { setUnlock(false); setHandoff(true); void move(); }} />}
       {!stage && <Shell className={`bots-vip${compact ? ' is-compact' : ''}`}>
-        <ShellHeader icon="bolt" title={onVip ? 'VIP' : 'Become VIP'} subtitle={onVip ? 'Your bots run on the VIP servers, at the lowest bot fee.' : el?.promo ? 'Your beta VIP: the lowest fee on everything, and VIP servers.' : 'At $1M of your volume in 14 days: bot fees slashed, and VIP servers.'} aside={onVip ? <StatusPill dot className="vip-pill">VIP servers</StatusPill> : el?.eligible ? <StatusPill dot className="vip-pill">Unlocked</StatusPill> : null} />
+        <ShellHeader icon="bolt" title={onVip ? 'VIP' : 'Become VIP'} subtitle={onVip ? 'Your bots run on the VIP servers, at the lowest bot fee.' : el?.promo ? `${el.promo.label}: the lowest fee on everything, and VIP servers.` : 'At $1M of your volume in 14 days: bot fees slashed, and VIP servers.'} aside={onVip ? <StatusPill dot className="vip-pill">VIP servers</StatusPill> : el?.eligible ? <StatusPill dot className="vip-pill">Unlocked</StatusPill> : null} />
         <Panel className="bots-vip__b">
           {onVip ? (
             <div className="bots-vip__on">

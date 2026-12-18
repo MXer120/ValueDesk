@@ -11,6 +11,8 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { CODE_RE, INVITE_PARAM, INVITE_STATEMENT, INVITE_TTL_MS, OURS_CODE, inviteTypedData, normCode, type InviteJoin, type InviteMe, INVITES_PER_WEEK } from '@sign/invites/claim';
 import { OWN_KEY, dropKept, inviteParam, keepInvite, pendingInvite, readOwn, writeInvite, type Pending } from './capture';
+import { refreshVipStanding } from './vipStanding';
+import { refreshTerms } from '../trading/terms';
 import { getChainId, signTypedData, type Eip1193Provider } from '../wallet';
 
 export const SITE = 'https://valuedesk.so';
@@ -69,7 +71,7 @@ export async function captureInvite(): Promise<void> {
     changed();
   }
   const kept = pendingInvite();
-  if (!kept || kept.checked) return;
+  if (!kept || (kept.checked && (kept.vipDays ?? 0) > 0 && !kept.fullUntil)) return;
   try {
     const { status, body } = await json<{ valid?: boolean; welcome?: boolean; vipDays?: number; full?: { until?: number }; unknown?: boolean }>(`/api/vs/invites/check?code=${kept.code}`);
     if (pendingInvite()?.code !== kept.code || status !== 200) return;
@@ -228,13 +230,15 @@ export async function joinInvite(provider: Eip1193Provider, address: string, cod
   const { status, body } = await postJoin({ join: { ...fields, signature } }, [2_000, 5_000, 15_000]);
   if (status === 200 && body.ok) {
     void loadMe(address);
+    refreshVipStanding(address);
+    void refreshTerms(address);
     return { welcome: body.welcome === true, vipUntil: body.vipUntil ?? null };
   }
   throw new InviteError(body.error || `The link was not taken (${status}).`, body.code);
 }
 
 /** A code whose joins of the week are taken, as SoDEX says it of its own. */
-export const fullText = (until: number): string => `This code took its ${INVITES_PER_WEEK} joins this week, SoDEX's limit. It takes new ones from ${new Date(until).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric' })}, 00:00 UTC.`;
+export const fullText = (until: number): string => `This code has reached its weekly limit${INVITES_PER_WEEK ? ` (${INVITES_PER_WEEK})` : ''}. It takes new joins from ${new Date(until).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric' })}, 00:00 UTC.`;
 
 /** A typed code, as the server (which asks SoDEX) knows it. */
 /** `fullUntil`: the code took its joins of the week (SoDEX's quota) until then. */
@@ -278,7 +282,11 @@ export function joinByTerms(address: string, code: string, request: unknown): Pr
   if (!p) {
     p = postJoin({ terms: { code, request } }, [3_000, 10_000, 30_000, 60_000, 120_000]).then((r) => {
       if (r.status !== 200) termsJoins.delete(k);
-      if (r.status === 200) void loadMe(address);
+      if (r.status === 200) {
+        void loadMe(address);
+        refreshVipStanding(address);
+        void refreshTerms(address);
+      }
       return r.status === 200 ? 'done' : r.status >= 400 && r.status < 500 && r.status !== 429 ? 'refused' : 'later';
     });
     termsJoins.set(k, p);

@@ -15,7 +15,7 @@ import { useEffect, useState } from 'react';
 import { TIER_SHARES, VIP_CODE_DAYS, VIP_TIER_SHARES, WELCOME_USD } from '@sign/invites/claim';
 import { Modal } from '../components/Modal';
 import { DlgFoot } from '../components/dialogParts';
-import { browseAccepted, signedTerms, useAcceptanceRevision } from '../legal/acceptance';
+import { browseAccepted, lookedAround, signedTerms, useAcceptanceRevision } from '../legal/acceptance';
 import { track } from '../analytics/usage';
 import { notify } from '../toast';
 import type { Eip1193Provider } from '../wallet';
@@ -31,7 +31,9 @@ export function InviteHost({ address, provider, hold }: { address: string | null
   useInviteRevision();
   const [open, setOpen] = useState<{ pending: Pending; joined: boolean } | null>(null);
   const [later, setLater] = useState(false);
-  const terms = !!browseAccepted();
+  // Only wait while the first-visit Terms dialog is open (matching OnboardingHost and ReferralOfferHost): if the visitor
+  // clicked "Just look around" and then connected a wallet, they must still be offered to join their invite link.
+  const termsUp = !browseAccepted() && !lookedAround();
   const kept = pendingInvite();
   // The terms were signed with this code on screen: that signature joins. Asked about before the popup opens.
   const signed = address ? signedTerms(address)?.request ?? null : null;
@@ -48,7 +50,7 @@ export function InviteHost({ address, provider, hold }: { address: string | null
   const asking = !!byTerms && termsFor !== `${address}|${kept?.code}`;
   useEffect(() => {
     if (asking) return;
-    if (!kept || !address || !provider || !terms || hold || later || open) return;
+    if (!kept || !address || !provider || termsUp || hold || later || open) return;
     let dead = false;
     let t = 0;
     /** Another dialog's turn (the first-signup flow, the setup sheet): again until it is this one's. */
@@ -71,7 +73,7 @@ export function InviteHost({ address, provider, hold }: { address: string | null
     };
     t = window.setTimeout(ask, SETTLE_MS);
     return () => { dead = true; window.clearTimeout(t); };
-  }, [address, provider, terms, hold, later, open, kept?.code, asking]);
+  }, [address, provider, termsUp, hold, later, open, kept?.code, asking]);
 
   if (!open || !address || !provider) return null;
   const close = (done: boolean) => { if (done) dropInvite(); else setLater(true); setOpen(null); };
@@ -92,6 +94,7 @@ function InviteDialog({ pending, joined: joinedAt, address, provider, onClose }:
   const allDone = joined && !sodexOpen;
   // SoDEX's weekly quota, as the server keeps it for the code.
   const full = !joined && !!pending.fullUntil && pending.fullUntil > Date.now();
+  const vipDays = pending.checked ? (pending.vipDays ?? 0) : VIP_CODE_DAYS;
 
   const join = async () => {
     setBusy(true);
@@ -118,7 +121,7 @@ function InviteDialog({ pending, joined: joinedAt, address, provider, onClose }:
       </div>
       <ul className="inv-perks">
         {pending.welcome && <li><b>$0</b><span>ValueDesk fee on your first {usd(WELCOME_USD)}</span></li>}
-        {(pending.vipDays ?? 0) > 0 && <li><b className="vip-text">VIP</b><span>fee for {pending.vipDays} days on everything</span></li>}
+        {vipDays > 0 && <li><b className="vip-text">VIP</b><span>fee for {vipDays} days on everything</span></li>}
         <li><b>+5%</b><span>SoPoints with this code on SoDEX <a href="https://docs.sodex.com/sopoints/layer-1-season" target="_blank" rel="noopener noreferrer">source</a></span></li>
       </ul>
       <p className="inv-they">Your inviter gets {Math.round(TIER_SHARES[0] * 100)}% ({Math.round(VIP_TIER_SHARES[0] * 100)}% as a VIP) of the ValueDesk fees you pay, as fee credits, and SoDEX's referral rebate. Nothing comes out of your trades.</p>
